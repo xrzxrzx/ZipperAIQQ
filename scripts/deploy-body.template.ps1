@@ -65,9 +65,16 @@ function Warn([string]$t) { Write-Host "  !!  $t" -ForegroundColor Yellow }
 <# 远端执行：stderr 不许变成终止错误（PS 5.1 会把原生 stderr 当 NativeCommandError 抛，哪怕 exit code 是 0）。 #>
 function Invoke-Remote([string]$script) {
     $prev = $ErrorActionPreference
-    $ErrorActionPreference = 'Continue'
+    # SilentlyContinue 而不是 Continue：native 的 stderr 会被包成 ErrorRecord，
+    # 在 Continue 下会**再显示一遍**（实测输出重复两屏）；SilentlyContinue 仍能捕获到 $out 里。
+    $ErrorActionPreference = 'SilentlyContinue'
     try {
-        $out = & ssh -o BatchMode=yes -o ConnectTimeout=10 $remote $script 2>&1
+        # ⚠️ 必须走 -EncodedCommand，不能直接 `ssh $remote $script`：
+        # PS 5.1 把含双引号/换行的大段脚本作为参数传给原生程序时**会剥掉双引号** ——
+        # 实测 `-Filter "Name='node.exe'"` 到远端变成 `-Filter Name='node.exe'`（无效查询）、
+        # `Select-String "a|b"` 直接把远端脚本变成语法错误。base64 是纯 ASCII，任何 shell 都改不动它。
+        $b64 = [Convert]::ToBase64String([System.Text.Encoding]::Unicode.GetBytes($script))
+        $out = & ssh -o BatchMode=yes -o ConnectTimeout=10 $remote "powershell -NoProfile -EncodedCommand $b64" 2>&1
         $code = $LASTEXITCODE
     }
     finally {
@@ -82,12 +89,12 @@ function Invoke-Remote([string]$script) {
 function Show-Status {
     Step "状态 $Server（服务端本体）"
     $info = Invoke-Remote @"
-Write-Host ('host=' + `$env:COMPUTERNAME);
-Write-Host ('now=' + (Get-Date).ToString('yyyy-MM-dd HH:mm:ss'));
-Write-Host ('process=' + (Get-Process $ProcessName -ErrorAction SilentlyContinue | Measure-Object).Count);
-Write-Host ('exeAt=' + (Get-Item '$TargetPath\$ProcessName.exe' -ErrorAction SilentlyContinue).LastWriteTime);
-Write-Host ('diskFreeGB=' + [math]::Round((Get-PSDrive D).Free/1GB,1));
-Write-Host ('task=' + ((schtasks /query /tn $TaskName /fo list 2>&1 | Select-String 'Status|状态') -join ' '));
+Write-Output ('host=' + `$env:COMPUTERNAME);
+Write-Output ('now=' + (Get-Date).ToString('yyyy-MM-dd HH:mm:ss'));
+Write-Output ('process=' + (Get-Process $ProcessName -ErrorAction SilentlyContinue | Measure-Object).Count);
+Write-Output ('exeAt=' + (Get-Item '$TargetPath\$ProcessName.exe' -ErrorAction SilentlyContinue).LastWriteTime);
+Write-Output ('diskFreeGB=' + [math]::Round((Get-PSDrive D).Free/1GB,1));
+Write-Output ('task=' + ((schtasks /query /tn $TaskName /fo list 2>&1 | Select-String 'Status|状态') -join ' '));
 Write-Host 'logTail:'; Get-Content '$TargetPath\stdout.log' -Tail 3
 "@
     Write-Host $info
@@ -128,17 +135,17 @@ if (Test-Path `$bak) { throw ('备份目录已存在: ' + `$bak) }
 `$exclude2 = '$TargetPath\.playwright';
 robocopy '$TargetPath' `$bak /E /XD `$exclude1 `$exclude2 /R:1 /W:1 /NFL /NDL /NJH /NJS /NP | Out-Null;
 `$code = `$LASTEXITCODE;
-Write-Host ('robocopyExit=' + `$code);
+Write-Output ('robocopyExit=' + `$code);
 if (`$code -ge 8) { throw ('robocopy 失败（exit ' + `$code + '）') }
 `$db = '$TargetPath\data\zipperaiqq.db';
 `$dbBak = Join-Path `$bak 'data\zipperaiqq.db';
-Write-Host ('backup=' + `$bak);
-Write-Host ('serverExe=' + (Test-Path (Join-Path `$bak '$ProcessName.exe')));
-Write-Host ('sidecarDist=' + (Test-Path (Join-Path `$bak 'douyin-web-sidecar\dist\main.js')));
+Write-Output ('backup=' + `$bak);
+Write-Output ('serverExe=' + (Test-Path (Join-Path `$bak '$ProcessName.exe')));
+Write-Output ('sidecarDist=' + (Test-Path (Join-Path `$bak 'douyin-web-sidecar\dist\main.js')));
 if (Test-Path `$db) {
-  Write-Host ('dbHashEqual=' + ((Get-FileHash `$db -Algorithm SHA256).Hash -eq (Get-FileHash `$dbBak -Algorithm SHA256).Hash));
+  Write-Output ('dbHashEqual=' + ((Get-FileHash `$db -Algorithm SHA256).Hash -eq (Get-FileHash `$dbBak -Algorithm SHA256).Hash));
 }
-Write-Host ('storageState=' + (Test-Path (Join-Path `$bak 'douyin-web-sidecar\data\storage-state.json')));
+Write-Output ('storageState=' + (Test-Path (Join-Path `$bak 'douyin-web-sidecar\data\storage-state.json')));
 "@
     Write-Host $report
 
@@ -220,7 +227,7 @@ npm i ffmpeg-static --no-audit --no-fund 2>&1 | Select-Object -Last 2;
 Copy-Item (Join-Path `$work 'node_modules\ffmpeg-static\ffmpeg.exe') (Join-Path `$dst 'ffmpeg.exe') -Force;
 Set-Location `$root;
 Remove-Item `$work -Recurse -Force -ErrorAction SilentlyContinue;
-Write-Host ('ffmpeg=' + (Test-Path (Join-Path `$dst 'ffmpeg.exe')))
+Write-Output ('ffmpeg=' + (Test-Path (Join-Path `$dst 'ffmpeg.exe')))
 "@
     Write-Host $r
     if ($r -notmatch 'ffmpeg=True') { Warn 'ffmpeg 安装失败：非 WAV 语音只能靠 silk-wasm（SILK）或 NapCat 侧转码' }
@@ -231,15 +238,15 @@ function Test-Body {
     Step '验证服务端本体'
     $probe = Invoke-Remote @"
 `$p = (Get-Process $ProcessName -ErrorAction SilentlyContinue | Measure-Object).Count;
-Write-Host ('process=' + `$p);
+Write-Output ('process=' + `$p);
 if (`$p -eq 0) { exit 1 }
-Get-Content '$TargetPath\stdout.log' -Tail 400 | Select-String '数据库就绪|消息路由已启动|ERR|FTL' | Select-Object -Last 8 | ForEach-Object Line
+Get-Content '$TargetPath\stdout.log' -Tail 1200 | Select-String '数据库就绪|消息路由已启动|ERR|FTL' | Select-Object -Last 8 | ForEach-Object Line
 "@
     Write-Host $probe
 
     # 「消息路由已启动」只作弱判据：热启动 + sidecar 重连会打出几十行把它挤出窗口
     if ($probe -notmatch '消息路由已启动') {
-        Warn '未在最近 400 行日志里看到「消息路由已启动」，以进程与接口为准'
+        Warn '未在最近 1200 行日志里看到「消息路由已启动」，以进程与接口为准'
     }
     if ($probe -match ' FTL ') { throw '日志出现 FTL，需人工确认' }
 
@@ -288,9 +295,9 @@ if ((Test-Path `$pw) -and -not (Test-Path (Join-Path '$TargetPath' '.playwright'
   Move-Item `$pw (Join-Path '$TargetPath' '.playwright') -Force;
   Write-Host 'browsers=restored-from-failed';
 }
-Write-Host ('robocopyExit=' + `$LASTEXITCODE);
-Write-Host ('failedKept=' + `$failed);
-Write-Host ('restored=' + (Test-Path '$TargetPath\$ProcessName.exe'));
+Write-Output ('robocopyExit=' + `$LASTEXITCODE);
+Write-Output ('failedKept=' + `$failed);
+Write-Output ('restored=' + (Test-Path '$TargetPath\$ProcessName.exe'));
 "@
     Write-Host $r
     if ($r -notmatch 'restored=True') { throw '回滚未完成' }
@@ -333,3 +340,5 @@ if ($backup) {
     Write-Host "  备份：$backup"
     Write-Host "  回滚：.\deploy-body.local.ps1 -Action rollback -BackupDir `"$backup`""
 }
+
+

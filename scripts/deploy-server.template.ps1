@@ -88,9 +88,16 @@ $remotePosix = $TargetPath -replace '\\', '/'
 <# 远端执行：stderr 不许变成终止错误（PS 5.1 会把原生 stderr 当 NativeCommandError 抛，哪怕 exit code 是 0）。 #>
 function Invoke-Remote([string]$script) {
     $prev = $ErrorActionPreference
-    $ErrorActionPreference = 'Continue'
+    # SilentlyContinue 而不是 Continue：native 的 stderr 会被包成 ErrorRecord，
+    # 在 Continue 下会**再显示一遍**（实测输出重复两屏）；SilentlyContinue 仍能捕获到 $out 里。
+    $ErrorActionPreference = 'SilentlyContinue'
     try {
-        $out = & ssh -o BatchMode=yes -o ConnectTimeout=10 $remote $script 2>&1
+        # ⚠️ 必须走 -EncodedCommand，不能直接 `ssh $remote $script`：
+        # PS 5.1 把含双引号/换行的大段脚本作为参数传给原生程序时**会剥掉双引号** ——
+        # 实测 `-Filter "Name='node.exe'"` 到远端变成 `-Filter Name='node.exe'`（无效查询）、
+        # `Select-String "a|b"` 直接把远端脚本变成语法错误。base64 是纯 ASCII，任何 shell 都改不动它。
+        $b64 = [Convert]::ToBase64String([System.Text.Encoding]::Unicode.GetBytes($script))
+        $out = & ssh -o BatchMode=yes -o ConnectTimeout=10 $remote "powershell -NoProfile -EncodedCommand $b64" 2>&1
         $code = $LASTEXITCODE
     }
     finally {
@@ -105,14 +112,14 @@ function Invoke-Remote([string]$script) {
 function Show-AllStatus {
     Step '两边状态'
     $info = Invoke-Remote @"
-Write-Host ('host=' + `$env:COMPUTERNAME);
-Write-Host ('now=' + (Get-Date).ToString('yyyy-MM-dd HH:mm:ss'));
-Write-Host ('serverProc=' + (Get-Process ZipperAIQQ.Server -ErrorAction SilentlyContinue | Measure-Object).Count);
-Write-Host ('serverExeAt=' + (Get-Item '$TargetPath\ZipperAIQQ.Server.exe' -ErrorAction SilentlyContinue).LastWriteTime);
-Write-Host ('diskFreeGB=' + [math]::Round((Get-PSDrive D).Free/1GB,1));
-Write-Host ('task-server=' + ((schtasks /query /tn ZipperAIQQ /fo list 2>&1 | Select-String 'Status|状态') -join ' '));
-Write-Host ('task-sidecar=' + ((schtasks /query /tn ZipperAIQQ-DouyinWeb /fo list 2>&1 | Select-String 'Status|状态') -join ' '));
-Write-Host ('sidecarProcs=' + ((Get-CimInstance Win32_Process -Filter "Name='node.exe'" | Where-Object { `$_.CommandLine -like '*dist*main.js*' } | Measure-Object).Count));
+Write-Output ('host=' + `$env:COMPUTERNAME);
+Write-Output ('now=' + (Get-Date).ToString('yyyy-MM-dd HH:mm:ss'));
+Write-Output ('serverProc=' + (Get-Process ZipperAIQQ.Server -ErrorAction SilentlyContinue | Measure-Object).Count);
+Write-Output ('serverExeAt=' + (Get-Item '$TargetPath\ZipperAIQQ.Server.exe' -ErrorAction SilentlyContinue).LastWriteTime);
+Write-Output ('diskFreeGB=' + [math]::Round((Get-PSDrive D).Free/1GB,1));
+Write-Output ('task-server=' + ((schtasks /query /tn ZipperAIQQ /fo list 2>&1 | Select-String 'Status|状态') -join ' '));
+Write-Output ('task-sidecar=' + ((schtasks /query /tn ZipperAIQQ-DouyinWeb /fo list 2>&1 | Select-String 'Status|状态') -join ' '));
+Write-Output ('sidecarProcs=' + ((Get-CimInstance Win32_Process -Filter "Name='node.exe'" | Where-Object { `$_.CommandLine -like '*dist*main.js*' } | Measure-Object).Count));
 "@
     Write-Host $info
 }
@@ -137,17 +144,17 @@ if (Test-Path `$bak) { throw ('备份目录已存在: ' + `$bak) }
 `$exclude2 = '$TargetPath\.playwright';
 robocopy '$TargetPath' `$bak /E /XD `$exclude1 `$exclude2 /R:1 /W:1 /NFL /NDL /NJH /NJS /NP | Out-Null;
 `$code = `$LASTEXITCODE;
-Write-Host ('robocopyExit=' + `$code);
+Write-Output ('robocopyExit=' + `$code);
 if (`$code -ge 8) { throw ('robocopy 失败（exit ' + `$code + '）') }
 `$db = '$TargetPath\data\zipperaiqq.db';
 `$dbBak = Join-Path `$bak 'data\zipperaiqq.db';
-Write-Host ('backup=' + `$bak);
-Write-Host ('serverExe=' + (Test-Path (Join-Path `$bak 'ZipperAIQQ.Server.exe')));
-Write-Host ('sidecarDist=' + (Test-Path (Join-Path `$bak 'douyin-web-sidecar\dist\main.js')));
+Write-Output ('backup=' + `$bak);
+Write-Output ('serverExe=' + (Test-Path (Join-Path `$bak 'ZipperAIQQ.Server.exe')));
+Write-Output ('sidecarDist=' + (Test-Path (Join-Path `$bak 'douyin-web-sidecar\dist\main.js')));
 if (Test-Path `$db) {
-  Write-Host ('dbHashEqual=' + ((Get-FileHash `$db -Algorithm SHA256).Hash -eq (Get-FileHash `$dbBak -Algorithm SHA256).Hash));
+  Write-Output ('dbHashEqual=' + ((Get-FileHash `$db -Algorithm SHA256).Hash -eq (Get-FileHash `$dbBak -Algorithm SHA256).Hash));
 }
-Write-Host ('storageState=' + (Test-Path (Join-Path `$bak 'douyin-web-sidecar\data\storage-state.json')));
+Write-Output ('storageState=' + (Test-Path (Join-Path `$bak 'douyin-web-sidecar\data\storage-state.json')));
 "@
     Write-Host $report
 
@@ -239,3 +246,5 @@ if ($backup) {
     Write-Host "  备份：$backup"
     Write-Host "  回滚：.\deploy-server.local.ps1 -Action rollback -BackupDir `"$backup`""
 }
+
+

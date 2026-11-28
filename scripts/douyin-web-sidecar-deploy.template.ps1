@@ -75,9 +75,16 @@ function Warn([string]$t) { Write-Host "  !!  $t" -ForegroundColor Yellow }
 #>
 function Invoke-Remote([string]$script) {
     $prev = $ErrorActionPreference
-    $ErrorActionPreference = 'Continue'
+    # SilentlyContinue 而不是 Continue：native 的 stderr 会被包成 ErrorRecord，
+    # 在 Continue 下会**再显示一遍**（实测输出重复两屏）；SilentlyContinue 仍能捕获到 $out 里。
+    $ErrorActionPreference = 'SilentlyContinue'
     try {
-        $out = & ssh -o BatchMode=yes -o ConnectTimeout=10 $remote $script 2>&1
+        # ⚠️ 必须走 -EncodedCommand，不能直接 `ssh $remote $script`：
+        # PS 5.1 把含双引号/换行的大段脚本作为参数传给原生程序时**会剥掉双引号** ——
+        # 实测 `-Filter "Name='node.exe'"` 到远端变成 `-Filter Name='node.exe'`（无效查询）、
+        # `Select-String "a|b"` 直接把远端脚本变成语法错误。base64 是纯 ASCII，任何 shell 都改不动它。
+        $b64 = [Convert]::ToBase64String([System.Text.Encoding]::Unicode.GetBytes($script))
+        $out = & ssh -o BatchMode=yes -o ConnectTimeout=10 $remote "powershell -NoProfile -EncodedCommand $b64" 2>&1
         $code = $LASTEXITCODE
     }
     finally {
@@ -96,8 +103,8 @@ $sidecarProcessFilter = "Name='node.exe'"
 function Remote-Status {
     Step "sidecar 状态（$Server）"
     $out = Invoke-Remote @"
-Write-Host ('task=' + ((schtasks /query /tn $TaskName /fo list 2>&1 | Select-String 'Status|状态') -join ' '));
-Write-Host ('procs=' + ((Get-CimInstance Win32_Process -Filter "$sidecarProcessFilter" | Where-Object { `$_.CommandLine -like '*dist*main.js*' } | Measure-Object).Count));
+Write-Output ('task=' + ((schtasks /query /tn $TaskName /fo list 2>&1 | Select-String 'Status|状态') -join ' '));
+Write-Output ('procs=' + ((Get-CimInstance Win32_Process -Filter "$sidecarProcessFilter" | Where-Object { `$_.CommandLine -like '*dist*main.js*' } | Measure-Object).Count));
 if (Test-Path '$remoteSidecar\sidecar.log') { Get-Content '$remoteSidecar\sidecar.log' -Encoding UTF8 -Tail 6 }
 "@
     Write-Host $out
@@ -137,7 +144,7 @@ function Remote-Install {
 Set-Location '$remoteSidecar';
 npm install --no-audit --no-fund 2>&1 | Select-Object -Last 3;
 $extra
-Write-Host ('nodeModules=' + (Test-Path '$remoteSidecar\node_modules'))
+Write-Output ('nodeModules=' + (Test-Path '$remoteSidecar\node_modules'))
 "@
     Write-Host $out
     if ($out -notmatch 'nodeModules=True') { throw '依赖没装上：看上面的输出' }
@@ -166,7 +173,7 @@ if (Test-Path `$log) {
   # 只有「最后一次失败晚于最后一次成功」才算真的缺浏览器；
   # 否则历史失败会把每次部署都误判成要重装（日志是追加的，旧记录一直在）
   `$need = (`$lastFail -ne `$null) -and ((`$lastOk -eq `$null) -or (`$lastFail -gt `$lastOk));
-  Write-Host ('needBrowser=' + `$need);
+  Write-Output ('needBrowser=' + `$need);
 }
 "@
     Write-Host $probe
@@ -182,8 +189,8 @@ if (Test-Path `$log) {
 `$env:PLAYWRIGHT_BROWSERS_PATH = '$BrowsersPath';
 Set-Location '$remoteSidecar';
 npx playwright install chromium 2>&1 | Select-Object -Last 5;
-Write-Host ('installExit=' + `$LASTEXITCODE);
-Write-Host ('browsersPath=' + `$env:PLAYWRIGHT_BROWSERS_PATH)
+Write-Output ('installExit=' + `$LASTEXITCODE);
+Write-Output ('browsersPath=' + `$env:PLAYWRIGHT_BROWSERS_PATH)
 "@
     Write-Host $out
 
@@ -201,8 +208,8 @@ function Remote-Build {
 `$env:Path = 'C:\Program Files\nodejs;' + `$env:Path;
 Set-Location '$remoteSidecar';
 npm run build 2>&1 | Select-Object -Last 8;
-Write-Host ('buildExit=' + `$LASTEXITCODE);
-Write-Host ('dist=' + (Test-Path '$remoteSidecar\dist\main.js'))
+Write-Output ('buildExit=' + `$LASTEXITCODE);
+Write-Output ('dist=' + (Test-Path '$remoteSidecar\dist\main.js'))
 "@
     Write-Host $out
     if ($out -notmatch 'buildExit=0') { throw '编译失败：看上面的 tsc 输出' }
@@ -264,7 +271,7 @@ Get-CimInstance Win32_Process -Filter "$sidecarProcessFilter" | Where-Object { `
 Start-Sleep -Seconds 2;
 schtasks /run /tn $TaskName 2>&1 | Out-Null;
 Start-Sleep -Seconds 20;
-Write-Host ('procs=' + ((Get-CimInstance Win32_Process -Filter "$sidecarProcessFilter" | Where-Object { `$_.CommandLine -like '*dist*main.js*' } | Measure-Object).Count));
+Write-Output ('procs=' + ((Get-CimInstance Win32_Process -Filter "$sidecarProcessFilter" | Where-Object { `$_.CommandLine -like '*dist*main.js*' } | Measure-Object).Count));
 if (Test-Path '$remoteSidecar\sidecar.log') { Get-Content '$remoteSidecar\sidecar.log' -Encoding UTF8 -Tail 10 }
 "@
     Write-Host $out
@@ -278,7 +285,7 @@ function Remote-Stop {
 schtasks /end /tn $TaskName 2>&1 | Out-Null;
 Get-CimInstance Win32_Process -Filter "$sidecarProcessFilter" | Where-Object { `$_.CommandLine -like '*dist*main.js*' } | ForEach-Object { Stop-Process -Id `$_.ProcessId -Force -ErrorAction SilentlyContinue };
 Start-Sleep -Seconds 2;
-Write-Host ('procs=' + ((Get-CimInstance Win32_Process -Filter "$sidecarProcessFilter" | Where-Object { `$_.CommandLine -like '*dist*main.js*' } | Measure-Object).Count))
+Write-Output ('procs=' + ((Get-CimInstance Win32_Process -Filter "$sidecarProcessFilter" | Where-Object { `$_.CommandLine -like '*dist*main.js*' } | Measure-Object).Count))
 "@
     Write-Host $out
     if ($out -notmatch 'procs=0') { throw 'sidecar 停不下来' }
@@ -287,7 +294,8 @@ Write-Host ('procs=' + ((Get-CimInstance Win32_Process -Filter "$sidecarProcessF
 
 function Remote-Logs {
     Write-Host "跟随服务器 $remoteSidecar\sidecar.log（Ctrl+C 退出）`n" -ForegroundColor Cyan
-    & ssh -o BatchMode=yes $remote "powershell -NoProfile -Command `"Get-Content '$remoteSidecar\sidecar.log' -Encoding UTF8 -Tail 40 -Wait`""
+    $b64 = [Convert]::ToBase64String([System.Text.Encoding]::Unicode.GetBytes("Get-Content '$remoteSidecar\sidecar.log' -Encoding UTF8 -Tail 40 -Wait"))
+    & ssh -o BatchMode=yes $remote "powershell -NoProfile -EncodedCommand $b64"
 }
 
 function Remote-LoginCheck {
@@ -297,9 +305,9 @@ function Remote-LoginCheck {
 `$p = '$remoteSidecar\data\douyin-web-profile';
 if (Test-Path `$p) {
   `$bytes = (Get-ChildItem `$p -Recurse -File | Measure-Object -Property Length -Sum).Sum;
-  Write-Host ('profileMB=' + [math]::Round(`$bytes/1MB,1));
+  Write-Output ('profileMB=' + [math]::Round(`$bytes/1MB,1));
 } else { Write-Host 'profileMB=missing' }
-Write-Host ('storageState=' + (Test-Path '$remoteSidecar\data\storage-state.json'));
+Write-Output ('storageState=' + (Test-Path '$remoteSidecar\data\storage-state.json'));
 if (Test-Path '$remoteSidecar\sidecar.log') {
   Get-Content '$remoteSidecar\sidecar.log' -Encoding UTF8 | Select-String '已登录|登录成功|二维码|旁听入站' | Select-Object -Last 6
 }
@@ -325,3 +333,6 @@ switch ($Action) {
     'logs' { Remote-Logs }
     'login-check' { Remote-LoginCheck }
 }
+
+
+
