@@ -113,9 +113,11 @@ git switch -c restore/napcat-channel archive/napcat
 | `NapCatChannel.cs` 行数 | 845（与方案 §1.1 记录一致） |
 | 配置键 / 契约样例 | `ServerOptions.cs` 三处 + `event-qq-state.json` 均存在 |
 | 工作区状态 | 打 tag 时 `git status --porcelain -uall` **干净**（无借归档夹带未提交内容） |
+| 已推送远端 | `refs/heads/archive/napcat` → `9df5e9d`；`refs/tags/archive/napcat-onebot-2026-12` → tag 对象 `e7a92ee`（2026-12-09 推送成功） |
+| **归档点可编译（A-24 提前做）** | `git worktree add <临时目录> archive/napcat` → `dotnet build ZipperAIQQ.slnx` → **9 个项目全部生成，0 警告 0 错误，49.97 s**；验证后 worktree 已删除 |
 
-> **待补**：`git worktree` + `dotnet build` 的完整编译验证（方案 A-24）安排在 B6 —— 删代码前必须跑一次。
-> 现在不跑的理由：此刻 HEAD 就是 `9df5e9d`，工作树与归档点内容完全一致，编译等价于当前已绿的 CI，属重复劳动。
+> **A-24 已提前完成**（原计划排在 B6）：归档点不是"能 checkout"，而是"checkout 出来能编译"。
+> B6 删代码之前**再跑一次同样的两条命令**作为最终门禁（那时 HEAD 会变，值得复核）。
 
 ---
 
