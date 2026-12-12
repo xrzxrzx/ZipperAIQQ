@@ -156,7 +156,18 @@ public static partial class ServiceRegistration
         services.AddHostedService<Billing.BalanceMonitor>();
         services.AddHttpClient(nameof(Billing.BalanceMonitor));
         services.AddSingleton<Api.IApiAction, Api.Handlers.GetAlertsAction>();
-        services.AddSingleton<IRecoverableChannel>(sp => sp.GetRequiredService<NapCatChannel>());
+        // 看门狗盯的是**当前生效的那条 QQ 通道**（B6 预备修正）：
+        // 以前无条件盯 NapCat，换成 official 之后就成了"盯一个根本不连的通道"——
+        // 官方通道掉线不会被发现，而 NapCat 永远显示未连接。
+        // 注意这里读的是**启动值**（options），与复合通道二选一同源。
+        if (options.UseOfficialQq)
+        {
+            services.AddSingleton<IRecoverableChannel>(sp => sp.GetRequiredService<QqBotChannel>());
+        }
+        else
+        {
+            services.AddSingleton<IRecoverableChannel>(sp => sp.GetRequiredService<NapCatChannel>());
+        }
         services.AddSingleton<ZipperAIQQ.Agent.IChannelHealthLookup, ChannelHealthLookup>();
         services.AddHostedService<ChannelSupervisor>();
 
@@ -295,22 +306,29 @@ public static partial class ServiceRegistration
 
         services.AddSingleton<IMessageChannel>(sp =>
         {
-            var channels = new List<IMessageChannel>
-            {
-                sp.GetRequiredService<NapCatChannel>(),
+            var channels = new List<IMessageChannel>();
 
-                // 抖音是第二个 IMessageChannel：**常驻**注册（S3-F 补）。
-                // 启不启用由 DouyinOptionsService 快照决定（入站丢弃 / 出站抛「已停用」），
-                // 这样客户端改开关是**立即生效**的，不必重启服务。
-                sp.GetRequiredService<Channels.DouyinChannel>(),
-            };
-
-            // QQ 官方通道（B1）：只有 qq.driver=official 才进复合通道。
-            // 与 NapCat 的平台标识不同（qqbot vs qq），所以不会撞"同平台两个实现"的校验。
+            // QQ 的**两条实现是互斥的**（B6 预备修正）：同一时刻只允许一条进复合通道。
+            //
+            // ⚠️ 以前 NapCat 是**无条件**加进来的，于是 qq.driver=official 时它会同时在场：
+            //   ① 复合通道的 Platform 恒为 qq（NapCat 排第一）→ 所有"按通道取平台"的地方都会错判；
+            //   ② 它还会照样去连 NapCat 的 WS（部署里根本没有 NapCat 时，日志刷满连接失败）；
+            //   ③ 出站若 Platform 判错，消息会走 NapCat 的 SendAsync —— 静默发不出去。
+            //    现在按驱动二选一：official → 只 qqbot；napcat → 只 NapCat。
             if (useOfficialQq)
             {
+                // 平台标识 qqbot（与 NapCat 的 qq 不同），会话 ID / 名单 / 主人各自独立。
                 channels.Add(sp.GetRequiredService<QqBotChannel>());
             }
+            else
+            {
+                channels.Add(sp.GetRequiredService<NapCatChannel>());
+            }
+
+            // 抖音是另一个 IMessageChannel：**常驻**注册（S3-F 补）。
+            // 启不启用由 DouyinOptionsService 快照决定（入站丢弃 / 出站抛「已停用」），
+            // 这样客户端改开关是**立即生效**的，不必重启服务。
+            channels.Add(sp.GetRequiredService<Channels.DouyinChannel>());
 
             var composite = new Channels.CompositeMessageChannel(
                 channels, sp.GetRequiredService<ILogger>());
