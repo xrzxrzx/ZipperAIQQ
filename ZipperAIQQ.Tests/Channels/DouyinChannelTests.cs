@@ -402,6 +402,54 @@ public sealed class DouyinChannelTests
     // ─────────────────────────── 连接替换 ───────────────────────────
 
     [Fact]
+    public async Task SendAsync_MarkdownSegment_DegradesToPlainTextInsteadOfPlaceholder()
+    {
+        // G8：抖音没有 markdown 能力 → 必须原样当纯文本发。
+        // 以前会掉进协议层的兜底分支，用户只收到一句「[不支持的消息]」，正文全丢。
+        await using var channel = CreateChannel();
+        var connection = new FakeDouyinConnection { Respond = AutoAck };
+        await AttachWithHandshakeAsync(channel, connection);
+
+        var message = new OutgoingMessage
+        {
+            Chat = new ChatRef { Platform = DouyinChannel.PlatformName, Type = ChatType.Private, Id = "888" },
+            Segments = [new MarkdownSegment("**状态**")],
+        };
+
+        await channel.SendAsync(message, CancellationToken.None);   // 不抛即通过一半
+
+        var segments = JsonNode.Parse(Assert.Single(connection.SentFrames))!["data"]!["segments"]!.AsArray();
+        var text = Assert.Single(segments);
+
+        Assert.Equal("text", text!["type"]!.GetValue<string>());
+        Assert.Equal("**状态**", text["text"]!.GetValue<string>());
+    }
+
+    [Fact]
+    public async Task SendAsync_MarkdownSegment_StillObeysTextLengthLimit()
+    {
+        // 降级成 TextSegment 的另一个好处：markdown 正文照样吃长度分帧
+        await using var channel = CreateChannel(maxTextLength: 10);
+        var connection = new FakeDouyinConnection { Respond = AutoAck };
+        await AttachWithHandshakeAsync(channel, connection);
+
+        var message = new OutgoingMessage
+        {
+            Chat = new ChatRef { Platform = DouyinChannel.PlatformName, Type = ChatType.Private, Id = "888" },
+            Segments = [new MarkdownSegment("0123456789abcdefghij")],
+        };
+
+        await channel.SendAsync(message, CancellationToken.None);
+
+        var frames = connection.SentFrames;
+        Assert.Equal(2, frames.Count);
+
+        var joined = string.Concat(frames.Select(json =>
+            JsonNode.Parse(json)!["data"]!["segments"]![0]!["text"]!.GetValue<string>()));
+        Assert.Equal("0123456789abcdefghij", joined);
+    }
+
+    [Fact]
     public async Task AttachAsync_SecondConnection_ClosesOldAndKeepsReceiving()
     {
         await using var channel = CreateChannel();

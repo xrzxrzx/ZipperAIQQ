@@ -779,6 +779,16 @@ public sealed class NapCatChannel : IMessageChannel, IContactDirectory, ISpeechT
                     });
                     break;
 
+                // OneBot 11 没有 markdown 段 → **降级成纯文本原样发**。
+                // 星号会字面显示（用户能看到记号），但内容一个字都不能丢，更不许抛异常。
+                case MarkdownSegment markdown:
+                    array.Add(new JsonObject
+                    {
+                        ["type"] = "text",
+                        ["data"] = new JsonObject { ["text"] = markdown.Text },
+                    });
+                    break;
+
                 case MentionSegment mention:
                     array.Add(new JsonObject
                     {

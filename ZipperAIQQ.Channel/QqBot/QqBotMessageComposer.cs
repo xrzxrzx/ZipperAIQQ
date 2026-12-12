@@ -52,6 +52,19 @@ public static class QqBotMessageComposer
         return segments.Any(s => s is MentionSegment);
     }
 
+    /// <summary>
+    /// 片段里是否有 <see cref="MarkdownSegment"/>（有就必须发 <c>msg_type=2</c>）。
+    /// </summary>
+    /// <remarks>
+    /// 这是 G8 缺的那一半：以前只有「有 @」才走 markdown，于是纯排版内容
+    /// （<c>**状态**</c>、反引号）一律被发成纯文本，用户看到的是字面星号。
+    /// </remarks>
+    public static bool HasMarkdown(IReadOnlyList<MessageSegment> segments)
+    {
+        ArgumentNullException.ThrowIfNull(segments);
+        return segments.Any(s => s is MarkdownSegment);
+    }
+
     /// <summary>片段里是否已经带着 @ 标签的纯文本（模型自己写的）。</summary>
     public static bool HasRawAtTag(IReadOnlyList<MessageSegment> segments)
     {
@@ -80,6 +93,11 @@ public static class QqBotMessageComposer
                     builder.Append(text.Text);
                     break;
 
+                // markdown 段的正文就是 markdown 源码：原样拼进去，与文本段无缝接续
+                case MarkdownSegment markdown:
+                    builder.Append(markdown.Text);
+                    break;
+
                 case MentionSegment mention when !string.IsNullOrWhiteSpace(mention.UserId):
                     builder.Append(string.Format(
                         CultureInfo.InvariantCulture, AtTagFormat, SanitizeId(mention.UserId)));
@@ -93,15 +111,33 @@ public static class QqBotMessageComposer
         return builder.ToString();
     }
 
-    /// <summary>拼纯文本：只取文本片段，并**剥掉** @ 标签。</summary>
+    /// <summary>
+    /// 拼纯文本：取文本片段 + **markdown 片段（原样当文本）**，并剥掉 @ 标签。
+    /// </summary>
+    /// <remarks>
+    /// markdown 段必须算进来：它落到纯文本分支只意味着「这个平台不渲染排版」，
+    /// 不意味着「这段内容可以不发」。
+    /// </remarks>
     public static string ComposePlainText(IReadOnlyList<MessageSegment> segments)
     {
         ArgumentNullException.ThrowIfNull(segments);
 
         var builder = new StringBuilder();
-        foreach (var segment in segments.OfType<TextSegment>())
+        foreach (var segment in segments)
         {
-            builder.Append(segment.Text);
+            switch (segment)
+            {
+                case TextSegment text:
+                    builder.Append(text.Text);
+                    break;
+
+                case MarkdownSegment markdown:
+                    builder.Append(markdown.Text);
+                    break;
+
+                default:
+                    break;
+            }
         }
 
         return StripMentionTags(builder.ToString());

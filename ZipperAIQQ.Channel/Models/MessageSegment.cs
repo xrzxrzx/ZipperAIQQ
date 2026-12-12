@@ -17,6 +17,7 @@ using System.Text.Json.Serialization;
 /// </remarks>
 [JsonPolymorphic(TypeDiscriminatorPropertyName = "$type")]
 [JsonDerivedType(typeof(TextSegment), "text")]
+[JsonDerivedType(typeof(MarkdownSegment), "markdown")]
 [JsonDerivedType(typeof(ImageSegment), "image")]
 [JsonDerivedType(typeof(MentionSegment), "mention")]
 [JsonDerivedType(typeof(ReplySegment), "reply")]
@@ -26,6 +27,28 @@ public abstract record MessageSegment;
 
 /// <summary>纯文本。</summary>
 public sealed record TextSegment(string Text) : MessageSegment;
+
+/// <summary>
+/// Markdown 富文本（G8）。**只有声明了 <see cref="ChannelCapabilities.Markdown"/> 的通道**才会真渲染。
+/// </summary>
+/// <param name="Text">markdown 源码（<c>**加粗**</c> / 反引号 / 列表…**原样**保留，不在本层解析）。</param>
+/// <remarks>
+/// <para>
+/// 为什么需要这个段：官方通道（<c>qqbot</c>）只有 <c>msg_type=2</c> 才渲染排版，
+/// 走 <c>msg_type=0</c> 纯文本时 <c>**状态**</c> 会把两个星号原样显示给用户
+/// （B0 实测 + 复检 P2 都记了这条：<c>/status</c>、<c>/help</c> 的记号全变字面量）。
+/// </para>
+/// <para>
+/// <b>降级契约</b>：没有 markdown 能力的通道（NapCat / 抖音）**必须把它当纯文本发** ——
+/// 原样文本、不抛异常。星号难看，但消息得送到。
+/// </para>
+/// <para>
+/// <b>存储兼容性（加性）</b>：<c>$type</c> 是存储格式的一部分。新增的 <c>"markdown"</c>
+/// 只会出现在**新写入**的数据里，历史数据里没有它，所以老数据读起来一点不受影响。
+/// 反过来（新数据被旧版本读）会因未知 <c>$type</c> 反序列化失败 —— 降级就得发新版本，这是单向的。
+/// </para>
+/// </remarks>
+public sealed record MarkdownSegment(string Text) : MessageSegment;
 
 /// <summary>图片。M1 只透传，不做图像理解（见需求 D-4 / U13）。</summary>
 public sealed record ImageSegment(string? Url, string? FileId) : MessageSegment;

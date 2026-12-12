@@ -385,7 +385,7 @@ public sealed class DouyinChannel
 
         var connection = RequireConnection();
 
-        var batches = BuildBatches(message.Segments, _options.MaxTextLength);
+        var batches = BuildBatches(DowngradeUnsupported(message.Segments), _options.MaxTextLength);
         if (batches.Count == 0)
         {
             throw new ContentInvalidException(
@@ -1248,6 +1248,39 @@ public sealed class DouyinChannel
     }
 
     // ─────────────────────────── 内部工具 ───────────────────────────
+
+    // ─────────────────────────── 段落降级 ───────────────────────────
+
+    /// <summary>
+    /// 把「本平台没有的富文本段」降级成纯文本段（G8：<see cref="MarkdownSegment"/>）。
+    /// </summary>
+    /// <remarks>
+    /// <para>
+    /// 抖音的字幕只有纯文本 + 表情：<see cref="MarkdownSegment"/> 若不在这里降级，
+    /// <see cref="DouyinProtocol.BuildOutbound"/> 的兜底分支只会拼出 <c>[不支持的消息]</c> ——
+    /// 用户一个字的正文都收不到。
+    /// </para>
+    /// <para>
+    /// 为什么降级成 <see cref="TextSegment"/> 而不是在协议层特判：文本段能顺带吃到
+    /// <see cref="BuildBatches"/> 的**长度分帧**（markdown 正文常常比一条消息的上限长）。
+    /// </para>
+    /// </remarks>
+    private static IReadOnlyList<MessageSegment> DowngradeUnsupported(
+        IReadOnlyList<MessageSegment> segments)
+    {
+        if (!segments.Any(segment => segment is MarkdownSegment))
+        {
+            return segments;   // 绝大多数消息走这条：不额外分配
+        }
+
+        return segments
+            .Select(segment => segment switch
+            {
+                MarkdownSegment markdown => (MessageSegment)new TextSegment(markdown.Text),
+                _ => segment,
+            })
+            .ToArray();
+    }
 
     /// <summary>
     /// 把一条消息切成若干批（每批 = 一帧 <c>outbound</c>）。

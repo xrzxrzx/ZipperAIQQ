@@ -319,6 +319,98 @@ public sealed class QqBotChannelTests
 
     // ─────────────────────────── P0-1：@ 判定不能被 bot_state 缓存改坏 ───────────────────────────
 
+    // ═══════════════════ G8：markdown 出站（纯排版内容也要 msg_type=2） ═══════════════════
+
+    [Fact]
+    public async Task markdown段走msg_type2且content为空()
+    {
+        // B0 实测 + 复检 P2：纯排版内容以前一律走 msg_type=0，用户看到字面星号
+        var channel = CreateChannel(out var api);
+
+        await channel.SendAsync(
+            new OutgoingMessage
+            {
+                Chat = GroupChat(),
+                Segments = [new MarkdownSegment("**状态**\n- 模型：`deepseek-chat`")],
+            },
+            CancellationToken.None);
+
+        var (_, _, body) = Assert.Single(api.Sent);
+        Assert.Equal(QqBotMessageComposer.MsgTypeMarkdown, (int)body["msg_type"]!);
+
+        // 协议要求：传了 markdown 时 content 必须为空串（不是 null、不是省略）
+        Assert.Equal(string.Empty, (string)body["content"]!);
+        Assert.Equal("**状态**\n- 模型：`deepseek-chat`", (string)body["markdown"]!["content"]!);
+    }
+
+    [Fact]
+    public async Task markdown段与文本段混排时拼进同一条markdown()
+    {
+        var channel = CreateChannel(out var api);
+
+        await channel.SendAsync(
+            new OutgoingMessage
+            {
+                Chat = GroupChat(),
+                Segments =
+                [
+                    new TextSegment("开头 "),
+                    new MarkdownSegment("**加粗**"),
+                    new TextSegment(" 结尾"),
+                ],
+            },
+            CancellationToken.None);
+
+        var (_, _, body) = Assert.Single(api.Sent);
+        Assert.Equal(QqBotMessageComposer.MsgTypeMarkdown, (int)body["msg_type"]!);
+        Assert.Equal("开头 **加粗** 结尾", (string)body["markdown"]!["content"]!);
+    }
+
+    [Fact]
+    public async Task markdown段里的提及仍然转成at标签并继续走markdown()
+    {
+        var channel = CreateChannel(out var api);
+
+        await channel.SendAsync(
+            new OutgoingMessage
+            {
+                Chat = GroupChat(),
+                Segments =
+                [
+                    new MarkdownSegment("**提醒** "),
+                    new MentionSegment("MEMBER_OPENID"),
+                    new TextSegment(" 看一下"),
+                ],
+            },
+            CancellationToken.None);
+
+        var (_, _, body) = Assert.Single(api.Sent);
+        Assert.Equal(QqBotMessageComposer.MsgTypeMarkdown, (int)body["msg_type"]!);
+        Assert.Equal(string.Empty, (string)body["content"]!);
+
+        var markdown = (string)body["markdown"]!["content"]!;
+        Assert.Contains("<qqbot-at-user id=\"MEMBER_OPENID\" />", markdown, StringComparison.Ordinal);
+        Assert.StartsWith("**提醒** ", markdown, StringComparison.Ordinal);
+        Assert.EndsWith(" 看一下", markdown, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public async Task 空的markdown段明确报错而不是发一条空消息()
+    {
+        var channel = CreateChannel(out var api);
+
+        await Assert.ThrowsAsync<ContentInvalidException>(
+            () => channel.SendAsync(
+                new OutgoingMessage
+                {
+                    Chat = GroupChat(),
+                    Segments = [new MarkdownSegment("   ")],
+                },
+                CancellationToken.None));
+
+        Assert.Empty(api.Sent);
+    }
+
     [Fact]
     public async Task 缓存过memberOpenId之后群内at判定仍然等于SelfId()
     {

@@ -215,8 +215,21 @@ public sealed class CommandRouterTests
         OccurredAt = DateTimeOffset.UnixEpoch,
     };
 
+    /// <summary>取一条出站消息里所有"文本类"段的文字（纯文本 + markdown 段的源码）。</summary>
+    /// <remarks>
+    /// markdown 段的正文也是文本：只取 <see cref="TextSegment"/> 的话，
+    /// 「有 markdown 能力就发 markdown 段」这条改动会在这里被读成"什么都没发"。
+    /// </remarks>
     private static IEnumerable<string> TextsOf(OutgoingMessage message) =>
-        message.Segments.OfType<TextSegment>().Select(s => s.Text);
+        message.Segments
+            .Select(segment => segment switch
+            {
+                TextSegment text => text.Text,
+                MarkdownSegment markdown => markdown.Text,
+                _ => null,
+            })
+            .Where(text => text is not null)
+            .Select(text => text!);
 
     // ══════════════════════════ 用例 ══════════════════════════
 
@@ -235,9 +248,46 @@ public sealed class CommandRouterTests
         Assert.Empty(sent.Segments.OfType<ImageSegment>());
         Assert.Contains("deepseek-chat", string.Concat(TextsOf(sent)));
 
+        // G8：发的是 **markdown 段**（不是纯文本段）—— 只有 markdown 段里 `**状态**` 才会被渲染，
+        // 发纯文本用户只会看到两个星号（B0 实测 + 复检 P2）。
+        var markdown = Assert.Single(sent.Segments.OfType<MarkdownSegment>());
+        Assert.Empty(sent.Segments.OfType<TextSegment>());
+        Assert.Contains("**状态**", markdown.Text, StringComparison.Ordinal);
+
         // 文本版被真的走了一次，出图版一次都没走
         Assert.Equal(1, command.TextCalls);
         Assert.Equal(0, command.ImageCalls);
+    }
+
+    [Fact]
+    public async Task Markdown_response_is_recorded_as_plain_text_so_history_keeps_the_body()
+    {
+        // 落库必须存 TextSegment：Messages.PlainText 列与历史回放（ChatAgent.RenderSegments）
+        // 都只认文本段，把 markdown 段直接写进库会让「[命令结果]」在历史里变成空白。
+        var channel = new ScriptedChannel(
+            ChannelCapabilities.Text | ChannelCapabilities.Image | ChannelCapabilities.Markdown);
+        var store = new RecordingStore();
+
+        await Router(channel, new StatusLikeCommand(), store).TryExecuteAsync(Message(), Role.Normal);
+
+        var recorded = Assert.Single(store.Commands);
+        var text = Assert.Single(recorded.Segments.OfType<TextSegment>());
+        Assert.Empty(recorded.Segments.OfType<MarkdownSegment>());
+        Assert.Contains("deepseek-chat", text.Text, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public async Task Channel_without_markdown_gets_a_plain_text_segment()
+    {
+        // 没有 markdown 能力的通道（NapCat / 抖音）发纯文本段：原样文本，星号难看但不丢内容
+        var channel = new ScriptedChannel(ChannelCapabilities.Text);
+
+        await Router(channel, new StatusLikeCommand()).TryExecuteAsync(Message(), Role.Normal);
+
+        var sent = Assert.Single(channel.Attempts);
+        var text = Assert.Single(sent.Segments.OfType<TextSegment>());
+        Assert.Empty(sent.Segments.OfType<MarkdownSegment>());
+        Assert.Contains("deepseek-chat", text.Text, StringComparison.Ordinal);
     }
 
     [Fact]

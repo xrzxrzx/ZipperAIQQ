@@ -201,6 +201,8 @@ public sealed class QqBotChannel : IMessageChannel, IContactDirectory, IRecovera
     /// <para>分流规则（同一批片段可能拆成多条消息，因为官方的 <c>msg_type</c> 是互斥的）：</para>
     /// <list type="number">
     ///   <item>有 <see cref="MentionSegment"/>（或文本里已带 @ 标签）→ <c>msg_type=2</c> markdown（@ 只在 md 里生效）；</item>
+    ///   <item>有 <see cref="MarkdownSegment"/> → 同样 <c>msg_type=2</c>（G8：纯排版内容也要渲染，
+    ///         否则 <c>**状态**</c> 会字面显示星号）；</item>
     ///   <item>纯文本 → <c>msg_type=0</c>（顺带剥掉 @ 标签，纯文本里它是废字符）；</item>
     ///   <item>图片 → 先转存换 <c>file_info</c>，再 <c>msg_type=7</c>（一条一个，文本单独发）。</item>
     /// </list>
@@ -231,7 +233,7 @@ public sealed class QqBotChannel : IMessageChannel, IContactDirectory, IRecovera
             ?? message.Segments.OfType<ReplySegment>().LastOrDefault()?.MessageId;
 
         var textSegments = message.Segments
-            .Where(s => s is TextSegment or MentionSegment)
+            .Where(s => s is TextSegment or MentionSegment or MarkdownSegment)
             .ToList();
 
         var images = message.Segments.OfType<ImageSegment>().ToList();
@@ -246,7 +248,8 @@ public sealed class QqBotChannel : IMessageChannel, IContactDirectory, IRecovera
 
         if (textSegments.Count > 0)
         {
-            var asMarkdown = QqBotMessageComposer.HasMention(textSegments)
+            var asMarkdown = QqBotMessageComposer.HasMarkdown(textSegments)
+                || QqBotMessageComposer.HasMention(textSegments)
                 || QqBotMessageComposer.HasRawAtTag(textSegments);
 
             JsonObject body;
@@ -256,7 +259,8 @@ public sealed class QqBotChannel : IMessageChannel, IContactDirectory, IRecovera
                 var markdown = QqBotMessageComposer.ComposeMarkdown(textSegments);
                 if (string.IsNullOrWhiteSpace(markdown))
                 {
-                    throw new ContentInvalidException(PlatformName, "markdown 内容为空（@ 片段缺少 id？）。");
+                    throw new ContentInvalidException(
+                        PlatformName, "markdown 内容为空（@ 片段缺少 id，或 markdown 段是空白？）。");
                 }
 
                 body = QqBotMessageComposer.MarkdownBody(markdown, window?.MessageId, NextSeq(window));

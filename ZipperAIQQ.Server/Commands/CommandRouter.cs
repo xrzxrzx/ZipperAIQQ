@@ -172,6 +172,15 @@ public sealed class CommandRouter
     }
 
     /// <summary>
+    /// 本通道能不能渲染 markdown（<see cref="ChannelCapabilities.Markdown"/>）。
+    /// </summary>
+    /// <remarks>
+    /// 判据只看能力位，不看平台名（接缝 B）。为真时命令正文发 <see cref="MarkdownSegment"/>；
+    /// 为假时发 <see cref="TextSegment"/>（原样文本，星号难看但内容齐全）。
+    /// </remarks>
+    private bool UsesMarkdown => _channel.Capabilities.HasFlag(ChannelCapabilities.Markdown);
+
+    /// <summary>
     /// 本通道上"命令结果"该不该渲成图：只有"吃图片、但吃不了富文本"时才渲。
     /// </summary>
     /// <remarks>
@@ -271,21 +280,55 @@ public sealed class CommandRouter
         return notice;
     }
 
-    /// <summary>发一条纯文本（含落库）。</summary>
+    /// <summary>
+    /// 发一段文本（含落库）。**有 markdown 能力的通道发 <see cref="MarkdownSegment"/>**。
+    /// </summary>
+    /// <remarks>
+    /// <para>
+    /// 命令正文本来就带 markdown 记号（<c>**状态**</c>、反引号），而官方通道只有
+    /// <c>msg_type=2</c> 才渲染 —— 以前这里一律发 <see cref="TextSegment"/>，
+    /// 用户看到的是字面星号（B0 实测 + 复检 P2）。
+    /// </para>
+    /// <para>
+    /// ⚠️ 落库仍存**纯文本段**：<c>Messages.PlainText</c> 列与历史回放
+    /// （<c>ChatAgent.RenderSegments</c>）都只认 <see cref="TextSegment"/>，
+    /// 直接把 markdown 段写进库会让「[命令结果]」在历史里变成空白。
+    /// </para>
+    /// </remarks>
     /// <returns>成功 <c>null</c>；失败为**可读原因**。</returns>
     private Task<string?> SendTextAsync(ChatRef chat, string text, CancellationToken ct) =>
         TrySendAsync(
-            new OutgoingMessage { Chat = chat, Segments = [new TextSegment(text)] },
+            new OutgoingMessage
+            {
+                Chat = chat,
+                Segments =
+                [
+                    UsesMarkdown
+                        ? new MarkdownSegment(text)
+                        : new TextSegment(text),
+                ],
+            },
             chat,
-            ct);
+            ct,
+            storedSegments: [new TextSegment(text)]);
 
     /// <summary>
     /// 发出去 + 落库。**不把发送异常抛给调用方**：命令的回复发不出去时，
     /// 用户至少该收到一句人能看懂的话，而不是什么都没有。
     /// </summary>
+    /// <param name="outgoing">真正发出去的报文。</param>
+    /// <param name="chat">会话。</param>
+    /// <param name="ct">取消令牌。</param>
+    /// <param name="storedSegments">
+    /// 落库时用的段落（<c>null</c> = 与发出去的一致）。
+    /// 存在的唯一理由：markdown 段能发不能存（见 <see cref="SendTextAsync"/> 的 remarks）。
+    /// </param>
     /// <returns>成功 <c>null</c>；失败为该失败的**可读原因**。</returns>
     private async Task<string?> TrySendAsync(
-        OutgoingMessage outgoing, ChatRef chat, CancellationToken ct)
+        OutgoingMessage outgoing,
+        ChatRef chat,
+        CancellationToken ct,
+        IReadOnlyList<MessageSegment>? storedSegments = null)
     {
         try
         {
@@ -303,7 +346,11 @@ public sealed class CommandRouter
 
         try
         {
-            await _store.AppendCommandAsync(outgoing, "system", BeijingTime.Now, ct).ConfigureAwait(false);
+            var record = storedSegments is null
+                ? outgoing
+                : outgoing with { Segments = storedSegments };
+
+            await _store.AppendCommandAsync(record, "system", BeijingTime.Now, ct).ConfigureAwait(false);
         }
         catch (Exception ex)
         {
