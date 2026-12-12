@@ -28,7 +28,7 @@ public sealed partial class AccessViewModel : ObservableObject
     private readonly Dictionary<string, string> _platformLabelToCode = new(StringComparer.Ordinal);
 
     /// <summary>上一次成功加载的平台标签——切换失败要退回它。</summary>
-    private string _lastGoodPlatform = PlatformLabel(PlatformCatalog.DefaultPlatform);
+    private string _lastGoodPlatform = PlatformLabel(PlatformCatalog.ActiveQqPlatform);
 
     /// <summary>正在同步平台下拉时，别把 <see cref="SelectedPlatform"/> 的变化当成用户切换。</summary>
     private bool _applyingPlatform;
@@ -37,14 +37,16 @@ public sealed partial class AccessViewModel : ObservableObject
     {
         ArgumentNullException.ThrowIfNull(api);
         _api = api;
-        _platformLabelToCode[PlatformLabel(PlatformCatalog.DefaultPlatform)] = PlatformCatalog.DefaultPlatform;
+        // B7 ②：种子是**当前生效的** QQ 平台（qqbot），不是契约缺省的 qq ——
+        //        种子会被当成请求平台发给服务端，用 qq 等于一进来就停在下线平台上。
+        _platformLabelToCode[PlatformLabel(PlatformCatalog.ActiveQqPlatform)] = PlatformCatalog.ActiveQqPlatform;
     }
 
-    /// <summary>可选平台（界面标签）。首次响应回来前先放默认项，下拉不会空着。</summary>
-    public ObservableCollection<string> Platforms { get; } = [PlatformLabel(PlatformCatalog.DefaultPlatform)];
+    /// <summary>可选平台（界面标签）。首次响应回来前先放生效平台，下拉不会空着。</summary>
+    public ObservableCollection<string> Platforms { get; } = [PlatformLabel(PlatformCatalog.ActiveQqPlatform)];
 
     [ObservableProperty]
-    public partial string SelectedPlatform { get; set; } = PlatformLabel(PlatformCatalog.DefaultPlatform);
+    public partial string SelectedPlatform { get; set; } = PlatformLabel(PlatformCatalog.ActiveQqPlatform);
 
     /// <summary>平台行右侧的状态 / 错误提示；成功且无话说时为空（不占地方）。</summary>
     [ObservableProperty]
@@ -53,8 +55,8 @@ public sealed partial class AccessViewModel : ObservableObject
     /// <summary>当前选中的平台代码（下拉框里是标签，请求要代码）。</summary>
     private string CurrentPlatform =>
         string.IsNullOrWhiteSpace(SelectedPlatform)
-            ? PlatformCatalog.DefaultPlatform
-            : _platformLabelToCode.GetValueOrDefault(SelectedPlatform, PlatformCatalog.DefaultPlatform);
+            ? PlatformCatalog.ActiveQqPlatform
+            : _platformLabelToCode.GetValueOrDefault(SelectedPlatform, PlatformCatalog.ActiveQqPlatform);
 
     public ObservableCollection<string> OwnerOptions { get; } = [];
 
@@ -133,13 +135,14 @@ public sealed partial class AccessViewModel : ObservableObject
     private async Task SwitchPlatformAsync(string label)
     {
         var previous = _lastGoodPlatform;
-        // 三级兜底：① 标签→代码映射 ② 标签本身就是代码（qq / douyin）③ 默认平台
+        // 三级兜底：① 标签→代码映射 ② 标签本身就是代码（qq / douyin）③ 当前生效平台（qqbot）
         // 之前只查映射，映射没建好时切"抖音"会静默退回 qq —— 表现就是"抖音页显示 QQ 好友"。
+        // B7 ②：第三级从 qq 改成 qqbot —— 退回到一条已下线的通道，失败会被盖成"加载成功但空空如也"。
         var code =
             _platformLabelToCode.GetValueOrDefault(label)
             ?? (label.Equals("qq", StringComparison.OrdinalIgnoreCase) ? "qq"
                 : label.Equals("douyin", StringComparison.OrdinalIgnoreCase) ? "douyin"
-                : PlatformCatalog.DefaultPlatform);
+                : PlatformCatalog.ActiveQqPlatform);
 
         PlatformStatus = $"正在切到 {label}…";
         var error = await LoadForPlatformAsync(code).ConfigureAwait(true);
@@ -268,7 +271,7 @@ public sealed partial class AccessViewModel : ObservableObject
 
     /// <summary>
     /// 同步平台下拉：服务端回显优先，没回显就用请求时带的平台；
-    /// **旧服务端不返回 <c>platforms</c> 时退化成只有默认平台，不报错**。
+    /// **旧服务端不返回 <c>platforms</c> 时退化成只有当前生效平台，不报错**。
     /// </summary>
     private void SyncPlatforms(AccessDto data, string requestedPlatform)
     {
@@ -276,9 +279,11 @@ public sealed partial class AccessViewModel : ObservableObject
             ? requestedPlatform
             : data.Platform.Trim();
 
-        // 去重 + 保证回显的平台一定能选中（服务端理论上不会重复，防一手）
+        // 去重 + 保证回显的平台一定能选中（服务端理论上不会重复，防一手）。
+        // B7 ②：顺序由客户端的 KnownOrder 决定（服务端给的是注册顺序，抖音先注册），
+        //        去重也一并交给 PlatformCatalog.Order —— 它大小写不敏感，与标签同口径。
         List<string> codes = data.Platforms.Count > 0
-            ? [.. data.Platforms.Distinct(StringComparer.OrdinalIgnoreCase)]
+            ? PlatformCatalog.Order(data.Platforms)
             : [effective];
         if (!codes.Contains(effective, StringComparer.OrdinalIgnoreCase))
         {

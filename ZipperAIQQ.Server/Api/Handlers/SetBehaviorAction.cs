@@ -11,15 +11,21 @@ namespace ZipperAIQQ.Server.Api.Handlers;
 /// </summary>
 /// <remarks>
 /// <para>
-/// payload：<c>{ "platform": "qq", "replyMode": "jev", "notice": { "Poke": true } }</c>，都可省略
-/// （<c>platform</c> 缺省 <c>qq</c>，兼容老客户端）。
+/// payload：<c>{ "platform": "qqbot", "replyMode": "jev", "notice": { "Poke": true } }</c>，都可省略
+/// （<c>platform</c> 缺省 = 现役 QQ 平台 <c>qqbot</c>）。
 /// 未知的通知类型 / 未知平台直接拒绝 —— 静默忽略会让人以为"设置成功了"，
 /// 静默落到错的平台上更糟（改的是这一端，生效的是另一端）。
 /// </para>
 /// <para>
 /// **S3-D（决策六）起按平台写键**：<c>notice.reply:{platform}:{type}</c>（见
-/// <see cref="GetBehaviorAction.NoticeKey"/>）。只写新键；<c>qq</c> 额外**镜像一份老键**
-/// <c>notice.reply:{type}</c> —— 万一回退到旧版程序，开关不会突然变空。
+/// <see cref="GetBehaviorAction.NoticeKey"/>）。**只写现役键**：不镜像老键、也不双写上一代平台键
+/// —— 旧键只走读回退（见 <see cref="GetBehaviorAction.PreviousChannelNoticeKey"/>），
+/// 这样"用户已经配过的旧值"既读得出来、也不会被一次保存覆盖掉（B7 回归的修法）。
+/// </para>
+/// <para>
+/// ⚠️ 平台段跟着 <see cref="NoticeCatalog.QqPlatform"/> 走，B6 之后是 <c>qqbot</c>：
+/// 传 <c>"platform": "qq"</c>（上一条通道）会被当作**未知平台**拒绝并明确报错，
+/// 不再像以前那样"写进去但永远读不到"。
 /// </para>
 /// <para>
 /// 通知开关接受两种入参形态（老形态保持不变，新形态为了"一次提交多平台"）：

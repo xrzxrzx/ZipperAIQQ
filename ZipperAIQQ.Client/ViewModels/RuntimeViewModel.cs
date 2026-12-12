@@ -134,8 +134,22 @@ public sealed partial class RuntimeViewModel : ObservableObject
     [ObservableProperty]
     public partial bool FeedbackEnabled { get; set; }
 
-    [ObservableProperty]
-    public partial bool FeedbackRecall { get; set; } = true;
+    /// <summary>
+    /// 旧配置里是否还勾着「撤回消息（带原文）」——**只读、不展示、不可改**（B7 ③）。
+    /// </summary>
+    /// <remarks>
+    /// <para>
+    /// **为什么界面不再给这个勾**：官方平台没有撤回事件 —— <c>DELETE /v2/messages</c> 返回 200，
+    /// 但 12 秒内**零事件**（B0 实测 P-10）；<c>MessageRecalled</c> 在官方通道上永远不会触发，
+    /// 留着勾选框等于让人以为"勾了就有人通知我"。
+    /// </para>
+    /// <para>
+    /// **为什么还要记着它**：已经写进库的 <c>feedback.*.types = MessageRecalled</c>
+    /// （或旧键 <c>feedback.types</c>）不许因为"客户端按新表单重存一次"就被静默删掉 ——
+    /// 保存时原样带上，读得懂也留得住（服务端 <c>OwnerFeedbackService.DefaultTypes</c> 同一口径）。
+    /// </para>
+    /// </remarks>
+    private bool _legacyFeedbackRecall;
 
     [ObservableProperty]
     public partial bool FeedbackExternal { get; set; }
@@ -192,7 +206,9 @@ public sealed partial class RuntimeViewModel : ObservableObject
             var feedback = await _api.CallAsync<FeedbackDto>("getFeedback").ConfigureAwait(true);
             FeedbackEnabled = feedback?.Enabled == true;
             var types = feedback?.Types ?? [];
-            FeedbackRecall = types.Contains("MessageRecalled", StringComparer.OrdinalIgnoreCase);
+
+            // 旧值**照旧读得出来**（B7 ③）：官方平台不会触发它，但已经写进库的配置不能被一次重存抹掉
+            _legacyFeedbackRecall = types.Contains("MessageRecalled", StringComparer.OrdinalIgnoreCase);
             FeedbackExternal = types.Contains("ExternalMessage", StringComparer.OrdinalIgnoreCase);
             FeedbackTarget = feedback?.Target ?? string.Empty;
             FeedbackStatus = FeedbackEnabled ? "已开启" : "已关闭";
@@ -370,7 +386,10 @@ public sealed partial class RuntimeViewModel : ObservableObject
         try
         {
             var types = new List<string>();
-            if (FeedbackRecall)
+
+            // 这里**不是**还给用户"勾了撤回"：界面上已经没有那个勾了。
+            // 这是"原样保留旧值"——库里本来就有 MessageRecalled 的部署，重存一次不该把它吃掉。
+            if (_legacyFeedbackRecall)
             {
                 types.Add("MessageRecalled");
             }

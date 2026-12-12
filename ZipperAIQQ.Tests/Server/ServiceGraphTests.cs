@@ -60,5 +60,10 @@ public sealed class ServiceGraphTests
         });
 
         Assert.NotNull(provider);
+
+        // B7 ①：`IClientTransport` 的容器单例已删除 —— B6 之后**没有任何通道拥有它**，
+        // 留着它就是"一个谁也不连、IsConnected 恒 false"的僵尸单例（getStatus.channelConnected
+        // 与 WS qq.state 曾因此恒报未连接）。这条用例钉住"别再把它加回来"。
+        Assert.Null(provider.GetService<ZipperAIQQ.Transport.Client.IClientTransport>());
     }
 }

@@ -19,7 +19,7 @@ namespace ZipperAIQQ.Tests.Server;
 /// 这一层要验的恰恰是"键真的写成了什么样、旧键还能不能读"，换成假的 KV 就把要验的东西假掉了。
 /// </para>
 /// <para>
-/// 键名在断言里写**字面量**（<c>notice.reply:qq:Poke</c>）而不是调用 action 的键拼法工具：
+/// 键名在断言里写**字面量**（<c>notice.reply:qqbot:Poke</c>）而不是调用 action 的键拼法工具：
 /// 这个测试同时是**键形态的契约**——用被测代码生成期望值，就变成"自己验自己"了。
 /// </para>
 /// <para>
@@ -89,13 +89,14 @@ public sealed class BehaviorPlatformTests : IAsyncLifetime
     [Fact]
     public async Task GetBehavior_NoticesCarryPlatformAndPlatforms()
     {
-        var json = await RunAsync(NewGetBehavior(), """{ "platform": "qq" }""");
+        // B7：QQ 的平台段是 qqbot（B6 NapCat 下线，NoticeCatalog.QqPlatform 跟着换）
+        var json = await RunAsync(NewGetBehavior(), """{ "platform": "qqbot" }""");
 
-        Assert.Equal("qq", json.GetProperty("platform").GetString());
+        Assert.Equal("qqbot", json.GetProperty("platform").GetString());
 
         // S3-E 起通知类型分成两族：21 个 QQ 语义 + 4 个抖音语义（NoticeCatalog.PlatformOf）
         var platforms = Strings(json.GetProperty("platforms"));
-        Assert.Contains("qq", platforms);
+        Assert.Contains("qqbot", platforms);
         Assert.Contains("douyin", platforms);
 
         var notices = json.GetProperty("notices").EnumerateArray().ToList();
@@ -105,7 +106,7 @@ public sealed class BehaviorPlatformTests : IAsyncLifetime
         Assert.All(notices, item =>
         {
             var type = item.GetProperty("type").GetString();
-            var expected = type!.StartsWith("Douyin", StringComparison.Ordinal) ? "douyin" : "qq";
+            var expected = type!.StartsWith("Douyin", StringComparison.Ordinal) ? "douyin" : "qqbot";
             Assert.Equal(expected, item.GetProperty("platform").GetString());
         });
 
@@ -119,28 +120,32 @@ public sealed class BehaviorPlatformTests : IAsyncLifetime
         Assert.True(json.TryGetProperty("replyMode", out _));
         Assert.True(json.TryGetProperty("replyModes", out _));
 
-        // 查询平台只是回显（缺省 qq；显式给 douyin 也照样回显）
+        // 查询平台只是回显（缺省 = 现役 QQ 平台 qqbot；显式给 douyin 也照样回显）
         var douyin = await RunAsync(NewGetBehavior(), """{ "platform": "douyin" }""");
         Assert.Equal("douyin", douyin.GetProperty("platform").GetString());
+
+        var defaulted = await RunAsync(NewGetBehavior(), "{}");
+        Assert.Equal("qqbot", defaulted.GetProperty("platform").GetString());
     }
 
-    // ─────────────────────────── 写：新键 + qq 镜像旧键 ───────────────────────────
+    // ─────────────────────────── 写：只写现役平台键（不镜像旧键）───────────────────────────
 
     [Fact]
     public async Task SetBehavior_WritesPlatformKey()
     {
-        var json = await RunAsync(NewSetBehavior(), """{ "platform": "qq", "notice": { "Poke": true } }""");
+        var json = await RunAsync(NewSetBehavior(), """{ "platform": "qqbot", "notice": { "Poke": true } }""");
 
-        Assert.Equal("qq", json.GetProperty("platform").GetString());
+        Assert.Equal("qqbot", json.GetProperty("platform").GetString());
 
-        // 新键（带平台段）
-        Assert.Equal("1", await _settings.GetAsync("notice.reply:qq:Poke"));
+        // 现役键（带平台段）
+        Assert.Equal("1", await _settings.GetAsync("notice.reply:qqbot:Poke"));
 
-        // 旧键也被写了一份：回退到旧版程序时开关不会突然变空
-        Assert.Equal("1", await _settings.GetAsync("notice.reply:Poke"));
+        // B7：**不再镜像**旧键 —— 旧键是"用户已经配过的历史值"，一次保存不许覆盖它
+        Assert.Null(await _settings.GetAsync("notice.reply:Poke"));
+        Assert.Null(await _settings.GetAsync("notice.reply:qq:Poke"));
 
         // 读回来是开的
-        var behavior = await RunAsync(NewGetBehavior(), """{ "platform": "qq" }""");
+        var behavior = await RunAsync(NewGetBehavior(), """{ "platform": "qqbot" }""");
         Assert.True(FindNotice(behavior, "Poke").GetProperty("enabled").GetBoolean());
     }
 
@@ -149,7 +154,7 @@ public sealed class BehaviorPlatformTests : IAsyncLifetime
     [Fact]
     public async Task SetBehavior_LegacyKeyStillRead()
     {
-        // 单平台时代的老配置：只有旧键，没有任何 notice.reply:qq:*
+        // 单平台时代的老配置：只有裸键，没有任何带平台段的键
         await _settings.SetAsync("notice.reply:Poke", "1");
 
         var json = await RunAsync(NewGetBehavior(), "{}");
@@ -157,6 +162,7 @@ public sealed class BehaviorPlatformTests : IAsyncLifetime
 
         // 回退**不写回**（惰性迁移）：读一次不该偷偷造出新键
         Assert.Null(await _settings.GetAsync("notice.reply:qq:Poke"));
+        Assert.Null(await _settings.GetAsync("notice.reply:qqbot:Poke"));
     }
 
     // ─────────────────────────── 校验：未知平台直接 400 ───────────────────────────
@@ -171,8 +177,21 @@ public sealed class BehaviorPlatformTests : IAsyncLifetime
         Assert.Contains("telegram", ex.Message);
 
         // 一个键都没写：绝不静默落到错的平台 / 旧键上
-        Assert.Null(await _settings.GetAsync("notice.reply:qq:Poke"));
+        Assert.Null(await _settings.GetAsync("notice.reply:qqbot:Poke"));
         Assert.Null(await _settings.GetAsync("notice.reply:Poke"));
+    }
+
+    [Fact]
+    public async Task SetBehavior_PreviousQqPlatform_IsRejectedNotSilentlyWritten()
+    {
+        // 上一条通道的平台标识（qq）现在不是已知平台：**明确报错**，
+        // 而不是"写进 notice.reply:qq:* 但运行时只读 qqbot"——看起来保存成功、实际永不生效。
+        var ex = await Assert.ThrowsAsync<ApiException>(async () =>
+            await RunAsync(NewSetBehavior(), """{ "platform": "qq", "notice": { "Poke": true } }"""));
+
+        Assert.Equal(ApiResponse.BadRequest, ex.Code);
+        Assert.Contains("qq", ex.Message);
+        Assert.Null(await _settings.GetAsync("notice.reply:qq:Poke"));
     }
 
     // ─────────────────────────── 平台隔离：各读各的 ───────────────────────────
@@ -183,14 +202,15 @@ public sealed class BehaviorPlatformTests : IAsyncLifetime
         await RunAsync(NewSetBehavior(), """{ "platform": "douyin", "notice": { "Poke": true } }""");
 
         Assert.Equal("1", await _settings.GetAsync("notice.reply:douyin:Poke"));
-        // 没碰 qq 的键，也没镜像老键（老键是 qq 专属）
+        // 没碰 QQ 的键（现役 qqbot / 上一代 qq 都没碰），也没镜像裸键
+        Assert.Null(await _settings.GetAsync("notice.reply:qqbot:Poke"));
         Assert.Null(await _settings.GetAsync("notice.reply:qq:Poke"));
         Assert.Null(await _settings.GetAsync("notice.reply:Poke"));
 
-        // 反过来改 qq，也不影响抖音
-        await RunAsync(NewSetBehavior(), """{ "platform": "qq", "notice": { "Poke": false } }""");
+        // 反过来改 QQ，也不影响抖音
+        await RunAsync(NewSetBehavior(), """{ "platform": "qqbot", "notice": { "Poke": false } }""");
 
-        Assert.Equal("0", await _settings.GetAsync("notice.reply:qq:Poke"));
+        Assert.Equal("0", await _settings.GetAsync("notice.reply:qqbot:Poke"));
         Assert.Equal("1", await _settings.GetAsync("notice.reply:douyin:Poke"));
     }
 
@@ -201,7 +221,7 @@ public sealed class BehaviorPlatformTests : IAsyncLifetime
     {
         await RunAsync(NewSetBehavior(), """
             {
-              "platform": "qq",
+              "platform": "qqbot",
               "notices": [
                 { "type": "GroupBan", "enabled": true, "platform": "douyin" },
                 { "type": "Poke", "enabled": true }
@@ -211,11 +231,11 @@ public sealed class BehaviorPlatformTests : IAsyncLifetime
 
         // 自带 platform 的按单项写
         Assert.Equal("1", await _settings.GetAsync("notice.reply:douyin:GroupBan"));
-        Assert.Null(await _settings.GetAsync("notice.reply:qq:GroupBan"));
+        Assert.Null(await _settings.GetAsync("notice.reply:qqbot:GroupBan"));
 
-        // 没带的按顶层 platform（qq）写，且镜像旧键
-        Assert.Equal("1", await _settings.GetAsync("notice.reply:qq:Poke"));
-        Assert.Equal("1", await _settings.GetAsync("notice.reply:Poke"));
+        // 没带的按顶层 platform（qqbot）写；不镜像旧键
+        Assert.Equal("1", await _settings.GetAsync("notice.reply:qqbot:Poke"));
+        Assert.Null(await _settings.GetAsync("notice.reply:Poke"));
     }
 
     // ─────────────────────────── 帮手 ───────────────────────────

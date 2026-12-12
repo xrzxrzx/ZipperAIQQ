@@ -5,6 +5,8 @@ using Microsoft.AspNetCore.Builder;
 using Microsoft.AspNetCore.Http;
 using Microsoft.Extensions.DependencyInjection;
 using Serilog;
+using ZipperAIQQ.Channel;
+using ZipperAIQQ.Channel.Reliability;
 using ZipperAIQQ.Server.Dto;
 
 namespace ZipperAIQQ.Server.Api;
@@ -78,9 +80,19 @@ public static class EventEndpoint
                 await SendAsync(socket, BuildFrame("hello", EventBroadcaster.HelloData()), linked.Token)
                     .ConfigureAwait(false);
 
-                // 连上先给一次当前通道状态，客户端不必再发命令查
-                var transport = context.RequestServices.GetRequiredService<Transport.Client.IClientTransport>();
-                await SendAsync(socket, BuildFrame("qq.state", new { connected = transport.IsConnected }), linked.Token)
+                // 连上先给一次当前通道状态，客户端不必再发命令查。
+                //
+                // ⚠️ **事件名 `qq.state` 是历史包袱，不是"NapCat 通道"的意思**（B6 之后 QQ 走官方通道）：
+                //    客户端与外部脚本按这个名字订阅，改名 = 破坏既有契约，所以名字留着；
+                //    含义已经是"当前生效的 QQ 通道（`qqbot`）的连通性"。
+                //
+                // 数据来源也换了：以前读容器里那个 `IClientTransport` 单例，而 B6 之后**没有通道拥有它**
+                // → `IsConnected` 恒为 false（"明明连着却报断线"）。现在与 `getStatus.channelConnected`
+                // 走同一个口径（<see cref="ChannelConnectivity"/> → `IRecoverableChannel.IsConnected`）。
+                var activeChannel = context.RequestServices.GetRequiredService<IMessageChannel>();
+                var recoverable = context.RequestServices.GetRequiredService<IEnumerable<IRecoverableChannel>>();
+                var connected = ChannelConnectivity.IsConnected(activeChannel.Platform, recoverable);
+                await SendAsync(socket, BuildFrame("qq.state", new { connected }), linked.Token)
                     .ConfigureAwait(false);
 
                 while (!linked.IsCancellationRequested)

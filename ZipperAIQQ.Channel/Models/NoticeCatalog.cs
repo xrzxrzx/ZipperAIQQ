@@ -1,3 +1,5 @@
+using ZipperAIQQ.Channel.QqBot;
+
 namespace ZipperAIQQ.Channel.Models;
 
 /// <summary>
@@ -23,8 +25,28 @@ namespace ZipperAIQQ.Channel.Models;
 /// </remarks>
 public static class NoticeCatalog
 {
-    /// <summary>QQ 平台标识（与 <c>ChatRef.Platform</c> 同口径）。</summary>
-    public const string QqPlatform = "qq";
+    /// <summary>
+    /// QQ 平台标识（与 <c>ChatRef.Platform</c> 同口径）。
+    /// </summary>
+    /// <remarks>
+    /// <para>
+    /// ⚠️ **常量名是历史包袱，值已经跟随现役平台**：NapCat / OneBot 11 时代这里是 <c>qq</c>，
+    /// B6（2026-12-12）NapCat 下线后 QQ 只剩官方通道，所以值改成 <c>qqbot</c>
+    /// （取值直接引 <see cref="QqBotChannel.PlatformName"/>，不写第二份字面量）。
+    /// 名字没改：它是"QQ 这一家的平台"的意思，不是"NapCat 那个驱动"。
+    /// </para>
+    /// <para>
+    /// <b>为什么必须跟着改（B7 回归）</b>：通知是从<b>通道</b>来的，B6 之后
+    /// <see cref="IncomingNotice.Chat"/> 的平台是 <c>qqbot</c>，而本表还写 <c>qq</c>
+    /// ⇒ 客户端按 <c>qq</c> 写 <c>notice.reply:qq:{type}</c>、运行时按 <c>qqbot</c> 读
+    /// <c>notice.reply:qqbot:{type}</c>，**用户配的通知开关一条都不生效，且没有任何报错**。
+    /// </para>
+    /// <para>
+    /// 旧键（<c>notice.reply:qq:{type}</c> / 单平台时代的 <c>notice.reply:{type}</c>）
+    /// **读得出来**：回退口径在 <c>Server.Notices.NoticeSettings.ReadAsync</c>，别在这里处理。
+    /// </para>
+    /// </remarks>
+    public const string QqPlatform = QqBotChannel.PlatformName;
 
     /// <summary>抖音平台标识。</summary>
     public const string DouyinPlatform = "douyin";
@@ -32,8 +54,13 @@ public static class NoticeCatalog
     /// <summary>某通知类型属于哪个平台。</summary>
     /// <remarks>
     /// 判定口径：**语义属于哪个平台就归哪个平台**（不是"从哪条连接来的"）。
-    /// <see cref="NoticeType.Unknown"/> 归 QQ —— 它是从 QQ（OneBot）事件里兜底出来的，
+    /// <see cref="NoticeType.Unknown"/> 归 QQ —— 它是从 QQ 事件里兜底出来的，
     /// 且文档明确"原始类型串保留在 <see cref="IncomingNotice.RawType"/>"，排查时看那个。
+    /// <para>
+    /// ⚠️ 这里的"QQ"是<see cref="QqPlatform"/>（现役 <c>qqbot</c>）：
+    /// 开关键的平台段、"运行与行为"页的分组都从这里推导，写错一个平台段就是
+    /// "配了不生效"（B7 回归的根因）。
+    /// </para>
     /// </remarks>
     public static string PlatformOf(NoticeType type) => type switch
     {

@@ -15,10 +15,16 @@ namespace ZipperAIQQ.Server.Api.Handlers;
 /// </para>
 /// <para>
 /// **S3-D（决策六）起通知开关按平台**：键形如 <c>notice.reply:{platform}:{type}</c>
-/// （见 <see cref="NoticeKey"/>）。读**新键优先**，读不到时**仅 qq** 回退单平台时代的老键
-/// <c>notice.reply:{type}</c>（见 <see cref="LegacyNoticeKey"/>）—— 老配置不用迁移，也不会丢开关。
-/// 写入由 <see cref="SetBehaviorAction"/> 负责：只写新键，qq 额外镜像一份老键，
-/// 这样回退到旧版程序时开关不会突然"变空"。
+/// （见 <see cref="NoticeKey"/>）。读**现役平台键优先**，读不到时**仅 QQ** 依次回退
+/// 「上一代平台键 <c>notice.reply:qq:{type}</c>」（见 <see cref="PreviousChannelNoticeKey"/>）→
+/// 「单平台时代裸键 <c>notice.reply:{type}</c>」（见 <see cref="LegacyNoticeKey"/>）——
+/// 老配置不用迁移，也不会丢开关。
+/// </para>
+/// <para>
+/// ⚠️ **B7 回归**：B6 之后通知的平台标识是 <c>qqbot</c>，而本表按 <see cref="NoticeCatalog.PlatformOf"/>
+/// 出平台段。以前它返回 <c>qq</c> ⇒ 客户端写 <c>notice.reply:qq:{type}</c>、运行时按 <c>qqbot</c> 读，
+/// **开关全线失效且无报错**。现在 <see cref="NoticeCatalog.QqPlatform"/> 就是 <c>qqbot</c>，
+/// 写入由 <see cref="SetBehaviorAction"/> 负责、**只写现役键**（不再镜像旧键）。
 /// </para>
 /// <para>
 /// 键的拼法与平台名规范化集中在本类：<see cref="SetBehaviorAction"/> 要用同一套。
@@ -84,10 +90,14 @@ public sealed class GetBehaviorAction : IApiAction
         NoticeType.MessageRecalled,
     ];
 
-    /// <summary>默认平台（缺省参数、老配置的归属 = <c>qq</c>）。</summary>
+    /// <summary>默认平台（缺省参数的归属 = 现役 QQ 平台 <c>qqbot</c>）。</summary>
     /// <remarks>
     /// 不用 <c>const</c>：跨程序集的 <c>const</c> 会被**编译进调用方**，
     /// 哪天口径变了要全量重编才生效。
+    /// <para>
+    /// 老配置**不需要**靠它兜：历史键（<c>notice.reply:qq:*</c> / <c>notice.reply:*</c>）
+    /// 由 <see cref="ReadNoticeValueAsync"/> 的回退链负责读出来。
+    /// </para>
     /// </remarks>
     public static readonly string DefaultPlatform = NoticeCatalog.QqPlatform;
 
@@ -167,14 +177,18 @@ public sealed class GetBehaviorAction : IApiAction
     public static string NoticeKey(string platform, NoticeType type) =>
         Notices.NoticeSettings.Key(platform, type);
 
-    /// <summary>单平台时代的老键：<c>notice.reply:{type}</c>（只读回退 + qq 镜像写）。</summary>
+    /// <summary>上一代 QQ 平台键：<c>notice.reply:qq:{type}</c>（只读回退）。</summary>
+    public static string PreviousChannelNoticeKey(NoticeType type) =>
+        Notices.NoticeSettings.PreviousChannelKey(type);
+
+    /// <summary>单平台时代的裸键：<c>notice.reply:{type}</c>（只读回退）。</summary>
     public static string LegacyNoticeKey(NoticeType type) => Notices.NoticeSettings.LegacyKey(type);
 
-    /// <summary>这个平台是否要镜像写老键（只有 <see cref="NoticeCatalog.QqPlatform"/> 有老键）。</summary>
+    /// <summary>这个平台是否有"上一代键"可回退（只有 <see cref="NoticeCatalog.QqPlatform"/> 有）。</summary>
     public static bool HasLegacyKeys(string platform) =>
         Notices.NoticeSettings.HasLegacyKeys(platform);
 
-    /// <summary>读某平台某通知类型的开关值（新键优先，仅 qq 回退老键）。</summary>
+    /// <summary>读某平台某通知类型的开关值（现役键优先，仅 QQ 回退两代旧键）。</summary>
     /// <remarks>
     /// 回退**不写回**：迁移是惰性的 —— 只要不写新键，老键就一直读得到，
     /// 用户不会因为一次升级被动改配置（与 S3-C 的 access 键同一口径）。

@@ -47,7 +47,7 @@
         <StackPanel Spacing="16" HorizontalAlignment="Stretch">
 
             <TextBlock Text="工具管理" Style="{StaticResource PageTitleStyle}" />
-            <TextBlock Text="工具 / 命令 / NapCat API 的开关与最低角色；保存后立即生效。每类按平台分组：通用 / QQ 专用 / 抖音专用"
+            <TextBlock Text="工具 / 命令的开关与最低角色；保存后立即生效。每类按平台分组：通用 / QQ 专用 / 抖音专用。「平台 API」分组已随 NapCat 归档下线，不再展示。"
                        Style="{StaticResource CaptionStyle}" Margin="0,-8,0,4" />
 
             <StackPanel Orientation="Horizontal" Spacing="10">
@@ -75,15 +75,6 @@
                     <TextBlock Text="命令权限：Normal = 所有人；Admin = 管理员；Owner = 仅主人"
                                Style="{StaticResource CaptionStyle}" TextWrapping="Wrap" />
                     <ItemsControl ItemsSource="{x:Bind Vm.Commands}" ItemTemplate="{StaticResource PolicyGroupTemplate}" />
-                </StackPanel>
-            </Border>
-
-            <Border Style="{StaticResource CardStyle}">
-                <StackPanel Spacing="8">
-                    <TextBlock Text="NapCat API" Style="{StaticResource SectionHeaderStyle}" />
-                    <TextBlock Text="只读 API 默认所有人可用；写操作默认仅管理员。这里只能收紧，不能放开白名单。"
-                               Style="{StaticResource CaptionStyle}" TextWrapping="Wrap" />
-                    <ItemsControl ItemsSource="{x:Bind Vm.ChannelApis}" ItemTemplate="{StaticResource PolicyGroupTemplate}" />
                 </StackPanel>
             </Border>
         </StackPanel>

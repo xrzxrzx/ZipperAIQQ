@@ -44,6 +44,33 @@ internal static class QqBotTestEnv
         return new Scope(previous);
     }
 
+    /// <summary>
+    /// 在 <c>using</c> 作用域内保证环境里**没有** AppSecret，退出时还原。
+    /// </summary>
+    /// <remarks>
+    /// 为什么这个也要拿锁：断言"缺 secret 必须拒绝启动"的用例与
+    /// <see cref="WithAppSecret"/> 是**同一份进程级变量**的两面 —— 不拿锁时，
+    /// 另一个类正在临时塞 secret，这条用例就会莫名加载成功再变红
+    /// （2026-12-12 实测偶发：单跑绿、整跑红，正是这里漏了锁）。
+    /// </remarks>
+    public static IDisposable WithNoAppSecret()
+    {
+        Monitor.Enter(Gate);
+        var previous = Environment.GetEnvironmentVariable("ZIPPER_QQBOT_SECRET");
+
+        try
+        {
+            Environment.SetEnvironmentVariable("ZIPPER_QQBOT_SECRET", null);
+        }
+        catch
+        {
+            Monitor.Exit(Gate);
+            throw;
+        }
+
+        return new Scope(previous);
+    }
+
     private sealed class Scope(string? previous) : IDisposable
     {
         private bool _disposed;

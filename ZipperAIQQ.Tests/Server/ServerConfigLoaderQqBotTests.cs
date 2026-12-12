@@ -136,6 +136,10 @@ public sealed class ServerConfigLoaderQqBotTests : IDisposable
     [Fact]
     public void AppSecret_in_yaml_is_ignored_and_startup_still_refuses()
     {
+        // 这条用例的前提是"环境里没有 ZIPPER_QQBOT_SECRET" —— 拿锁把它变成真的前提：
+        // 别的测试类正在临时塞 secret 时，不拿锁就会偶发"加载成功"再变红（2026-12-12 实测到）。
+        using var noSecret = QqBotTestEnv.WithNoAppSecret();
+
         // 关键用例：YAML 里明明写了 secret，也必须当它不存在 —— 因为它只该来自环境变量。
         File.WriteAllText(_path, """
 

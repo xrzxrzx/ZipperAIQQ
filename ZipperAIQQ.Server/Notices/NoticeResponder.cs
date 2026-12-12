@@ -28,7 +28,12 @@ namespace ZipperAIQQ.Server.Notices;
 /// 平台取<b>通知发生的那个会话</b>（<see cref="InboundEvent.Chat"/> 的 Platform），
 /// 不是通道的默认平台 —— 复合通道下"在哪收到的"才决定"该读哪一端的开关"。
 /// 读取统一走 <see cref="GetBehaviorAction.ReadNoticeValueAsync"/>：那里管着
-/// 「新键优先、仅 qq 回退旧键」的唯一口径，本类**不要**自己拼键。
+/// 「现役键优先、仅 QQ 回退两代旧键（<c>notice.reply:qq:*</c> → <c>notice.reply:*</c>）」的唯一口径，
+/// 本类**不要**自己拼键。
+/// </para>
+/// <para>
+/// ⚠️ B6 之后 QQ 会话的平台是 <c>qqbot</c>（不是 <c>qq</c>）：<see cref="NoticeCatalog.PlatformOf"/>
+/// 与 <see cref="Notices.NoticeSettings"/> 的口径必须一致，否则"配了不生效"且无报错（B7 回归）。
 /// </para>
 /// </remarks>
 public sealed class NoticeResponder
@@ -150,9 +155,10 @@ public sealed class NoticeResponder
     /// <param name="ct">取消令牌。</param>
     /// <remarks>
     /// 读键的口径统一交给 <see cref="GetBehaviorAction.ReadNoticeValueAsync"/>：
-    /// 新键 <c>notice.reply:{platform}:{type}</c> 优先，**仅 qq** 回退单平台时代的老键
-    /// <c>notice.reply:{type}</c>。两处各写一遍回退逻辑迟早漂移（一边漏了回退、
-    /// 一边把平台段写错），所以这里只做"值 → 布尔"的翻译。
+    /// 现役键 <c>notice.reply:{platform}:{type}</c> 优先，**仅 QQ** 回退上一代平台键
+    /// <c>notice.reply:qq:{type}</c>，再回退单平台时代的裸键 <c>notice.reply:{type}</c>。
+    /// 两处各写一遍回退逻辑迟早漂移（一边漏了回退、一边把平台段写错），
+    /// 所以这里只做"值 → 布尔"的翻译。
     /// </remarks>
     public async Task<bool> IsEnabledAsync(
         NoticeType type,

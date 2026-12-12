@@ -71,12 +71,12 @@ public static partial class ServiceRegistration
             new ChatFilter(BuildFilterOptions(options), Access.AccessKeys.DefaultPlatform));
 
         // ── 通道（内层平台通道 + 外层节流）──
-        // 这个单例从 NapCat 时代起就是"内层通道用的那条连接"：
-        // 现在没有内层 QQ 通道了，但 getStatus / WS hello 帧仍按接口取它（历史契约），
-        // 所以保留注册 —— 它**不再连接任何东西**，取到的 IsConnected 恒为 false。
-        // 官方通道用的是自己 new 出来的 ClientTransport（见下），不吃这个实例。
-        services.AddSingleton<IClientTransport>(sp =>
-            new ClientTransport(sp.GetRequiredService<ILogger>()));
+        // ⚠️ 这里**不再**注册 `IClientTransport` 单例（B7 ①）：
+        //    NapCat 时代它的用途是"内层通道用的那条连接"，NapCat 下线后**没有任何通道拥有它**
+        //    （官方通道自己 new 一条 ClientTransport，见下），却还有两个消费者按接口取它
+        //    —— getStatus.channelConnected 与 WS `qq.state` 帧 —— 于是它们恒读 false。
+        //    两个消费点已改为按平台取 `IRecoverableChannel.IsConnected`（见 `Api/ChannelConnectivity`），
+        //    单例随之删除；留着它只会让人以为"服务端还连着一条 QQ 连接"。
         // 通道健康与看门狗：平台只实现 IRecoverableChannel，循环/退避/熔断共用一份
         services.AddSingleton(sp => sp.GetRequiredService<Configuration.ServerOptions>().ChannelReliability);
         services.AddSingleton(sp => sp.GetRequiredService<Configuration.ServerOptions>().Alerts);
@@ -131,9 +131,9 @@ public static partial class ServiceRegistration
             var http = sp.GetRequiredService<IHttpClientFactory>().CreateClient("qqbot");
             var qqbot = sp.GetRequiredService<Configuration.ServerOptions>().QqBot;
 
-            // ⚠️ 必须用**自己的** ClientTransport，不要复用容器里那个 IClientTransport 单例：
-            //    那是给"历史内层通道"留的位置，两个通道共用一个实例会互相覆盖
-            //    EventHandler —— 入站帧会全进错通道（且表现为"某一侧永远收不到消息"）。
+            // ⚠️ 必须用**自己的** ClientTransport（容器里已没有 `IClientTransport` 单例可复用，B7 ①）：
+            //    两个通道共用一个实例会互相覆盖 EventHandler —— 入站帧会全进错通道
+            //    （且表现为"某一侧永远收不到消息"）。抖音那条走 sidecar，不经过这里。
             var transport = new ClientTransport(logger);
 
             var auth = new QqBotAuth(
