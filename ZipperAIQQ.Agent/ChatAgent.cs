@@ -1190,15 +1190,12 @@ public sealed class ChatAgent : IChatAgent
     /// </remarks>
     /// <summary>平台的中文名（只用于给模型看的文字，未登记的平台原样返回）。</summary>
     /// <remarks>
-    /// 与客户端展示名分开维护是有意的：这是**提示词**里的字，改了会影响模型措辞；
-    /// 客户端文案变了不该牵动模型的自我认知。
+    /// 文案只有一处（<see cref="ToolPlatforms.DisplayName"/>）：<c>qq</c> 与 <c>qqbot</c> 对用户都是「QQ」，
+    /// 官方平台带括号注记，用来区分两套身份（QQ 号 vs 32 位 openid）。
+    /// 这是**提示词**里的字，改它会牵动模型措辞 —— 正因如此才和客户端 UI 共用同一份，
+    /// 免得"改了一边忘了另一边"；将来真要分叉就在本方法里分，不要另写一张表。
     /// </remarks>
-    private static string PlatformLabel(string platform) => platform?.ToLowerInvariant() switch
-    {
-        "qq" => "QQ",
-        "douyin" => "抖音",
-        _ => string.IsNullOrWhiteSpace(platform) ? "未知平台" : platform,
-    };
+    private static string PlatformLabel(string platform) => ToolPlatforms.DisplayName(platform);
 
     private string BuildCapabilityNote(Role role)
     {

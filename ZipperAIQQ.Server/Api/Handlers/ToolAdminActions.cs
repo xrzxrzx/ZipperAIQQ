@@ -40,24 +40,12 @@ public sealed class GetToolCatalogAction : IApiAction
 
     /// <summary>把平台标志位拆成平台标识数组（供客户端分组）。</summary>
     /// <remarks>
-    /// ⚠️ 这里**刻意用字面量** `qq` / `douyin`：Agent 层的 <c>ToolPlatforms</c> 是标志位，
-    /// 而这里是 wire 契约里的平台标识，两者同名但不是一回事（后者与 <c>ChatRef.Platform</c> 同口径）。
+    /// 转换本身在 <see cref="ToolPlatforms.IdsOf"/>：那里遍历 <c>ToolPlatforms.Known</c> 全表，
+    /// 加平台时不会漏翻这一段（这段原本是手写 <c>if</c>，加 <c>qqbot</c> 时就漏了）。
+    /// 标识与 <c>ChatRef.Platform</c> 同口径，不写字面量。
     /// </remarks>
-    private static List<string> ToPlatformIds(ToolPlatform platforms)
-    {
-        var ids = new List<string>(2);
-        if (platforms.HasFlag(ToolPlatform.Qq))
-        {
-            ids.Add("qq");
-        }
-
-        if (platforms.HasFlag(ToolPlatform.Douyin))
-        {
-            ids.Add("douyin");
-        }
-
-        return ids;
-    }
+    private static List<string> ToPlatformIds(ToolPlatform platforms) =>
+        ToolPlatforms.IdsOf(platforms).ToList();
 
     private static string CategoryLabel(PolicyCategory category) => category switch
     {
