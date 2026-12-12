@@ -473,9 +473,10 @@ public sealed class SqliteSessionMigrationStore : ISessionMigrationStore
 
         if (Rows("ScheduleTasks") > 0)
         {
+            // 2026-12-13 起投递目标会一起改写，这条提示从"警告"降级为"告知"：
             warnings.Add(
-                "定时任务只改写 SessionId：执行器按行里的 Platform / ChatId 决定发往哪里，" +
-                "所以这些任务迁移后仍会发往旧平台。要真正切到官方平台，请在客户端重建这些任务。");
+                "这些定时任务的投递目标（Platform / ChatId）会跟着改写到目标会话，" +
+                "迁移后照常在原时间点触发；如果其中有你不想再跑的，请在客户端删掉它们。");
         }
 
         return warnings;
