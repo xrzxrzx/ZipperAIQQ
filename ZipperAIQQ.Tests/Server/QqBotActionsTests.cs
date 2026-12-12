@@ -4,6 +4,7 @@ using ZipperAIQQ.Agent.Security;
 using ZipperAIQQ.Channel.Filtering;
 using ZipperAIQQ.Channel.Models;
 using ZipperAIQQ.Channel.Reliability;
+using ZipperAIQQ.Channel.Throttling;
 using ZipperAIQQ.Server.Access;
 using ZipperAIQQ.Server.Api;
 using ZipperAIQQ.Server.Api.Handlers;
@@ -12,6 +13,7 @@ using ZipperAIQQ.Server.Contacts;
 using ZipperAIQQ.Server.Dto;
 using ZipperAIQQ.Server.Identity;
 using ZipperAIQQ.Storage.Config;
+using ZipperAIQQ.Storage.Sessions;
 using ZipperAIQQ.Storage.Settings;
 
 namespace ZipperAIQQ.Tests.Server;
@@ -74,6 +76,59 @@ public sealed class QqBotActionsTests
         Assert.False(json.GetProperty("connected").GetBoolean());
         Assert.Equal(JsonValueKind.Null, json.GetProperty("pendingClaim").ValueKind);
         Assert.Equal(JsonValueKind.Null, json.GetProperty("claimCode").ValueKind);
+
+        // 配额明细跟着"没有主人"一起消失（没有目标，谈余量没有意义）
+        Assert.Equal(JsonValueKind.Null, json.GetProperty("quota").ValueKind);
+        Assert.Null(h.Quota.LastSessionId);
+    }
+
+    [Fact]
+    public async Task Status_exposes_send_quota_for_the_owner_private_chat()
+    {
+        var h = new Harness();
+        await h.Settings.SetAsync(AccessKeys.Owner(QqBotOwnerBinding.Platform), OwnerOpenId);
+
+        h.Quota.Snapshot = new SendQuotaSnapshot
+        {
+            Target = $"{QqBotOwnerBinding.Platform}:p{OwnerOpenId}",
+            PerTargetPerMinute = 14,
+            PerTargetPerDay = 800,
+            Burst = 3,
+            SentToday = 3,
+            RemainingToday = 797,
+            RemainingThisMinute = 13,
+            BurstAvailable = 0,
+            NextSendIn = TimeSpan.FromSeconds(4.3),
+            NextSendAt = new DateTimeOffset(2026, 12, 12, 15, 3, 33, TimeSpan.Zero),
+        };
+
+        var json = await RunAsync(h.NewStatus(channelConnected: true), "{}");
+
+        var quota = json.GetProperty("quota");
+        Assert.NotEqual(JsonValueKind.Null, quota.ValueKind);
+
+        // 三层闸门的生效值（契约要的就是这三个）
+        Assert.Equal(14, quota.GetProperty("perTargetPerMinute").GetInt32());
+        Assert.Equal(800, quota.GetProperty("perTargetPerDay").GetInt32());
+        Assert.Equal(3, quota.GetProperty("burst").GetInt32());
+
+        // 明细只有主人私聊一条
+        var targets = quota.GetProperty("targets");
+        Assert.Equal(1, targets.GetArrayLength());
+
+        var target = targets[0];
+        Assert.Equal(
+            $"{QqBotOwnerBinding.Platform}:p{QqBotOwnerBinding.Mask(OwnerOpenId)}",
+            target.GetProperty("sessionId").GetString());
+        Assert.Equal(3, target.GetProperty("sentToday").GetInt32());
+        Assert.Equal(797, target.GetProperty("remainingToday").GetInt32());
+        Assert.Equal(13, target.GetProperty("remainingThisMinute").GetInt32());
+        Assert.Equal(0, target.GetProperty("burstAvailable").GetInt32());
+        Assert.Equal(4.3, target.GetProperty("nextSendInSeconds").GetDouble(), precision: 3);
+        Assert.False(target.GetProperty("dailyExhausted").GetBoolean());
+
+        // 读的是**明文** sessionId（打码只发生在输出侧，否则库里的键就对不上了）
+        Assert.Equal($"{QqBotOwnerBinding.Platform}:p{OwnerOpenId}", h.Quota.LastSessionId);
     }
 
     [Fact]
@@ -190,6 +245,8 @@ public sealed class QqBotActionsTests
 
         public FakeOwnerScope OwnerScope { get; } = new();
 
+        public FakeQuotaReader Quota { get; } = new();
+
         public ConfiguredRoleResolver Roles { get; } = new([], [], AccessKeys.DefaultPlatform);
 
         public QqBotOwnerBinding Binding { get; }
@@ -226,10 +283,19 @@ public sealed class QqBotActionsTests
                 ? [new FakeChannel { IsConnected = channelConnected }]
                 : [];
 
-            return new GetQqBotStatusAction(Settings, Binding, options, new ChatFilter(), channels);
+            return new GetQqBotStatusAction(Settings, Binding, options, new ChatFilter(), channels, Quota);
         }
 
-        public BindQqBotOwnerAction NewBind() => new(Binding);
+        /// <summary>
+        /// 自动迁移（B6.5）：绑定成功后触发一次私聊历史迁移。
+        /// 这组用例不设 `access.qq.owner`（旧主人），服务在"没有旧主人"这条分支就返回，
+        /// **根本不会碰 store** —— 所以给它一个"一用就炸"的假实现正好能守住这个前提。
+        /// </summary>
+        private QqBotOwnerMigration? _ownerMigration;
+
+        public BindQqBotOwnerAction NewBind() =>
+            new(Binding, _ownerMigration ??= new QqBotOwnerMigration(
+                new UnusedMigrationStore(), Settings, Configs, new NullNames(), Logger));
 
         public SetQqBotScopeAction NewScope() => new(Settings, OwnerScope, Configs);
     }
@@ -242,6 +308,20 @@ public sealed class QqBotActionsTests
         public bool IsConnected { get; init; }
 
         public Task<bool> TryRecoverAsync(CancellationToken ct) => Task.FromResult(IsConnected);
+    }
+
+    /// <summary>配额只读出口的假实现：记录被问的是哪个 sessionId，回一份预置快照。</summary>
+    private sealed class FakeQuotaReader : ISendQuotaReader
+    {
+        public SendQuotaSnapshot? Snapshot { get; set; }
+
+        public string? LastSessionId { get; private set; }
+
+        public Task<SendQuotaSnapshot?> GetQuotaAsync(string sessionId, CancellationToken ct = default)
+        {
+            LastSessionId = sessionId;
+            return Task.FromResult(Snapshot);
+        }
     }
 
     private sealed class MemorySettings : IRuntimeSettingsStore
@@ -311,4 +391,34 @@ public sealed class QqBotActionsTests
             return Task.CompletedTask;
         }
     }
+
+/// <summary>不该被调用的迁移存储：任何调用都说明"没旧主人却去搬历史"这条前提被破坏了。</summary>
+internal sealed class UnusedMigrationStore : ISessionMigrationStore
+{
+    public Task<SessionMigrationPreview> PreviewAsync(string from, string to, CancellationToken ct = default) =>
+        throw new InvalidOperationException("这组用例不该触发迁移存储");
+
+    public Task<SessionMigrationResult> MigrateAsync(
+        string from, string to, bool createTargetSession = false, CancellationToken ct = default) =>
+        throw new InvalidOperationException("这组用例不该触发迁移存储");
+
+    public Task<SessionMigrationResult> RevertAsync(string migrationId, CancellationToken ct = default) =>
+        throw new InvalidOperationException("这组用例不该触发迁移存储");
+
+    public Task<bool> SessionExistsAsync(string sessionId, CancellationToken ct = default) =>
+        Task.FromResult(false);
+}
+
+/// <summary>不做任何解析的会话名解析器。</summary>
+internal sealed class NullNames : ISessionNameResolver
+{
+    public Task<IReadOnlyDictionary<string, string>> ResolveAsync(
+        IReadOnlyCollection<string> sessionIds, CancellationToken ct = default) =>
+        Task.FromResult<IReadOnlyDictionary<string, string>>(
+            new Dictionary<string, string>(StringComparer.Ordinal));
+
+    public void Invalidate()
+    {
+    }
+}
 }

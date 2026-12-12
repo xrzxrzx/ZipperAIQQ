@@ -228,6 +228,27 @@ public sealed record ServerOptions
     /// <summary>是否走 QQ 官方通道（规范化后的判断，别再各自写字符串比较）。</summary>
     public bool UseOfficialQq => ZipperAIQQ.Channel.QqBot.QqDriver.IsOfficial(QqDriver);
 
+    /// <summary>
+    /// 官方平台「群消息接收」巡检间隔（分钟，默认 <b>10</b>；<c>0</c> 或负数 = 回到默认）。
+    /// </summary>
+    /// <remarks>
+    /// <para>
+    /// 迁移方案 Q-9 的运维口径：服务端定期核对 <c>bot_state.recv_msg_setting</c> 是否为 <c>all</c>，
+    /// 因为群主把它改成"仅 @我"之后平台**一条群消息都不会再推**，通道本身却一切正常 ——
+    /// 这种"静默失聪"只能靠主动核。间隔与 <c>OwnerScopeResolver</c> 的成功间隔同量级（10 分钟）。
+    /// </para>
+    /// <para>
+    /// 放在顶层而不是 <c>qqbot</c> 节：<c>QqBotOptions</c> 是**通道自己的**参数（凭据 / 地址），
+    /// 而"多久巡检一次"是服务端的运维节奏，属于组合根该管的事。
+    /// </para>
+    /// <para>
+    /// 不设"关闭"开关：它是"群主悄悄把接收改成仅 @我"的唯一兜底 ——
+    /// 关掉之后这种故障只能等到主人自己发现「这个群怎么一直不理人」。
+    /// 真的不想让它跑，把 <c>qq.driver</c> 留在 <c>napcat</c> 即可（那时它本来就不工作）。
+    /// </para>
+    /// </remarks>
+    public int QqBotRecvSettingCheckMinutes { get; init; } = 10;
+
     // ── 发送限速（B5：G5 拍板值，旧键语义不变、只改默认值）──
 
     /// <summary>
@@ -396,6 +417,9 @@ public sealed record ServerOptions
             },
 
             OtelConsole = Optional("ZIPPER_OTEL_CONSOLE") == "1",
+
+            // Q-9：官方平台群接收设置的巡检间隔（分钟；0 或负数回到默认 10 分钟）
+            QqBotRecvSettingCheckMinutes = IntOrDefault("ZIPPER_QQBOT_RECV_CHECK_MINUTES", 10),
 
             // ── QQ 平台驱动 + 官方机器人（B1）──
             // 凭据只走环境变量：B1 不落盘、不回显、不进 YAML（加密落库是后续批次）

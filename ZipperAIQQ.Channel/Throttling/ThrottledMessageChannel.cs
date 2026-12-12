@@ -40,7 +40,7 @@ namespace ZipperAIQQ.Channel.Throttling;
 /// <c>_inner.SendAsync</c>** 的 per-target 串行锁（跨目标仍并行、排队与等待仍在锁外）。
 /// </para>
 /// </remarks>
-public sealed class ThrottledMessageChannel : IMessageChannel, IContactDirectory, ISendNoticeSink
+public sealed class ThrottledMessageChannel : IMessageChannel, IContactDirectory, ISendNoticeSink, ISendQuotaReader
 {
     private readonly IMessageChannel _inner;
     private readonly SendRateLimiter _limiter;
@@ -137,6 +137,25 @@ public sealed class ThrottledMessageChannel : IMessageChannel, IContactDirectory
     /// <inheritdoc />
     public string? TakeLastDelivery(string platform, string sessionId) =>
         _inner is ISendNoticeSink sink ? sink.TakeLastDelivery(platform, sessionId) : null;
+
+    /// <inheritdoc />
+    /// <remarks>
+    /// <para>
+    /// 只读出口（B5 复检挂账 ①）：<see cref="SendRateLimiter"/> 就在本类手里，是唯一知道
+    /// "这个目标还剩多少"的地方 —— 所以由本类实现这个窄接口，上层不必穿透装饰链。
+    /// </para>
+    /// <para>
+    /// 参数走 <see cref="ResolveOptionsAsync"/>（与发送时同一份来源），所以客户端改完
+    /// 限速参数后，读到的余量口径**立刻**是新值；读不到来源时退回回退值，不抛。
+    /// </para>
+    /// </remarks>
+    public async Task<SendQuotaSnapshot?> GetQuotaAsync(string sessionId, CancellationToken ct = default)
+    {
+        ArgumentException.ThrowIfNullOrWhiteSpace(sessionId);
+
+        var options = await ResolveOptionsAsync(ct).ConfigureAwait(false);
+        return _limiter.Peek(options, sessionId);
+    }
 
     public IAsyncEnumerable<InboundEvent> ReceiveAsync(CancellationToken ct) => _inner.ReceiveAsync(ct);
 

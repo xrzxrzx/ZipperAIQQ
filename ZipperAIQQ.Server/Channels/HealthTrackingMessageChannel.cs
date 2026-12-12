@@ -2,6 +2,7 @@ using Serilog;
 using ZipperAIQQ.Channel;
 using ZipperAIQQ.Channel.Failures;
 using ZipperAIQQ.Channel.Models;
+using ZipperAIQQ.Channel.Throttling;
 
 namespace ZipperAIQQ.Server.Channels;
 
@@ -18,7 +19,7 @@ namespace ZipperAIQQ.Server.Channels;
 /// 这样上层（Agent / 调度 / 邮件）拿到的仍是同一种语义异常，不用各自判断「现在还能不能发」。
 /// </para>
 /// </remarks>
-public sealed class HealthTrackingMessageChannel : IMessageChannel, ISendNoticeSink
+public sealed class HealthTrackingMessageChannel : IMessageChannel, ISendNoticeSink, ISendQuotaReader
 {
     private readonly IMessageChannel _inner;
     private readonly ChannelHealthRegistry _health;
@@ -58,6 +59,17 @@ public sealed class HealthTrackingMessageChannel : IMessageChannel, ISendNoticeS
     /// <inheritdoc />
     public string? TakeLastDelivery(string platform, string sessionId) =>
         _inner is ISendNoticeSink sink ? sink.TakeLastDelivery(platform, sessionId) : null;
+
+    /// <inheritdoc />
+    /// <remarks>
+    /// 纯转发：健康统计只关心发送成败，额度账本在里层（<see cref="ThrottledMessageChannel"/>）。
+    /// 转发而不是自己算，是因为**只有持有限速器的那一层知道真值** —— 在这里再算一遍
+    /// 必然与"真发时被拒"分家。内层没这层能力（假通道 / 单测装配）时返回 <c>null</c>。
+    /// </remarks>
+    public Task<SendQuotaSnapshot?> GetQuotaAsync(string sessionId, CancellationToken ct = default) =>
+        _inner is ISendQuotaReader reader
+            ? reader.GetQuotaAsync(sessionId, ct)
+            : Task.FromResult<SendQuotaSnapshot?>(null);
 
     public string? SelfIdFor(string platform) => _inner.SelfIdFor(platform);
 

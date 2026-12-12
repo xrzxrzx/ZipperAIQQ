@@ -379,5 +379,23 @@ public static partial class ServiceRegistration
                 sp.GetRequiredService<ChannelHealthRegistry>(),
                 sp.GetRequiredService<ILogger>());
         });
+
+        // 配额余量的**只读**出口（B5 复检挂账 ①，方案 §6.1 要求 getQqBotStatus 带出配额余量）。
+        // 真正的账本在 ThrottledMessageChannel 手里的 SendRateLimiter 上，最外层装饰器只负责
+        // 把它转发出来（见 ISendQuotaReader）。装配里没有节流层时退回空实现 ——
+        // 状态接口据此显示"未知"，而不是崩或伪造一份满额快照。
+        services.AddSingleton<ISendQuotaReader>(sp =>
+            sp.GetRequiredService<IMessageChannel>() as ISendQuotaReader ?? NullSendQuotaReader.Instance);
+
+        // Q-9：官方平台「群消息接收」巡检（recv_msg_setting 必须是 all）。
+        // 无条件注册、由 IsEnabled 自己判断：qq.driver != official 时**一次查询都不发**，
+        // 与"官方通道只在 official 下注册"同一口径（少一个会漂的分支）。
+        services.AddHostedService(sp => new QqBotRecvSettingMonitor(
+            sp.GetRequiredService<IRuntimeSettingsStore>(),
+            sp.GetRequiredService<ILogger>(),
+            sp.GetService<QqBotChannel>(),
+            useOfficialQq,
+            sp.GetService<Alerts.IAlertSink>(),
+            TimeSpan.FromMinutes(options.QqBotRecvSettingCheckMinutes)));
     }
 }

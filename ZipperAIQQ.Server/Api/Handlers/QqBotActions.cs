@@ -1,6 +1,7 @@
 using System.Text.Json;
 using ZipperAIQQ.Channel.Filtering;
 using ZipperAIQQ.Channel.Reliability;
+using ZipperAIQQ.Channel.Throttling;
 using ZipperAIQQ.Server.Access;
 using ZipperAIQQ.Server.Configuration;
 using ZipperAIQQ.Server.Contacts;
@@ -30,6 +31,12 @@ namespace ZipperAIQQ.Server.Api.Handlers;
 ///   <item><b>claimCode 明文</b> —— 它本来就是"在客户端看、在客户端抄"的东西；</item>
 ///   <item><b>appId 打码</b> —— 半截足够辨认是哪套机器人，避免把凭据的一部分当谈资散出去。</item>
 /// </list>
+/// <para>
+/// <b>配额余量（方案 §6.1 的第 6 类字段）</b>：B5 落地后每目标的桶与每日额度都在
+/// <see cref="SendRateLimiter"/> 里，但它是藏在装饰链底下的私有实现。这里通过窄接口
+/// <see cref="ISendQuotaReader"/> 只读地取一份快照出来，**目标明细只回主人私聊那一条** ——
+/// 会话数量没有上限，把全仓额度都吐出来既没必要，也让这个接口成了"批量侦察"的入口。
+/// </para>
 /// </remarks>
 public sealed class GetQqBotStatusAction : IApiAction
 {
@@ -38,13 +45,15 @@ public sealed class GetQqBotStatusAction : IApiAction
     private readonly ServerOptions _options;
     private readonly IChatFilter _filter;
     private readonly IReadOnlyList<IRecoverableChannel> _channels;
+    private readonly ISendQuotaReader _quota;
 
     public GetQqBotStatusAction(
         IRuntimeSettingsStore settings,
         QqBotOwnerBinding binding,
         ServerOptions options,
         IChatFilter filter,
-        IEnumerable<IRecoverableChannel> channels)
+        IEnumerable<IRecoverableChannel> channels,
+        ISendQuotaReader? quota = null)
     {
         ArgumentNullException.ThrowIfNull(settings);
         ArgumentNullException.ThrowIfNull(binding);
@@ -57,6 +66,7 @@ public sealed class GetQqBotStatusAction : IApiAction
         _options = options;
         _filter = filter;
         _channels = channels.ToList();
+        _quota = quota ?? NullSendQuotaReader.Instance;
     }
 
     public string Name => "getQqBotStatus";
@@ -75,6 +85,44 @@ public sealed class GetQqBotStatusAction : IApiAction
         // 官方通道只在 qq.driver=official 时注册 —— 没注册就是"没接入"，不是"断线"
         var channel = _channels.FirstOrDefault(
             c => string.Equals(c.Platform, platform, StringComparison.OrdinalIgnoreCase));
+
+        // 配额余量：只问主人私聊那一条。owner 未绑定（或读不到）时**整块为 null**，
+        // 客户端据此不渲染配额卡 —— 没有目标，谈"这个会话还剩多少"没有意义。
+        object? quota = null;
+        if (!string.IsNullOrWhiteSpace(owner))
+        {
+            var snapshot = await _quota
+                .GetQuotaAsync($"{platform}:p{owner}", ct)
+                .ConfigureAwait(false);
+
+            if (snapshot is not null)
+            {
+                quota = new
+                {
+                    // 三层闸门的**生效值**（已归一化：0 就是"那层关着"，客户端照原样显示）
+                    perTargetPerMinute = snapshot.PerTargetPerMinute,
+                    perTargetPerDay = snapshot.PerTargetPerDay,
+                    burst = snapshot.Burst,
+
+                    // 明细：只有主人私聊一条。sessionId 打码（与 owner.openId 同口径）——
+                    // 它是给人认位置的，不是给程序当键用的
+                    targets = new[]
+                    {
+                        new
+                        {
+                            sessionId = $"{platform}:p{QqBotOwnerBinding.Mask(owner)}",
+                            sentToday = snapshot.SentToday,
+                            remainingToday = snapshot.RemainingToday,
+                            remainingThisMinute = snapshot.RemainingThisMinute,
+                            burstAvailable = snapshot.BurstAvailable,
+                            nextSendInSeconds = Math.Round(snapshot.NextSendIn.TotalSeconds, 1),
+                            nextSendAt = snapshot.NextSendAt,
+                            dailyExhausted = snapshot.IsDailyExhausted,
+                        },
+                    },
+                };
+            }
+        }
 
         return new
         {
@@ -109,6 +157,7 @@ public sealed class GetQqBotStatusAction : IApiAction
             scopeGroups = scopeGroups.ToList(),
             scopeSessions = scopeGroups.Select(g => $"{platform}:g{g}").ToList(),
             alwaysAllow = _filter.AlwaysAllow(platform),
+            quota,
         };
     }
 }
@@ -129,11 +178,15 @@ public sealed class GetQqBotStatusAction : IApiAction
 public sealed class BindQqBotOwnerAction : IApiAction
 {
     private readonly QqBotOwnerBinding _binding;
+    private readonly QqBotOwnerMigration _ownerMigration;
 
-    public BindQqBotOwnerAction(QqBotOwnerBinding binding)
+    public BindQqBotOwnerAction(QqBotOwnerBinding binding, QqBotOwnerMigration ownerMigration)
     {
         ArgumentNullException.ThrowIfNull(binding);
+        ArgumentNullException.ThrowIfNull(ownerMigration);
+
         _binding = binding;
+        _ownerMigration = ownerMigration;
     }
 
     public string Name => "bindQqBotOwner";
@@ -165,12 +218,27 @@ public sealed class BindQqBotOwnerAction : IApiAction
             });
         }
 
+        // 主人绑定成功 = 旧主人（QQ 号）与新主人（openid）的对应关系第一次确定下来。
+        // 这就是 B6.5 私聊自动迁移的唯一触发点：`qq:p<旧QQ号>` → `qqbot:p<新openid>`。
+        // 群聊不迁移（群号与 group_openid 无映射，见方案 §4 B6.5）。
+        // ⚠️ 迁移的任何失败都只记 Warning，**绝不影响绑定结果** —— 绑不绑得上与历史搬没搬完是两件事。
+        var migration = await _ownerMigration
+            .TryMigrateOwnerPrivateChatAsync(openId, ct)
+            .ConfigureAwait(false);
+
         return new
         {
             platform = QqBotOwnerBinding.Platform,
             ownerId = QqBotOwnerBinding.Mask(openId),
             bound = true,
             effective = "immediate",
+            // 回显迁移结论（NoLegacyOwner / NoLegacyChat 是常态，不是错误）
+            migration = new
+            {
+                outcome = migration.Outcome.ToString(),
+                migrated = migration.Result is not null,
+                reason = migration.Reason,
+            },
         };
     }
 }

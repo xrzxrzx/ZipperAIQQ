@@ -128,4 +128,23 @@ public sealed class QqDriverGraphTests
         // 抖音无条件常驻（运行期由快照决定收不收发不发）
         Assert.NotNull(registry.For("douyin"));
     }
+
+    [Theory]
+    [InlineData("napcat")]
+    [InlineData("official")]
+    public async Task Send_quota_reader_reaches_the_throttled_layer(string driver)
+    {
+        // 复检挂账 ①：getQqBotStatus 的配额余量必须来自**真正那本账**（节流层里的 limiter）。
+        // 这条用例证明 DI 把窄接口接到了 IMessageChannel 的最外层装饰器上 ——
+        // 若哪天退回 NullSendQuotaReader，状态页会永远显示"未知"，而这里会立刻红。
+        await using var provider = Build(driver);
+
+        var reader = provider.GetRequiredService<ZipperAIQQ.Channel.Throttling.ISendQuotaReader>();
+        var quota = await reader.GetQuotaAsync("qqbot:pTEST");
+
+        Assert.NotNull(quota);
+        Assert.Equal(800, quota!.PerTargetPerDay);
+        Assert.Equal(3, quota.Burst);
+        Assert.Equal(3, quota.BurstAvailable);   // 全新会话：突发额度满格
+    }
 }
