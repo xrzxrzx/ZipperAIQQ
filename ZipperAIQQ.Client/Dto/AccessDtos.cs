@@ -10,6 +10,26 @@ public sealed class PlatformQueryDto
     public string Platform { get; set; } = "qq";
 }
 
+/// <summary>
+/// 当前主人（<c>getOwner</c>）：回显 <c>ownerId</c> + 昵称（B8）。
+/// </summary>
+/// <remarks>
+/// 只要这两个字段：<c>candidates</c> 是好友列表，官方平台没有好友接口，恒为空
+/// （见 <see cref="ViewModels.OwnerOption"/> 的说明）；主人候选改从私聊会话里选。
+/// </remarks>
+public sealed class OwnerDto
+{
+    [JsonPropertyName("platform")]
+    public string Platform { get; set; } = string.Empty;
+
+    [JsonPropertyName("ownerId")]
+    public string? OwnerId { get; set; }
+
+    /// <summary>只用于显示 / 保存时回填 —— 留空保存会把服务端存的昵称抹掉。</summary>
+    [JsonPropertyName("ownerName")]
+    public string? OwnerName { get; set; }
+}
+
 /// <summary>设置主人（<c>setOwner</c>）：S3-C 起按平台分别设置，互不覆盖。</summary>
 public sealed class SetOwnerRequestDto
 {

@@ -16,11 +16,14 @@ namespace ZipperAIQQ.Client.ViewModels;
 /// S3-C（C6）：人员与名单按平台分开配置。页面顶部一个平台下拉，切换就整体重拉
 /// （主人 / 管理员 / 名单 / 候选），保存时都带上当前平台。
 /// </para>
+/// <para>
+/// B8：**主人候选改从私聊会话列表里选**（<see cref="OwnerOption"/>）。B6 之后 QQ 走官方平台，
+/// 官方平台没有好友列表接口，原来那套「搜好友昵称」永远是空的 —— 主人明明配着，界面却像没配。
+/// </para>
 /// </remarks>
 public sealed partial class AccessViewModel : ObservableObject
 {
     private readonly ServerApiClient _api;
-    private readonly Dictionary<string, string> _ownerDisplayToId = new(StringComparer.Ordinal);
     private readonly Dictionary<string, string> _adminDisplayToId = new(StringComparer.Ordinal);
     private readonly Dictionary<string, string> _sessionDisplayToId = new(StringComparer.Ordinal);
 
@@ -58,10 +61,21 @@ public sealed partial class AccessViewModel : ObservableObject
             ? PlatformCatalog.ActiveQqPlatform
             : _platformLabelToCode.GetValueOrDefault(SelectedPlatform, PlatformCatalog.ActiveQqPlatform);
 
-    public ObservableCollection<string> OwnerOptions { get; } = [];
+    /// <summary>主人候选 = 当前平台的私聊会话（按最后消息时间倒序）。</summary>
+    public ObservableCollection<OwnerOption> OwnerOptions { get; } = [];
 
+    /// <summary>当前选中的主人候选；<c>null</c> = 还没配 / 没选。</summary>
     [ObservableProperty]
-    public partial string SelectedOwnerDisplay { get; set; } = string.Empty;
+    public partial OwnerOption? SelectedOwner { get; set; }
+
+    /// <summary>主人候选的读取提示（读失败 / 一个私聊会话都没有）；空串不占地方。</summary>
+    [ObservableProperty]
+    public partial string OwnerStatus { get; set; } = string.Empty;
+
+    /// <summary>x:Load 用：没话说时整行不生成。</summary>
+    public bool HasOwnerStatus => OwnerStatus.Length > 0;
+
+    partial void OnOwnerStatusChanged(string value) => OnPropertyChanged(nameof(HasOwnerStatus));
 
     public ObservableCollection<string> AdminCandidates { get; } = [];
 
@@ -183,7 +197,14 @@ public sealed partial class AccessViewModel : ObservableObject
                 return "服务端没有返回数据。";
             }
 
-            Apply(data, platformCode, keepCandidates);
+            // 主人候选（私聊会话）与主人昵称各有自己的失败面：
+            // 拉开一次不影响整页加载，读失败只让下拉空着 + 一行可见提示。
+            var (sessions, sessionsError) = await LoadOwnerSessionsAsync().ConfigureAwait(true);
+            var (owner, ownerError) = await LoadOwnerAsync(platformCode).ConfigureAwait(true);
+
+            Apply(data, platformCode, keepCandidates, sessions, owner);
+            // 用**候选条数**判空（会话总数不为 0、但全是群聊时下拉照样是空的）
+            OwnerStatus = BuildOwnerStatus(sessionsError, ownerError, OwnerOptions.Count);
             return null;
         }
         catch (Exception ex)
@@ -192,23 +213,88 @@ public sealed partial class AccessViewModel : ObservableObject
         }
     }
 
-    /// <summary>把一次 <c>getAccess</c> 的结果铺到界面上：平台 / 主人 / 管理员 / 名单 / 候选。</summary>
+    /// <summary>拉一遍 <c>listSessions</c>（主人候选的数据源）；失败返回空列表 + 原因。</summary>
+    private async Task<(List<SessionDto> Sessions, string? Error)> LoadOwnerSessionsAsync()
+    {
+        try
+        {
+            // 服务端 <c>listSessions</c> 的 limit 上限是 500；取满，别让老会话被截掉
+            var list = await _api
+                .CallAsync<List<SessionDto>>("listSessions", new { limit = 500 })
+                .ConfigureAwait(true);
+
+            return (list ?? [], null);
+        }
+        catch (Exception ex)
+        {
+            return ([], ex.Message);
+        }
+    }
+
+    /// <summary>
+    /// 拉一遍 <c>getOwner</c>：拿 <c>ownerId</c> 回显 + <c>ownerName</c>（保存时回填，别把昵称抹掉）。
+    /// </summary>
+    private async Task<(OwnerDto? Owner, string? Error)> LoadOwnerAsync(string platformCode)
+    {
+        try
+        {
+            return (await _api
+                .CallAsync<OwnerDto>("getOwner", new PlatformQueryDto { Platform = platformCode })
+                .ConfigureAwait(true), null);
+        }
+        catch (Exception ex)
+        {
+            // 拿不到只影响「主人昵称」这一个显示位；主人本身还由 getAccess 的 ownerId 兜着
+            return (null, ex.Message);
+        }
+    }
+
+    /// <summary>主人候选区的提示语：先报读取失败（按轻重），再报"一个私聊会话都没有"。</summary>
+    private static string BuildOwnerStatus(string? sessionsError, string? ownerError, int candidateCount)
+    {
+        if (!string.IsNullOrWhiteSpace(sessionsError))
+        {
+            return $"读取私聊列表失败：{sessionsError}——下拉可能为空";
+        }
+
+        if (!string.IsNullOrWhiteSpace(ownerError))
+        {
+            return $"读取当前主人失败：{ownerError}——昵称可能显示为空";
+        }
+
+        return candidateCount > 0
+            ? string.Empty
+            : "还没有聊过的私聊会话 —— 让要设为主人的账号先给它发一条消息，它就会出现在这里。";
+    }
+
+    /// <summary>把一次 <c>getAccess</c>（+ 私聊会话 / 主人回显）的结果铺到界面上。</summary>
+    /// <param name="data"><c>getAccess</c> 的 data。</param>
+    /// <param name="requestedPlatform">本次请求带的平台码。</param>
     /// <param name="keepCandidates">
     /// <c>true</c> = **不动候选集合**，只刷新选中项（保存名单 / 管理员之后用）。
     /// </param>
+    /// <param name="sessions">主人的候选来源（<c>listSessions</c> 的私聊会话）。</param>
+    /// <param name="owner">主人回显（<c>getOwner</c>；拿不到时退回 <paramref name="data"/> 的 ownerId）。</param>
     /// <remarks>
     /// 保存不改变「候选有哪些人」，却会把候选集合整个 Clear + Add —— 那会让
     /// <c>MultiSelectList</c> 重建 <c>ItemsSource</c>，ListView 立刻滚回顶部，
     /// 长列表下根本没法接着操作（问题记录 05 #2）。
+    /// <para>
+    /// 主人下拉**不受 <paramref name="keepCandidates"/> 影响**：它是个 ComboBox（没有滚动位置问题），
+    /// 而且候选来自会话列表，与 <c>getAccess</c> 的候选人是两回事。
+    /// </para>
     /// </remarks>
-    private void Apply(AccessDto data, string requestedPlatform, bool keepCandidates = false)
+    private void Apply(
+        AccessDto data,
+        string requestedPlatform,
+        bool keepCandidates,
+        IReadOnlyList<SessionDto> sessions,
+        OwnerDto? owner)
     {
         SyncPlatforms(data, requestedPlatform);
 
         if (!keepCandidates)
         {
-            _ownerDisplayToId.Clear();
-            OwnerOptions.Clear();
             _adminDisplayToId.Clear();
             AdminCandidates.Clear();
             _sessionDisplayToId.Clear();
@@ -216,9 +302,6 @@ public sealed partial class AccessViewModel : ObservableObject
 
             foreach (var candidate in data.Candidates)
             {
-                _ownerDisplayToId[candidate.Display] = candidate.UserId;
-                OwnerOptions.Add(candidate.Display);
-
                 _adminDisplayToId[candidate.Display] = candidate.UserId;
                 AdminCandidates.Add(candidate.Display);
 
@@ -236,8 +319,12 @@ public sealed partial class AccessViewModel : ObservableObject
             }
         }
 
-        SelectedOwnerDisplay = _ownerDisplayToId
-            .FirstOrDefault(kv => kv.Value == data.OwnerId).Key ?? string.Empty;
+        // 主人：getOwner 的 ownerId 优先（与 getAccess 同源，多一道兜底），昵称只用于显示 / 回填
+        RebuildOwnerOptions(
+            requestedPlatform,
+            sessions,
+            FirstNonEmpty(owner?.OwnerId, data.OwnerId),
+            owner?.OwnerName);
 
         // 管理员：好友候选 + 已有值（可能不在候选里）
         SyncSelection(
@@ -267,6 +354,49 @@ public sealed partial class AccessViewModel : ObservableObject
         AlwaysAllowText = data.AlwaysAllow.Count == 0
             ? "（服务端未返回 —— 可能是旧版本；本地新服务端会显示主人私聊与所在群）"
             : string.Join("、", data.AlwaysAllow);
+    }
+
+    /// <summary>
+    /// 重建主人下拉：当前平台的私聊会话 + （不在列表里的）当前主人占位行，并选中当前主人。
+    /// </summary>
+    /// <remarks>
+    /// 列表没变就不动集合并原样保留选中项 —— ComboBox 的 <c>ItemsSource</c> 一换，
+    /// 选中项会被重建成"另一个对象"，<c>SelectedItem</c> 就对不上了。
+    /// </remarks>
+    private void RebuildOwnerOptions(
+        string platformCode,
+        IReadOnlyList<SessionDto> sessions,
+        string? ownerId,
+        string? ownerName)
+    {
+        var desired = OwnerOption.Build(sessions, platformCode, ownerId, ownerName);
+        if (!OwnerOptions.SequenceEqual(desired, OwnerOptionComparer.Instance))
+        {
+            OwnerOptions.Clear();
+            foreach (var option in desired)
+            {
+                OwnerOptions.Add(option);
+            }
+        }
+
+        var wanted = string.IsNullOrWhiteSpace(ownerId) ? string.Empty : ownerId.Trim();
+        SelectedOwner = wanted.Length == 0
+            ? null
+            : OwnerOptions.FirstOrDefault(o => string.Equals(o.ChatId, wanted, StringComparison.Ordinal));
+    }
+
+    private static string? FirstNonEmpty(string? first, string? second) =>
+        !string.IsNullOrWhiteSpace(first) ? first : (string.IsNullOrWhiteSpace(second) ? null : second);
+
+    /// <summary>按内容比较主人候选（<see cref="OwnerOption"/> 是引用类型，默认比较没用）。</summary>
+    private sealed class OwnerOptionComparer : IEqualityComparer<OwnerOption>
+    {
+        public static readonly OwnerOptionComparer Instance = new();
+
+        public bool Equals(OwnerOption? x, OwnerOption? y) =>
+            ReferenceEquals(x, y) || (x is not null && x.SameAs(y));
+
+        public int GetHashCode(OwnerOption obj) => HashCode.Combine(obj.ChatId, obj.Display, obj.Detail, obj.Nickname);
     }
 
     /// <summary>
@@ -382,14 +512,15 @@ public sealed partial class AccessViewModel : ObservableObject
             // 保存的是「当前下拉选中的平台」的人员，别的平台不受影响（S3-C）
             var platform = CurrentPlatform;
 
-            var ownerId = _ownerDisplayToId.GetValueOrDefault(SelectedOwnerDisplay);
-            if (!string.IsNullOrWhiteSpace(ownerId))
+            // 主人：选中值就是该私聊会话的 ChatId（QQ 官方平台 = openid），不动服务端契约
+            var owner = SelectedOwner;
+            if (owner is not null && !string.IsNullOrWhiteSpace(owner.ChatId))
             {
                 await _api.CallAsync<object>("setOwner", new SetOwnerRequestDto
                 {
                     Platform = platform,
-                    UserId = ownerId,
-                    Nickname = SelectedOwnerDisplay,
+                    UserId = owner.ChatId,
+                    Nickname = owner.Nickname,
                 }).ConfigureAwait(true);
             }
 
