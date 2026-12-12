@@ -2,7 +2,7 @@
 
 把 QQ 变成**一个有记忆、有人设的 AI 角色扮演搭子**。
 
-QQ 侧通过 **NapCat**（OneBot 11）接入；AI 侧基于 **MEAI（`Microsoft.Extensions.AI`）打底 + 部分自研** —— 自动工具循环交给 MEAI，**会话隔离 / 上下文压缩 / 记忆检索 / 工具权限门禁 / 人设防漂移** 全部自己实现。
+QQ 侧接 **QQ 官方机器人平台**（v2 API + 官方网关，`QqBotChannel`）；AI 侧基于 **MEAI（`Microsoft.Extensions.AI`）打底 + 部分自研** —— 自动工具循环交给 MEAI，**会话隔离 / 上下文压缩 / 记忆检索 / 工具权限门禁 / 人设防漂移** 全部自己实现。
 
 ---
 
@@ -31,7 +31,7 @@ QQ 侧通过 **NapCat**（OneBot 11）接入；AI 侧基于 **MEAI（`Microsoft.
 | 客户端 | **WinUI3**（Windows App SDK）+ `CommunityToolkit.Mvvm`（仅表现层；服务端保持跨平台） |
 | IoC | `Microsoft.Extensions.DependencyInjection` |
 | 客户端通信 | **HTTP 单端点（非 REST）+ WebSocket**（不引 gRPC） |
-| QQ 协议端 | **NapCat**（OneBot 11） |
+| QQ 通道 | **QQ 官方机器人平台**（v2 API + 官方网关；`qq.driver=official`） |
 | AI | **MEAI 打底 + 部分自研**；接入走 **Responses API** |
 | 本地向量 | `bge-small-zh-v1.5` + ONNX Runtime（**本地推理，零 API 成本**） |
 | 配置 | **YAML 优先**（`config/server.yaml`），环境变量兜底 |
@@ -40,16 +40,16 @@ QQ 侧通过 **NapCat**（OneBot 11）接入；AI 侧基于 **MEAI（`Microsoft.
 
 ### 🔗 外部项目依赖
 
-本项目**不包含、也不分发**下面两个第三方项目，只提供适配层；使用前需要自行安装 / 部署：
+QQ 侧**不需要任何第三方协议端**（直连官方平台），抖音侧需要一个第三方浏览器底座；两者都**不随本仓库分发**：
 
-| 项目 | 作用 | 与本项目的关系 | 怎么获取 |
+| 依赖 | 作用 | 与本项目的关系 | 怎么获取 |
 |---|---|---|---|
-| **NapCat**（[NapNeko/NapCatQQ](https://github.com/NapNeko/NapCatQQ)） | QQ 协议端（OneBot 11） | 服务端作为**正向 WebSocket 客户端**连它；QQ 只是 `IMessageChannel` 的第一个实现 | 按上游文档自行部署；**必须开启 `access_token`**（否则握手后会被关闭） |
+| **QQ 开放平台**（官方） | QQ 官方机器人平台（v2 API + 官方网关） | 服务端凭 `AppID` / `AppSecret` 换 access_token，再连官方 WS 网关（`QqBotChannel`）；QQ 是 `IMessageChannel` 的第一个实现 | 在 QQ 开放平台建机器人拿凭据；**不需要装协议端、不需要 QQ 客户端** |
 | **Playwright（自带 Chromium）**（[microsoft/playwright](https://github.com/microsoft/playwright)，Apache-2.0） | 浏览器底座（抖音网页版） | `douyin-web-sidecar/` 以 npm 依赖引入，跨进程桥接；**不 vendor、不用 submodule** | 见 [`douyin-web-sidecar/README.md`](douyin-web-sidecar/README.md) |
 
-> - 两个上游项目**各自独立维护**：它们的问题请提到各自仓库，本仓库只维护适配代码。
-> - **NapCat 的许可与使用条款以上游仓库为准**（本项目不复制其代码；GitHub 未标注 SPDX，故不在此断言具体协议）。
-> - 不用抖音时**不需要** Playwright / Node；QQ 部署只需要 NapCat。
+> - 上游项目**各自独立维护**：它们的问题请提到各自仓库，本仓库只维护适配代码。
+> - **NapCat / OneBot 11 已于 2026-12-12 归档下线**（留档在 tag `archive/napcat-onebot-2026-12` / 分支 `archive/napcat`，取回步骤见 [`docs/99-归档/NapCat-OneBot通道归档.md`](docs/99-归档/NapCat-OneBot通道归档.md)）。所以不再需要 NapCat、LinuxQQ、Xvfb。
+> - 不用抖音时**不需要** Playwright / Node；**QQ 部署只需要一套官方机器人凭据**。
 > - 抖音原 `douyin-im` 底座已于 2026-11-21 从仓库移除（出站被平台按版本拒，改用浏览器底座）。
 
 ### 通信契约
@@ -69,7 +69,7 @@ QQ 侧通过 **NapCat**（OneBot 11）接入；AI 侧基于 **MEAI（`Microsoft.
 
 | 需要什么 | 说明 |
 |---|---|
-| **NapCat** | OneBot 11 **正向 WebSocket**，且**必须开启 access_token**（没 token 会在握手后被关掉） |
+| **QQ 机器人凭据** | QQ 开放平台的 **`AppID`** + **`AppSecret`**（后者**只走环境变量** `ZIPPER_QQBOT_SECRET`，不写进配置文件）。另外群里需要**群主**开两个开关：**接收全部消息**（否则只有 @ 机器人的消息能收到）与**主动发言**（否则主动推送被拒，错误码 `40034105`） |
 | **Node.js ≥ 22.5 + Playwright Chromium**（仅抖音） | `douyin-web-sidecar` 的运行时依赖；不用抖音可跳过，安装见 [`douyin-web-sidecar/README.md`](douyin-web-sidecar/README.md) |
 | **LLM API** | 任意 OpenAI 兼容端点（DeepSeek / 兼容 Responses 或 Chat 接口） |
 | **.NET 10 SDK** | **仅构建时需要**；运行时若用 self-contained 发布则目标机无需安装 |
@@ -128,10 +128,14 @@ server:
   database: ./data/zipperaiqq.db
   dataProtectionKeys: ./data/keys   # ⚠️ 必须备份：丢了已存的 LLM key 全解不开
 
-napcat:
-  wsUrl: "ws://<napcat-host>:<port>"
-  token: "<napcat-token>"
-  selfId: "<bot-qq>"                # 机器人自己的账号（mention 模式要用）
+qq:
+  driver: official                  # 唯一可用值；写 napcat 会「启动即失败」（该通道已归档）
+
+qqbot:
+  appId: "<appid>"                  # QQ 开放平台的机器人 AppID
+  apiBase: "https://api.bot.qq.com" # 默认值，一般不用写
+  wsUrl: ""                         # 留空 = 自动取 GET /gateway/bot 返回的网关地址
+  # ⚠️ appSecret **不写在这里**：只走环境变量 ZIPPER_QQBOT_SECRET
 
 llm:
   apiKey: "<llm-api-key>"
@@ -147,7 +151,7 @@ limits:
   hotWindowMessages: 20
 
 access:
-  admins: ["<admin-qq>"]
+  admins: ["<admin-openid>"]        # 官方平台的 openid（不是 QQ 号）
   toolWhitelist: []
   whitelist: []
 
@@ -159,7 +163,7 @@ paths:
 ```
 
 环境变量等价写法（前缀 `ZIPPER_`）：
-`ZIPPER_NAPCAT_WS` / `ZIPPER_NAPCAT_TOKEN` / `ZIPPER_LLM_APIKEY` / `ZIPPER_LLM_BASEURL` /
+`ZIPPER_QQ_DRIVER` / `ZIPPER_QQBOT_APPID` / `ZIPPER_QQBOT_SECRET` / `ZIPPER_LLM_APIKEY` / `ZIPPER_LLM_BASEURL` /
 `ZIPPER_LLM_MODEL` / `ZIPPER_DB` / `ZIPPER_HTTP_ADDR` / `ZIPPER_HTTP_TOKEN` / `ZIPPER_ADMINS` 等。
 
 ### 4. 启动
@@ -237,7 +241,9 @@ dotnet test ZipperAIQQ.Tests/ZipperAIQQ.Tests.csproj
 | 现象 | 先看什么 |
 |---|---|
 | 启动就崩：找不到 `model_quantized.onnx` | 没传 embedding 模型（见「部署 第 2 步」） |
-| 日志显示连上 WS 但立刻断开 | NapCat 没配 `access_token`（握手成功 ≠ 连上） |
+| 启动报缺 `AppID` / `AppSecret` | `qq.driver=official` 时两项必需（见「部署 第 3 步」）；`AppSecret` 只能从环境变量来 |
+| 启动报 **`qq.driver=napcat` 已不可用** | NapCat 通道已归档下线；改成 `official` 或直接删掉这个键（默认就是 official） |
+| 连上了但群里没反应 | ① 群主没开「**接收全部消息**」→ 非 @ 消息收不到（`GET /v2/groups/{gid}/bot_state` 看 `recv_msg_setting`）；② 回复模式没命中，见下一行 |
 | 局域网连不上 | `httpAddress` 还写着 `127.0.0.1` |
 | 起来了但群里没反应 | 回复模式：`mention` 模式没被 @ 就不回；名单模式：白名单 + 空名单 = **全部拒绝** |
 | 改配置不生效 | YAML 是否真被加载（日志里找 `已加载配置文件`） |
@@ -271,12 +277,12 @@ dotnet test ZipperAIQQ.Tests/ZipperAIQQ.Tests.csproj
 
 ## ⚠️ 使用风险（务必先读）
 
-1. **NapCat 是非官方协议端** —— 使用它可能违反腾讯的用户协议，**你的 QQ 账号存在被限制的风险**，请自行评估后再使用
+1. **走官方渠道也不等于零风险** —— 机器人账号可能因违规内容或平台风控被限制，额度与能力（表情包 / 撤回事件等）本身也有限，请按官方条款使用
 2. **消息内容会发给第三方 LLM** —— 涉及隐私的内容**不要**经过它
 3. **群聊里 AI 说的话是"以你的机器人账号发的"** —— 它说错话，后果由账号承担
 4. **默认配置不是安全边界** —— 工具权限门禁默认仅管理员，但对外提供服务前请自己审一遍
 5. **不要把服务暴露到公网** —— 非 loopback 监听必须配 token（本项目会强制校验），但 token 不解决所有问题
-6. **二维码截图等同于账号接管凭证** —— 提 issue 时**不要**贴二维码或未脱敏的日志
+6. **凭据等同于账号** —— **`AppSecret` / access_token 等于机器人身份**，提 issue 时**不要**贴凭据、openid 或未脱敏的日志
 
 ---
 
