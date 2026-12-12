@@ -318,7 +318,8 @@ public sealed class QqBotProactiveSendTests
             new OwnerAccount("qqbot", "OWNER_OPENID"),
             new OwnerAccount("douyin", "OWNER_UID"));
 
-        var channel = new FakeChannel();
+        // 两条平台都要真的"有通道"，否则降级目标会被 OwnerAlertService 过滤掉
+        var channel = new FakeChannel("qqbot", ["qqbot", "douyin"]);
         var alerts = new FakeAlertStore();
         var guard = new FakeGuard
         {
@@ -530,11 +531,20 @@ public sealed class QqBotProactiveSendTests
         }
     }
 
-    private sealed class FakeChannel(string platform = "qq") : IMessageChannel
+    /// <summary>
+    /// 假通道。<paramref name="platforms"/> 不给时只报自己那一个平台 ——
+    /// 与 <see cref="IMessageChannel.Platforms"/> 的默认实现同口径。
+    /// ⚠️ 想让它"能投到别的平台"就必须把那些平台列进来：2026-12-13 起
+    /// <c>OwnerAlertService</c> 会按 <c>Platforms</c> 过滤掉没有通道的平台（退役平台不再当目标）。
+    /// </summary>
+    private sealed class FakeChannel(string platform = "qq", IReadOnlyList<string>? platforms = null)
+        : IMessageChannel
     {
         public List<OutgoingMessage> Sent { get; } = [];
 
         public string Platform => platform;
+
+        public IReadOnlyList<string> Platforms { get; } = platforms ?? [platform];
 
         public ChannelCapabilities Capabilities => ChannelCapabilities.Text;
 

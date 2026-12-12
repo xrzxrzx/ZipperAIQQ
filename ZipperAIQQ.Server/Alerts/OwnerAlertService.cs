@@ -80,7 +80,16 @@ public sealed class OwnerAlertService : IAlertSink
             return false;
         }
 
-        var targets = await LoadTargetsAsync(ct).ConfigureAwait(false);
+        // 只投给**当前有通道**的平台（2026-12-13 真机部署发现）：镜像表里可能躺着一行
+        // B6 之前迁移进来的 `qq` 主人 —— 而 LoadTargetsAsync 一旦发现表里有行就不再重新同步
+        // （那是刻意的：不让运行期覆盖人工改过的镜像）。结果就是告警永远先试 `qq`，
+        // 撞 CompositeMessageChannel 的「没有平台 qq 的通道」，每条告警都记一次投递失败。
+        // 与邮件转发那条（审查 P1-2）同类：**退役平台不该被当成可投递目标**。
+        var live = new HashSet<string>(_channel.Platforms, StringComparer.OrdinalIgnoreCase);
+        var targets = (await LoadTargetsAsync(ct).ConfigureAwait(false))
+            .Where(t => live.Contains(t.Platform))
+            .ToList();
+
         if (targets.Count == 0)
         {
             await RecordAsync(alert, null, false, "没有配置跨平台主人账号", ct).ConfigureAwait(false);
