@@ -228,14 +228,54 @@ public sealed record ServerOptions
     /// <summary>是否走 QQ 官方通道（规范化后的判断，别再各自写字符串比较）。</summary>
     public bool UseOfficialQq => ZipperAIQQ.Channel.QqBot.QqDriver.IsOfficial(QqDriver);
 
-    // ── 发送限速 ──
-    /// <summary>全局最短发送间隔（毫秒）。</summary>
-    public int SendIntervalMs { get; init; } = 300;
-    /// <summary>连续快发到多少条后进入冷却。</summary>
-    public int MaxConsecutive { get; init; } = 10;
+    // ── 发送限速（B5：G5 拍板值，旧键语义不变、只改默认值）──
 
-    /// <summary>冷却时长（毫秒）。</summary>
-    public int CooldownMs { get; init; } = 10_000;
+    /// <summary>
+    /// 全局最短发送间隔（毫秒）。默认 <b>1200</b>（B5 之前是 300）。
+    /// </summary>
+    /// <remarks>
+    /// ⚠️ **语义不变，只是默认值下调**：显式设过 <c>ZIPPER_SEND_INTERVAL_MS</c> /
+    /// <c>limits.sendIntervalMs</c> / 运行期 <c>send.intervalMs</c> 的部署**保持自己的值**
+    /// （A-21：不许升级静默变慢）；没设过的走新默认。
+    /// </remarks>
+    public int SendIntervalMs { get; init; } = ZipperAIQQ.Channel.Throttling.SendRateOptions.DefaultGlobalIntervalMs;
+
+    /// <summary>连续快发到多少条后进入冷却。默认 <b>4</b>（B5 之前是 10）。</summary>
+    public int MaxConsecutive { get; init; } = ZipperAIQQ.Channel.Throttling.SendRateOptions.DefaultMaxConsecutive;
+
+    /// <summary>冷却时长（毫秒）。默认 <b>15000</b>（B5 之前是 10000）。</summary>
+    public int CooldownMs { get; init; } = ZipperAIQQ.Channel.Throttling.SendRateOptions.DefaultCooldownMs;
+
+    /// <summary>
+    /// 单个目标每分钟最多几条（per-target 令牌桶）。默认 <b>14</b>（官方 20 qpm 的 70%）。
+    /// </summary>
+    /// <remarks>B5 新增；<c>0</c> = 关掉这一层（只留全局间隔）。</remarks>
+    public int SendPerTargetPerMinute { get; init; } =
+        ZipperAIQQ.Channel.Throttling.SendRateOptions.DefaultPerTargetPerMinute;
+
+    /// <summary>
+    /// 单个目标每天最多几条（北京时间 0 点重置）。默认 <b>800</b>（官方 1000 条的 80%）。
+    /// </summary>
+    /// <remarks>B5 新增；<c>0</c> = 不限每日额度。</remarks>
+    public int SendPerTargetPerDay { get; init; } =
+        ZipperAIQQ.Channel.Throttling.SendRateOptions.DefaultPerTargetPerDay;
+
+    /// <summary>
+    /// 突发容量：一轮里允许连发几条不排队。默认 <b>3</b>。
+    /// </summary>
+    /// <remarks>
+    /// B5 新增。与 Normal 预算（3 条）对齐：正常一轮正好发得完，不再"等 4 秒才出第二条"。
+    /// </remarks>
+    public int SendBurst { get; init; } = ZipperAIQQ.Channel.Throttling.SendRateOptions.DefaultBurst;
+
+    /// <summary>
+    /// 条数预算的**启动初值**（运行期可被 <c>reply.length*</c> 覆盖，改完立即生效）。
+    /// </summary>
+    /// <remarks>
+    /// B5 之前这里是写死的 <c>new ReplyLengthOptions()</c>，一个配置键都没有 ——
+    /// 所以「条数」这一档要改就得改代码。默认值即 G5 拍板值（1 / 3 / 5 条）。
+    /// </remarks>
+    public ZipperAIQQ.Agent.Length.ReplyLengthConfig ReplyLength { get; init; } = new();
 
     /// <summary>上下文热窗保留多少条历史（可被运行参数覆盖）。</summary>
     public int HotWindowMessages { get; init; } = 20;
@@ -303,9 +343,44 @@ public sealed record ServerOptions
             DataProtectionKeysPath = Optional("ZIPPER_DP_KEYS") ?? "./data/keys",
             SelfId = Optional("ZIPPER_SELF_ID"),
 
-            SendIntervalMs = IntOrDefault("ZIPPER_SEND_INTERVAL_MS", 300),
-            MaxConsecutive = IntOrDefault("ZIPPER_MAX_CONSECUTIVE", 10),
-            CooldownMs = IntOrDefault("ZIPPER_COOLDOWN_MS", 10_000),
+            // B5：旧三键**语义不变、只改默认值**（1200 / 4 / 15000）；
+            // 显式设过的部署保持自己的值，没设过的走新默认。
+            SendIntervalMs = IntOrDefault(
+                "ZIPPER_SEND_INTERVAL_MS", ZipperAIQQ.Channel.Throttling.SendRateOptions.DefaultGlobalIntervalMs),
+            MaxConsecutive = IntOrDefault(
+                "ZIPPER_MAX_CONSECUTIVE", ZipperAIQQ.Channel.Throttling.SendRateOptions.DefaultMaxConsecutive),
+            CooldownMs = IntOrDefault(
+                "ZIPPER_COOLDOWN_MS", ZipperAIQQ.Channel.Throttling.SendRateOptions.DefaultCooldownMs),
+
+            // B5 新增：per-target 桶 / 每日额度 / 突发容量
+            SendPerTargetPerMinute = IntOrDefault(
+                "ZIPPER_SEND_PER_TARGET_PER_MINUTE",
+                ZipperAIQQ.Channel.Throttling.SendRateOptions.DefaultPerTargetPerMinute),
+            SendPerTargetPerDay = IntOrDefault(
+                "ZIPPER_SEND_PER_TARGET_PER_DAY",
+                ZipperAIQQ.Channel.Throttling.SendRateOptions.DefaultPerTargetPerDay),
+            SendBurst = IntOrDefault(
+                "ZIPPER_SEND_BURST", ZipperAIQQ.Channel.Throttling.SendRateOptions.DefaultBurst),
+
+            // B5：条数预算（字 / 条）；运行期键 reply.length* 会覆盖这里的值
+            ReplyLength = new ZipperAIQQ.Agent.Length.ReplyLengthConfig
+            {
+                Short = new ZipperAIQQ.Agent.Length.ReplyLengthBudget(
+                    IntOrDefault("ZIPPER_REPLY_SHORT_CHARS",
+                        ZipperAIQQ.Agent.Length.ReplyLengthConfig.DefaultShortChars),
+                    IntOrDefault("ZIPPER_REPLY_SHORT_MESSAGES",
+                        ZipperAIQQ.Agent.Length.ReplyLengthConfig.DefaultShortMessages)),
+                Normal = new ZipperAIQQ.Agent.Length.ReplyLengthBudget(
+                    IntOrDefault("ZIPPER_REPLY_NORMAL_CHARS",
+                        ZipperAIQQ.Agent.Length.ReplyLengthConfig.DefaultNormalChars),
+                    IntOrDefault("ZIPPER_REPLY_NORMAL_MESSAGES",
+                        ZipperAIQQ.Agent.Length.ReplyLengthConfig.DefaultNormalMessages)),
+                Long = new ZipperAIQQ.Agent.Length.ReplyLengthBudget(
+                    IntOrDefault("ZIPPER_REPLY_LONG_CHARS",
+                        ZipperAIQQ.Agent.Length.ReplyLengthConfig.DefaultLongChars),
+                    IntOrDefault("ZIPPER_REPLY_LONG_MESSAGES",
+                        ZipperAIQQ.Agent.Length.ReplyLengthConfig.DefaultLongMessages)),
+            },
 
             Ai = new Ai.AiOptions
             {

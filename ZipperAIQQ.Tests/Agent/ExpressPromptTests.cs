@@ -114,15 +114,17 @@ public sealed class ExpressPromptTests
 
     // ── 长度联动：3 档 × 3 场景 = 9 组（设计 §4 数值表）──
     [Theory]
-    [InlineData(ReplyLengthScene.Short, ExpressLevel.Daily, 120, 2)]
-    [InlineData(ReplyLengthScene.Normal, ExpressLevel.Daily, 600, 5)]
-    [InlineData(ReplyLengthScene.Long, ExpressLevel.Daily, 1500, 8)]
-    [InlineData(ReplyLengthScene.Short, ExpressLevel.Close, 180, 3)]
-    [InlineData(ReplyLengthScene.Normal, ExpressLevel.Close, 900, 7)]
-    [InlineData(ReplyLengthScene.Long, ExpressLevel.Close, 2250, 12)]
-    [InlineData(ReplyLengthScene.Short, ExpressLevel.Explicit, 240, 4)]
-    [InlineData(ReplyLengthScene.Normal, ExpressLevel.Explicit, 1200, 10)]
-    [InlineData(ReplyLengthScene.Long, ExpressLevel.Explicit, 3000, 16)]
+    // B5：基础条数下调为 1 / 3 / 5（G5），放大表随之整体下移
+    // （条数仍「至少 +1」且向下取整：3 → close = max(4, 4) = 4、explicit = max(4, 6) = 6）
+    [InlineData(ReplyLengthScene.Short, ExpressLevel.Daily, 120, 1)]
+    [InlineData(ReplyLengthScene.Normal, ExpressLevel.Daily, 600, 3)]
+    [InlineData(ReplyLengthScene.Long, ExpressLevel.Daily, 1500, 5)]
+    [InlineData(ReplyLengthScene.Short, ExpressLevel.Close, 180, 2)]
+    [InlineData(ReplyLengthScene.Normal, ExpressLevel.Close, 900, 4)]
+    [InlineData(ReplyLengthScene.Long, ExpressLevel.Close, 2250, 7)]
+    [InlineData(ReplyLengthScene.Short, ExpressLevel.Explicit, 240, 2)]
+    [InlineData(ReplyLengthScene.Normal, ExpressLevel.Explicit, 1200, 6)]
+    [InlineData(ReplyLengthScene.Long, ExpressLevel.Explicit, 3000, 10)]
     public void ApplyExpress_MatchesNumericTable(
         ReplyLengthScene scene, ExpressLevel level, int expectedChars, int expectedMessages)
     {

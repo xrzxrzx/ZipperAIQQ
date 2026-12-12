@@ -83,6 +83,12 @@ public static partial class ServiceRegistration
         services.AddSingleton<IPersonaStore>(sp => new DefaultPersonaStore(
             sp.GetRequiredService<ISqliteDatabase>(), globalPersona));
 
+        // ── 回复条数预算（B5）：启动值来自配置，运行期可热改（A-22）──
+        // 为什么是"一个可变单例"而不是"每次 new 一份"：Agent 池构建时就把这份引用捕获走了，
+        // 换对象等于要改 ChatAgent 的取用路径；改值（Apply）才能"改完立即生效"。
+        services.AddSingleton(_ => new ZipperAIQQ.Agent.Length.ReplyLengthOptions(options.ReplyLength));
+        services.AddHostedService<Configuration.ReplyLengthSettingsService>();
+
         // ── 模型：由运行配置驱动，可热替换（FR-8.4）──
         // 具体客户端由 IChatClientProvider 按库里的配置创建（ChatClientProvider），
         // 这里不再直接注册 IChatClient —— 那是个不可变单例，换端点只能重启。
@@ -137,7 +143,8 @@ public static partial class ServiceRegistration
                 // 平台专用工具（抖音）靠它按平台取联系人目录
                 PlatformContacts = sp.GetRequiredService<IPlatformContacts>(),
                 ChannelHealth = sp.GetRequiredService<ZipperAIQQ.Agent.IChannelHealthLookup>(),
-                ReplyLength = new ZipperAIQQ.Agent.Length.ReplyLengthOptions(),
+                // B5：条数预算改成可配 + 可热改（同一个实例由 ReplyLengthSettingsService 刷新）
+                ReplyLength = sp.GetRequiredService<ZipperAIQQ.Agent.Length.ReplyLengthOptions>(),
                 ReplyModes = sp.GetRequiredService<ZipperAIQQ.Agent.IReplyModeDecider>(),
                 // 表达档位（B6）：未注册时按日常档 = 与 B6 之前完全一致
                 Express = sp.GetService<ZipperAIQQ.Agent.Express.IExpressSettingsSource>(),

@@ -72,11 +72,12 @@ public sealed class ExpressAssemblyTests : IAsyncLifetime
 
         Assert.Contains("【表达自由 · 当前档位：亲近】", system);
         Assert.Contains("允许暧昧与调情", system);
-        Assert.Contains("约 900 字以内、最多 7 条", system);
+        // B5：常规预算 600 字 / 3 条 → 亲近档 ×1.5 = 900 字 / 4 条
+        Assert.Contains("约 900 字以内、最多 4 条", system);
     }
 
     [Fact]
-    public async Task ExplicitLevel_AmplifiesPrivateBudgetTo1200x10()
+    public async Task ExplicitLevel_AmplifiesPrivateBudgetTo1200x6()
     {
         var client = new CapturingClient();
 
@@ -84,7 +85,8 @@ public sealed class ExpressAssemblyTests : IAsyncLifetime
 
         var system = LastReinject(client);
         Assert.Contains("【表达自由 · 当前档位：露骨】", system);
-        Assert.Contains("约 1200 字以内、最多 10 条", system);
+        // B5：常规预算 600 字 / 3 条 → 露骨档 ×2.0 = 1200 字 / 6 条
+        Assert.Contains("约 1200 字以内、最多 6 条", system);
     }
 
     [Fact]
@@ -96,7 +98,7 @@ public sealed class ExpressAssemblyTests : IAsyncLifetime
 
         var system = LastReinject(client);
         Assert.DoesNotContain("表达自由", system);
-        Assert.Contains("约 600 字以内、最多 5 条", system);   // 旧预算原样
+        Assert.Contains("约 600 字以内、最多 3 条", system);   // B5 常规预算原样
     }
 
     [Fact]
@@ -135,7 +137,7 @@ public sealed class ExpressAssemblyTests : IAsyncLifetime
         var system = LastReinject(client);
         Assert.Contains("【表达自由 · 当前档位：日常】", system);
         Assert.Contains("这是群聊", system);
-        Assert.Contains("约 600 字以内、最多 5 条", system);
+        Assert.Contains("约 600 字以内、最多 3 条", system);
     }
 
     [Fact]

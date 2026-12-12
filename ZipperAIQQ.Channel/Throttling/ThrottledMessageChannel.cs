@@ -1,62 +1,84 @@
+using ZipperAIQQ.Channel.Failures;
 using ZipperAIQQ.Channel.Models;
 
 namespace ZipperAIQQ.Channel.Throttling;
 
 /// <summary>
-/// 给任意通道加「**全局**最短发送间隔 + 连发冷却」的装饰器。
+/// 给任意通道加「**全局**最短发送间隔 + 连发冷却 + **按目标**令牌桶与每日额度」的装饰器。
 /// </summary>
 /// <remarks>
 /// <para>
-/// **为什么是全局而不是每会话**：风控看的是**同一个 QQ 号**的发信速率，
-/// 跟你把它发到了哪个群、哪个私聊无关。每会话各算各的，等于没限速。
-/// </para>
-/// <para>
 /// **为什么在通道层**：所有出站消息都必须过这里，不存在"某条路径绕过限流"。
-/// 上层（Agent/工具）不需要知道限速的存在。
+/// 上层（Agent/工具）不需要知道限速的存在 —— 对外契约仍是 <see cref="IMessageChannel"/>。
 /// </para>
 /// <para>
-/// **两层限速**：
-/// ① <b>最小间隔</b>（默认 300ms）—— 平滑单条速率；
-/// ② <b>连发冷却</b>（默认连发 10 条后歇 10 秒）—— 防止「一轮里连发十几条」这种最像机器人的形态。
-/// 只做 ① 的话，持续按 300ms 发一分钟就是 200 条，照样危险。
+/// **三层闸门**（B5 / G5）：
+/// ① 全局最小间隔（默认 1200ms）—— 平滑同一个 QQ 号的发信速率；
+/// ② per-target 令牌桶（默认 14 条/分钟、突发 3 条）—— 官方按群/按人限速，只看全局会被单个热门群吃满；
+/// ③ 连发冷却（默认 4 条后歇 15 秒）—— 防「一轮刷十几条」这种最像机器人的形态；
+/// 外加每日硬额度（默认 800 条/目标，北京时间 0 点重置）。
 /// </para>
 /// <para>
-/// 实现用「一把锁 + 上次发送时间」：持锁期间完成等待与发送，
-/// 保证严格串行、严格间隔 —— 并发发送会让间隔失效。
+/// **per-target 的键是 <see cref="ChatRef.SessionId"/></b>（<c>qqbot:g…</c> / <c>qqbot:p…</c> /
+/// <c>qq:g…</c>）：主动推送与被动回复天然共用同一把桶 —— 同一个群只有一本账。
+/// </para>
+/// <para>
+/// **等待一律在锁外**（B5 要点 2）：<see cref="SendRateLimiter.Reserve"/> 持锁只算"该等多久"，
+/// 本类拿到时间戳之后再 <c>await</c>。旧实现是持着信号量 <c>Task.Delay</c>，
+/// 1.2 秒 × 5 条会把后到的消息堵在锁上十几秒。
+/// </para>
+/// <para>
+/// **顺序是硬约束**（B5 要点 1）：先判每日额度（用尽直接失败、不占全局时间轴），
+/// 再排全局间隔，最后排本目标桶 —— 反过来一个额度用尽的群会占住全局锁，别处全卡。
 /// </para>
 /// </remarks>
 public sealed class ThrottledMessageChannel : IMessageChannel, IContactDirectory, ISendNoticeSink
 {
     private readonly IMessageChannel _inner;
-    private readonly int _minIntervalMs;
-    private readonly int _maxConsecutive;
-    private readonly int _cooldownMs;
-    private readonly SemaphoreSlim _gate = new(1, 1);
+    private readonly SendRateLimiter _limiter;
+    private readonly ISendRateOptionsSource? _optionsSource;
+    private readonly SendRateOptions _fallbackOptions;
+    private readonly ISendClock _clock;
 
-    private DateTimeOffset _lastSentAt = DateTimeOffset.MinValue;
-    private DateTimeOffset _cooldownUntil = DateTimeOffset.MinValue;
-    private int _consecutive;
-
-
+    /// <summary>
+    /// 兼容构造：只给老三键（间隔 / 连发 / 冷却）。
+    /// </summary>
+    /// <remarks>
+    /// per-target 那两层在这里**是关掉的**（0 = 不启用），所以老调用方的行为与 B5 之前完全一致
+    /// —— 单测与临时装配不需要为了"多两个参数"改调用点。
+    /// 走 Server 的装配请用另一个构造函数（参数来自配置，可热改）。
+    /// </remarks>
     public ThrottledMessageChannel(
         IMessageChannel inner,
         int minIntervalMs,
-        int maxConsecutive = 10,
-        int cooldownMs = 10_000)
+        int maxConsecutive = SendRateOptions.DefaultMaxConsecutive,
+        int cooldownMs = SendRateOptions.DefaultCooldownMs,
+        ISendClock? clock = null)
+        : this(inner, optionsSource: null, LegacyOptions(minIntervalMs, maxConsecutive, cooldownMs), clock)
+    {
+    }
+
+    /// <summary>
+    /// 生产构造：参数来自 <paramref name="optionsSource"/>（**每次发送前取一次**，所以改完立即生效）。
+    /// </summary>
+    /// <param name="inner">内层通道。</param>
+    /// <param name="optionsSource">参数来源；为 <c>null</c> 时固定用 <paramref name="fallbackOptions"/>。</param>
+    /// <param name="fallbackOptions">参数来源读不到时用的回退值。</param>
+    /// <param name="clock">时间源（单测注入虚拟时钟；生产用真实时钟）。</param>
+    public ThrottledMessageChannel(
+        IMessageChannel inner,
+        ISendRateOptionsSource? optionsSource,
+        SendRateOptions fallbackOptions,
+        ISendClock? clock = null)
     {
         ArgumentNullException.ThrowIfNull(inner);
-
-        if (maxConsecutive <= 0)
-        {
-            throw new ArgumentOutOfRangeException(
-                nameof(maxConsecutive),
-                "最大连发次数必须为正数 —— 0 或负数会让冷却逻辑永远不触发或立刻触发。");
-        }
+        ArgumentNullException.ThrowIfNull(fallbackOptions);
 
         _inner = inner;
-        _minIntervalMs = Math.Max(0, minIntervalMs);
-        _maxConsecutive = maxConsecutive;
-        _cooldownMs = Math.Max(0, cooldownMs);
+        _optionsSource = optionsSource;
+        _fallbackOptions = fallbackOptions.Normalize();
+        _clock = clock ?? SystemSendClock.Instance;
+        _limiter = new SendRateLimiter(_clock);
     }
 
     public string Platform => _inner.Platform;
@@ -90,59 +112,82 @@ public sealed class ThrottledMessageChannel : IMessageChannel, IContactDirectory
 
     public IAsyncEnumerable<InboundEvent> ReceiveAsync(CancellationToken ct) => _inner.ReceiveAsync(ct);
 
+    /// <inheritdoc />
+    /// <remarks>
+    /// <para>
+    /// 失败语义：**限速拒绝**用 <see cref="ChannelSendFailedException"/> 抛出去，原因写在
+    /// <c>Message</c> 里（"该会话今日发送额度已用完…"），上层工具会原样回给模型。
+    /// 不用 <see cref="ChannelUnavailableException"/> 是因为那会让健康状态机判"通道坏了"
+    /// 进而熔断 —— 额度用完不是通道故障。
+    /// </para>
+    /// <para>
+    /// 网关层**不新增"发不出去就静默丢"**的路径：拒绝就是异常，跟通道失败走同一条上报链路。
+    /// </para>
+    /// </remarks>
     public async Task SendAsync(OutgoingMessage message, CancellationToken ct)
     {
-        if (_minIntervalMs <= 0 && _cooldownMs <= 0)
+        ArgumentNullException.ThrowIfNull(message);
+
+        var options = await ResolveOptionsAsync(ct).ConfigureAwait(false);
+        var reservation = _limiter.Reserve(options, message.Chat.SessionId);
+
+        if (reservation.IsDenied)
         {
-            await _inner.SendAsync(message, ct).ConfigureAwait(false);
-            return;
+            // 池空**不排队**：等也没用，直接给可读失败（A-24），一条消息不挂十分钟
+            throw new ChannelSendFailedException(message.Chat.Platform, reservation.DenyReason!);
         }
 
-        await _gate.WaitAsync(ct).ConfigureAwait(false);
+        if (reservation.Wait > TimeSpan.Zero)
+        {
+            // ⚠️ 这一步在**锁外**：预约时间戳已经在 Reserve 里推进过了，
+            //    此刻没有任何锁被持有，别的目标/别的消息可以并行排队。
+            await _clock.DelayAsync(reservation.Wait, ct).ConfigureAwait(false);
+        }
+
+        await _inner.SendAsync(message, ct).ConfigureAwait(false);
+    }
+
+    /// <summary>取当前参数；读失败退回上一份（发送不该因为配置读不出来就失败）。</summary>
+    private async Task<SendRateOptions> ResolveOptionsAsync(CancellationToken ct)
+    {
+        if (_optionsSource is null)
+        {
+            return _fallbackOptions;
+        }
+
         try
         {
-            var now = DateTimeOffset.UtcNow;
-
-            // ① 冷却期：连续发太多，先歇够时间再说
-            if (now < _cooldownUntil)
-            {
-                var wait = _cooldownUntil - now;
-                await Task.Delay(wait, ct).ConfigureAwait(false);
-                _consecutive = 0;
-                now = DateTimeOffset.UtcNow;
-            }
-
-            // ② 最小间隔。撞上间隔 = 这次属于「快速连发」，才计入连发次数。
-            var elapsedMs = (now - _lastSentAt).TotalMilliseconds;
-            var wasThrottled = _minIntervalMs > 0 && elapsedMs < _minIntervalMs;
-            if (wasThrottled)
-            {
-                await Task.Delay((int)(_minIntervalMs - elapsedMs), ct).ConfigureAwait(false);
-            }
-
-            await _inner.SendAsync(message, ct).ConfigureAwait(false);
-            _lastSentAt = DateTimeOffset.UtcNow;
-
-            // ③ 连发计数
-            if (wasThrottled)
-            {
-                _consecutive++;
-                if (_consecutive >= _maxConsecutive && _cooldownMs > 0)
-                {
-                    _cooldownUntil = DateTimeOffset.UtcNow.AddMilliseconds(_cooldownMs);
-                    _consecutive = 0;
-                }
-            }
-            else
-            {
-                // 节奏正常（两次之间有自然间隔）→ 不算连发，计数清零
-                _consecutive = 0;
-            }
+            return await _optionsSource.GetAsync(ct).ConfigureAwait(false);
         }
-        finally
+        catch (OperationCanceledException)
         {
-            _gate.Release();
+            throw;
         }
+        catch
+        {
+            // 真正的值来源在 Server 侧（那里会记日志）；通道层只保证"不因此发不出去"
+            return _fallbackOptions;
+        }
+    }
+
+    /// <summary>老三键 → 参数（per-target 两层显式关闭，保持 B5 之前的行为）。</summary>
+    private static SendRateOptions LegacyOptions(int minIntervalMs, int maxConsecutive, int cooldownMs)
+    {
+        if (maxConsecutive <= 0)
+        {
+            throw new ArgumentOutOfRangeException(
+                nameof(maxConsecutive),
+                "最大连发次数必须为正数 —— 0 或负数会让冷却逻辑永远不触发或立刻触发。");
+        }
+
+        return new SendRateOptions
+        {
+            GlobalIntervalMs = minIntervalMs,
+            MaxConsecutive = maxConsecutive,
+            CooldownMs = cooldownMs,
+            PerTargetPerMinute = 0,
+            PerTargetPerDay = 0,
+        };
     }
 
     // ── IContactDirectory：纯粹转发给内层（节流只管发消息，和查询无关）──

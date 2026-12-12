@@ -289,6 +289,10 @@ public static partial class ServiceRegistration
         // ── 复合通道（S3-A / 决策三）：入站合并 + 出站按 ChatRef.Platform 路由 ──
         // 只包 IMessageChannel；邮件是 IMessageSource，由 MailPipeline 自己消费（不进这里）。
         // 节流仍包在**最外层**（设计 §S3-A）：那是"全局发送节奏"，与哪个平台无关。
+
+        // 发送限速参数来源（B5）：每次发送前现取一次运行期值 —— 客户端改完不用重启（A-22）
+        services.AddSingleton<ISendRateOptionsSource, SendRateOptionsSource>();
+
         services.AddSingleton<IMessageChannel>(sp =>
         {
             var channels = new List<IMessageChannel>
@@ -311,12 +315,29 @@ public static partial class ServiceRegistration
             var composite = new Channels.CompositeMessageChannel(
                 channels, sp.GetRequiredService<ILogger>());
 
-            // 所有出站消息都过这里：全局最短间隔 + 连发冷却，跨会话共享
+            // 所有出站消息都过这里：全局最短间隔 + 连发冷却（跨会话共享）
+            // + per-target 令牌桶与每日额度（按 ChatRef.SessionId 分账，B5）
+            var rateOptions = new SendRateOptions
+            {
+                GlobalIntervalMs = options.SendIntervalMs,
+                MaxConsecutive = options.MaxConsecutive,
+                CooldownMs = options.CooldownMs,
+                PerTargetPerMinute = options.SendPerTargetPerMinute,
+                PerTargetPerDay = options.SendPerTargetPerDay,
+                Burst = options.SendBurst,
+            }.Normalize();
+
+            // A-21：启动日志必须打得出现在**最终生效值**（"到底跑的是哪套"不能靠猜）
+            sp.GetRequiredService<ILogger>().Information(
+                "发送限流生效值（启动）：间隔={Interval}ms 连发上限={Consecutive}条 冷却={Cooldown}ms " +
+                "每会话={PerMinute}条/分 {PerDay}条/天 突发={Burst}条",
+                rateOptions.GlobalIntervalMs, rateOptions.MaxConsecutive, rateOptions.CooldownMs,
+                rateOptions.PerTargetPerMinute, rateOptions.PerTargetPerDay, rateOptions.Burst);
+
             var throttled = new ThrottledMessageChannel(
                 composite,
-                options.SendIntervalMs,
-                options.MaxConsecutive,
-                options.CooldownMs);
+                sp.GetRequiredService<ISendRateOptionsSource>(),
+                rateOptions);
 
             // 最外层统计真实发送结果 → 喂给健康状态机（熔断后快速失败）
             return new Channels.HealthTrackingMessageChannel(

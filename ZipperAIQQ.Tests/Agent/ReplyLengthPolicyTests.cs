@@ -36,7 +36,9 @@ public sealed class ReplyLengthPolicyTests
         Assert.True(Options.Short.MaxChars < Options.Normal.MaxChars);
         Assert.True(Options.Normal.MaxChars < Options.Long.MaxChars);
 
-        var custom = Options with { Short = new ReplyLengthBudget(50, 1) };
+        // B5：条数预算的配置形状是不可变的 ReplyLengthConfig，
+        // 生效值（ReplyLengthOptions）是一个能整体替换快照的容器（热更新要用）
+        var custom = new ReplyLengthOptions(new ReplyLengthConfig { Short = new ReplyLengthBudget(50, 1) });
         Assert.Equal(50, ReplyLengthPolicy.BudgetFor(ReplyLengthScene.Short, custom).MaxChars);
     }
 

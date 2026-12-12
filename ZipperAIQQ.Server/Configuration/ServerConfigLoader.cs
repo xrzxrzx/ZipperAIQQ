@@ -254,6 +254,26 @@ public static class ServerConfigLoader
             SendIntervalMs = s.Int("limits", "sendIntervalMs", o.SendIntervalMs),
             MaxConsecutive = s.Int("limits", "maxConsecutive", o.MaxConsecutive),
             CooldownMs = s.Int("limits", "cooldownMs", o.CooldownMs),
+
+            // B5：per-target 令牌桶 / 每日额度 / 突发容量（与运行期 send.* 键一一对应）
+            SendPerTargetPerMinute = s.Int("limits", "perTargetPerMinute", o.SendPerTargetPerMinute),
+            SendPerTargetPerDay = s.Int("limits", "perTargetPerDay", o.SendPerTargetPerDay),
+            SendBurst = s.Int("limits", "burst", o.SendBurst),
+
+            // B5：条数预算（字 / 条）。运行期键 reply.length* 会覆盖这里的**启动初值**
+            ReplyLength = o.ReplyLength with
+            {
+                Short = new ZipperAIQQ.Agent.Length.ReplyLengthBudget(
+                    s.Int("reply", "shortChars", o.ReplyLength.Short.MaxChars),
+                    s.Int("reply", "shortMessages", o.ReplyLength.Short.MaxMessages)),
+                Normal = new ZipperAIQQ.Agent.Length.ReplyLengthBudget(
+                    s.Int("reply", "normalChars", o.ReplyLength.Normal.MaxChars),
+                    s.Int("reply", "normalMessages", o.ReplyLength.Normal.MaxMessages)),
+                Long = new ZipperAIQQ.Agent.Length.ReplyLengthBudget(
+                    s.Int("reply", "longChars", o.ReplyLength.Long.MaxChars),
+                    s.Int("reply", "longMessages", o.ReplyLength.Long.MaxMessages)),
+            },
+
             FileMaxBytes = s.Int("limits", "fileMaxBytes", o.FileMaxBytes),
             HotWindowMessages = s.Int("limits", "hotWindowMessages", o.HotWindowMessages),
 
