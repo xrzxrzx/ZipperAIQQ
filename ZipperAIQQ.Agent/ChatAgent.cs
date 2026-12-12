@@ -674,6 +674,19 @@ public sealed class ChatAgent : IChatAgent
         {
             var parts = MessageContentParser.SplitByBlankLine(finalText, _options.MaxMessagesPerCall);
 
+            // A-23 硬上限（复检 P2）：代发路径此前只看 MaxMessagesPerCall(5)，不看本轮预算 ——
+            // 官方单聊在"模型两次都没调工具、由我们代发"时仍可能发 5 条，越过 4 次被动回复上限。
+            // 这里按同一套策略夹一次（判据留在 ReplyLengthPolicy，调用点只传值）。
+            var envelope = new ReplyLengthBudget(
+                MaxChars: int.MaxValue,
+                MaxMessages: _options.MaxMessagesPerCall);
+            var capped = ReplyLengthPolicy.ApplyPrivateChatCap(
+                envelope, request.Chat.Platform, request.Chat.Type, _replyLength?.Current);
+            if (capped.MaxMessages < parts.Count)
+            {
+                parts = parts.Take(capped.MaxMessages).ToList();
+            }
+
             foreach (var part in parts)
             {
                 // 降级路径同样要过免拒绝校准：它与工具路径是同一个用户可见结果

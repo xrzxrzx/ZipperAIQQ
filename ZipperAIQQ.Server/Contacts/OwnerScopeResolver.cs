@@ -158,6 +158,16 @@ public sealed class OwnerScopeResolver : BackgroundService, IOwnerScope
                             directory, platform, owner, platformAllow, IsBlacklisted, ct)
                         .ConfigureAwait(false);
                 }
+
+                // ⚠️ 逐平台失败必须汇进 allResolved（2026-12-12 复检抓到的回归）：
+                // 上一版重写这段时漏了这一句，`scopeResolved` 于是成了"赋了值没人读"的死变量 ——
+                // 后果是某平台解析失败时 `_groupsResolved` 仍是 true，重试节拍从 60 秒退化成 10 分钟
+                // （启动时 NapCat 还没连上 → 主人的群身份最长错 10 分钟，且一条日志都不报）。
+                // 两条路径都要汇，所以放在分支外。
+                if (!scopeResolved)
+                {
+                    allResolved = false;
+                }
             }
 
             // 先写入该平台，再继续下一个：一个平台失败不影响另一个（决策四）
