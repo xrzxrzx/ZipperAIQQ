@@ -366,9 +366,18 @@ public static partial class ServiceRegistration
 
     private static ChatAgentOptions BuildAgentOptions(ServerOptions options) => new()
     {
-        // 这三个以前**没接**（用了 ChatAgentOptions 的默认 0 / 20）：
-        // 也就是说「发送限速=300ms」只打印在启动日志里，实际根本没生效。
-        MinSendIntervalMs = options.SendIntervalMs,
+        // ⚠️ <b>刻意留 0</b>（P1-10 / A-22 方向性缺口）：<c>ChatAgentOptions</c> 是
+        //    <c>sealed record</c> + <c>init</c> 属性，<c>ChatAgent</c> 每次发送前读的都是**那份快照**
+        //    （<c>ZipperAIQQ.Agent/**</c>，本批次不改）。往这里灌启动值，就等于把运行期参数
+        //    冻在进程启动那一刻：客户端把 1200 调小到 600，Agent 层仍按 1200 卡，
+        //    用户看到的是"改完没反应"；而**调大**却生效 —— 方向相反的两个坑。
+        //
+        //    真正的限速**唯一执行点**是 <c>ThrottledMessageChannel</c>：它每次发送前从
+        //    <see cref="ZipperAIQQ.Channel.Throttling.ISendRateOptionsSource"/> 现取参数，
+        //    调大调小都立即生效。而它是**全局**最短间隔（跨会话），比原来的**会话级**节流更严，
+        //    所以撤掉这一层不会让发得更快 —— 只是把"两个地方各卡一次"收成一个地方卡。
+        //    同理，<c>HotWindowMessages</c> / <c>SelfId</c> 仍是启动值（它们本就是启动口径）。
+        MinSendIntervalMs = 0,
         HotWindowMessages = options.HotWindowMessages,
         SelfId = options.SelfId,
     };

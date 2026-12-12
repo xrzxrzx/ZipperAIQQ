@@ -160,6 +160,13 @@ public static partial class ServiceRegistration
         // 以前无条件盯 NapCat，换成 official 之后就成了"盯一个根本不连的通道"——
         // 官方通道掉线不会被发现，而 NapCat 永远显示未连接。
         // 注意这里读的是**启动值**（options），与复合通道二选一同源。
+        //
+        // ⚠️ <c>IRecoverableChannel</c> 只许在**这一处**按驱动二选一（P1-4）。
+        //    <c>ChannelSupervisor</c> 收的是 <c>IEnumerable&lt;IRecoverableChannel&gt;</c>，
+        //    同一个实例注册两次 → 官方驱动下起**两条恢复循环盯同一个对象**：
+        //    日志每轮打两遍，<c>TryRecoverAsync</c> 还会并发跑（"循环在跑"与"连接已断"两个判断
+        //    交错时，一边刚拉住 StartAsync，另一边又判断成该重连）。
+        //    B6 预备提交当时在下面的官方通道块里又加了一次，就是这么撞上的 —— 别再往那儿加。
         if (options.UseOfficialQq)
         {
             services.AddSingleton<IRecoverableChannel>(sp => sp.GetRequiredService<QqBotChannel>());
@@ -199,8 +206,6 @@ public static partial class ServiceRegistration
 
                 return new QqBotChannel(qqbot, transport, auth, api, uploader, logger);
             });
-
-            services.AddSingleton<IRecoverableChannel>(sp => sp.GetRequiredService<QqBotChannel>());
         }
 
         // sidecar 卡死看护（进程活着但 /ws/channel 迟迟连不回来）
@@ -266,9 +271,20 @@ public static partial class ServiceRegistration
         {
             var map = new Dictionary<string, IContactDirectory>(StringComparer.OrdinalIgnoreCase)
             {
-                [Access.AccessKeys.DefaultPlatform] = sp.GetRequiredService<IContactDirectory>(),
                 [Channels.DouyinChannel.PlatformName] = sp.GetRequiredService<Channels.DouyinChannel>(),
             };
+
+            // <c>qq</c> → NapCat 的目录**只在 napcat 驱动下挂**（P1-5）：
+            // 官方驱动下 NapCat 根本不连，而 <c>OwnerScopeResolver</c> 会遍历目录里的所有平台、
+            // 对 qq 走"扫群列表 + 群成员"→ 未连接必然抛 <c>ChannelUnavailableException</c> →
+            // ① 每 60 秒一条 Warning（重试间隔）；②「主人放行范围已更新」那条 10 分钟节奏的日志
+            //    再也轮不到（失败即 allResolved=false，永远停在 60 秒重试分支）。
+            // 目录表是"这个平台接没接"的唯一事实来源：没连的通道不该在里面。
+            // （napcat 驱动下行为一个字没变 —— 那一支就是原来的写法。）
+            if (!useOfficialQq)
+            {
+                map[Access.AccessKeys.DefaultPlatform] = sp.GetRequiredService<IContactDirectory>();
+            }
 
             // QQ 官方通道走 openid 语义，与 NapCat 的 qq 完全不同的目录能力（只有单群信息）
             if (useOfficialQq)

@@ -116,6 +116,10 @@ public interface IChatFilter
     /// <summary>
     /// 运行时更新某平台的名单（客户端改配置后**立即生效**，不必重启）。
     /// </summary>
+    /// <remarks>
+    /// 只认「模式 / 白名单 / 黑名单 / 主人放行」；<see cref="ChatFilterOptions.ScopeOnly"/> 由
+    /// <see cref="UpdateScopeOnly"/> 单独管，这里**保留原值**（详见实现处的说明）。
+    /// </remarks>
     void Update(string platform, ChatFilterOptions options);
 
     /// <summary>只更新某平台「无条件放行」集合（主人变更 / 群成员变化时用）。</summary>
@@ -300,6 +304,27 @@ public sealed class ChatFilter : IChatFilter
         return string.Equals(pattern, sessionId, StringComparison.OrdinalIgnoreCase);
     }
 
+    /// <summary>
+    /// 运行时更新某平台的**名单**（模式 / 白名单 / 黑名单 / 主人放行）。
+    /// </summary>
+    /// <remarks>
+    /// <para>
+    /// ⚠️ <see cref="ChatFilterOptions.ScopeOnly"/> **不由这里改**：它从当前桶**继承**，
+    /// 唯一的写入口是 <see cref="UpdateScopeOnly"/>。
+    /// </para>
+    /// <para>
+    /// 为什么（P1-1，实际缺陷）：调用方（<c>AccessActions</c> 改白/黑名单 / 模式）只传
+    /// <c>Mode</c> / <c>Entries</c> / <c>AlwaysAllow</c>，而 <see cref="ChatFilterOptions.ScopeOnly"/>
+    /// 是 <c>bool</c>、默认 <c>false</c>。旧实现整桶替换，于是**客户端一保存名单，
+    /// 「清单外群不回」就被静默重置成 false → 退回全放行**，直到 <c>OwnerScopeResolver</c>
+    /// 下次 refresh（最长 10 分钟）。方向是往"放开"走，属于最不该静默的一类。
+    /// </para>
+    /// <para>
+    /// 为什么不用"可空 <c>bool?</c> 表示没传"：<c>false</c> 与"没传"在这条 API 上都是默认值，
+    /// 改成可空只是把歧义往类型上挪一格，调用方照样会漏传；而"开关只有一个入口"是结构上
+    /// 就不会漏的口径 —— 想关它，就显式调 <see cref="UpdateScopeOnly"/>。
+    /// </para>
+    /// </remarks>
     public void Update(string platform, ChatFilterOptions options)
     {
         ArgumentNullException.ThrowIfNull(options);
@@ -309,7 +334,9 @@ public sealed class ChatFilter : IChatFilter
         var bucket = Bucket.From(Sanitize(options));
         lock (_gate)
         {
-            _buckets[platform.Trim()] = bucket;
+            var key = platform.Trim();
+            var scopeOnly = _buckets.TryGetValue(key, out var existing) && existing.ScopeOnly;
+            _buckets[key] = bucket with { ScopeOnly = scopeOnly };
         }
     }
 

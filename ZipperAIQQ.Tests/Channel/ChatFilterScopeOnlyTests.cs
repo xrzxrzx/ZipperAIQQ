@@ -139,4 +139,51 @@ public sealed class ChatFilterScopeOnlyTests
         filter.UpdateScopeOnly("qqbot", false);
         Assert.True(filter.IsAllowed(Group("B")));   // 关掉即回到旧语义
     }
+
+    [Fact]
+    public void Update_keeps_scope_only_so_saving_a_list_cannot_reopen_everything()
+    {
+        // P1-1（实际缺陷）：客户端保存白/黑名单走的是 ChatFilter.Update，
+        // 而它只传 Mode / Entries / AlwaysAllow —— ScopeOnly 是 bool、默认 false。
+        // 旧实现整桶替换 → 「清单外群不回」被静默重置成 false → 退回全放行，
+        // 直到 OwnerScopeResolver 下次 refresh（最长 10 分钟）。方向是往"放开"走。
+        var filter = Filter(new ChatFilterOptions
+        {
+            AlwaysAllow = ["qqbot:gA"],
+            ScopeOnly = true,
+        });
+
+        Assert.False(filter.IsAllowed(Group("B")));
+
+        // 等价于客户端在「人员与名单」页保存了一份黑名单（调用方只传这两项）
+        filter.Update("qqbot", new ChatFilterOptions
+        {
+            Blacklist = ["qqbot:gZ"],
+            AlwaysAllow = filter.AlwaysAllow("qqbot").ToList(),
+        });
+
+        Assert.False(filter.IsAllowed(Group("B")));   // ← 清单外**仍然**拒（这就是修的那一条）
+        Assert.True(filter.IsAllowed(Group("A")));    // 清单内照旧放行
+        Assert.False(filter.IsAllowed(Group("Z")));   // 新存的黑名单也生效
+    }
+
+    [Fact]
+    public void Update_never_switches_scope_only_back_on_by_itself()
+    {
+        // 反向也不能沾：开关的唯一入口是 UpdateScopeOnly。
+        // 否则"保存名单"会顺手打开一个用户没点过的开关，同样属于静默改判据。
+        var filter = Filter(new ChatFilterOptions { AlwaysAllow = ["qqbot:gA"] });
+
+        filter.Update("qqbot", new ChatFilterOptions { AlwaysAllow = ["qqbot:gA"] });
+
+        Assert.True(filter.IsAllowed(Group("B")));   // 仍是旧语义（全放行）
+
+        filter.UpdateScopeOnly("qqbot", true);
+        Assert.False(filter.IsAllowed(Group("B")));
+
+        // 关掉之后，再存名单也不会把它"救回来"
+        filter.UpdateScopeOnly("qqbot", false);
+        filter.Update("qqbot", new ChatFilterOptions { Blacklist = ["qqbot:gZ"] });
+        Assert.True(filter.IsAllowed(Group("B")));
+    }
 }

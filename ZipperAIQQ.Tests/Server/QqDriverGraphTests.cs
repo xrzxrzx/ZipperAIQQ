@@ -84,4 +84,48 @@ public sealed class QqDriverGraphTests
         await using var provider = Build(driver);
         Assert.NotNull(provider.GetRequiredService<ZipperAIQQ.Channel.Reliability.IRecoverableChannel>());
     }
+
+    [Theory]
+    [InlineData("napcat", "qq")]
+    [InlineData("official", "qqbot")]
+    public async Task Active_qq_channel_is_registered_as_recoverable_exactly_once(string driver, string platform)
+    {
+        // P1-4（B6 预备提交引入的 bug）：official 分支里同一次注册出现了两遍 ——
+        // 一处是按驱动二选一，另一处在官方通道块内。而 ChannelSupervisor 收的是
+        // IEnumerable<IRecoverableChannel>，于是官方驱动下起**两条恢复循环盯同一个实例**：
+        // 日志每轮打两遍，TryRecoverAsync 还会并发（一边刚 StartAsync，另一边又判成该重连）。
+        await using var provider = Build(driver);
+
+        var qqChannels = provider
+            .GetServices<ZipperAIQQ.Channel.Reliability.IRecoverableChannel>()
+            .Where(c => string.Equals(c.Platform, "qq", StringComparison.OrdinalIgnoreCase)
+                     || string.Equals(c.Platform, "qqbot", StringComparison.OrdinalIgnoreCase))
+            .ToList();
+
+        // 抖音那条不在这个口径里（另一个平台，常驻注册）
+        var only = Assert.Single(qqChannels);
+        Assert.Equal(platform, only.Platform, ignoreCase: true);
+    }
+
+    [Theory]
+    [InlineData("napcat", true)]
+    [InlineData("official", false)]
+    public async Task Qq_directory_is_only_mounted_for_the_active_driver(string driver, bool hasQqDirectory)
+    {
+        // P1-5：目录表是"这个平台接没接"的唯一事实来源。official 驱动下 NapCat 根本不连，
+        // 若仍把 qq 挂进目录表，OwnerScopeResolver 会每轮对它扫群 → 必抛
+        // ChannelUnavailableException → 60 秒一条 Warning，且"主人放行范围已更新"
+        // 那条 10 分钟节奏的日志再也轮不到（失败即停在 60 秒重试分支）。
+        await using var provider = Build(driver);
+
+        var registry = provider.GetRequiredService<ZipperAIQQ.Server.Contacts.IContactDirectoryRegistry>();
+
+        Assert.Equal(hasQqDirectory, registry.For("qq") is not null);
+
+        // qqbot 只在官方驱动下接入（napcat 驱动下它连一条连接都不建立）
+        Assert.Equal(driver == "official", registry.For("qqbot") is not null);
+
+        // 抖音无条件常驻（运行期由快照决定收不收发不发）
+        Assert.NotNull(registry.For("douyin"));
+    }
 }

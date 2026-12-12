@@ -128,27 +128,35 @@ public sealed class OwnerScopeResolver : BackgroundService, IOwnerScope
                 // 两条路径的差别只有"主人的群从哪来"：
                 //  · qq（NapCat）→ 扫群列表 + 群成员（原行为，一个字没改）
                 //  · qqbot（官方）→ 读手工放行清单（平台根本没给群成员接口）
-                var allowCountBeforeManual = platformAllow.Count;
-                var scopeResolved = UsesManualAllowList(platform)
-                    ? await AddAllowListedGroupsAsync(platform, platformAllow, IsBlacklisted, ct)
-                        .ConfigureAwait(false)
-                    : await AddOwnerGroupsByMembershipAsync(
-                            directory, platform, owner, platformAllow, IsBlacklisted, ct)
-                        .ConfigureAwait(false);
-
-                // B3 追加（2026-12-12）：手工清单**非空**时，把该平台切成"群聊只在清单内"。
-                // 不加这一步，清单只是「额外放行」（ChatFilter 里白/黑名单都空时等于全放行），
-                // 清单就成了装饰品 —— A-13「清单外的群不回」根本无从落地。
-                // 清单为空则**不开**：迁移后立刻可用，不至于"一条群消息都收不到"。
+                bool scopeResolved;
                 if (UsesManualAllowList(platform))
                 {
-                    var scopeGroupCount = platformAllow.Count - allowCountBeforeManual;
-                    _filter.UpdateScopeOnly(platform, scopeGroupCount > 0);
-                }
+                    var (resolved, listedCount) = await AddAllowListedGroupsAsync(
+                            platform, platformAllow, IsBlacklisted, ct)
+                        .ConfigureAwait(false);
+                    scopeResolved = resolved;
 
-                if (!scopeResolved)
+                    // B3 追加（2026-12-12）：手工清单**非空**时，把该平台切成"群聊只在清单内"。
+                    // 不加这一步，清单只是「额外放行」（ChatFilter 里白/黑名单都空时等于全放行），
+                    // 清单就成了装饰品 —— A-13「清单外的群不回」根本无从落地。
+                    // 清单为空则**不开**：迁移后立刻可用，不至于"一条群消息都收不到"。
+                    //
+                    // P1-1b 修正：判据是**清单非空**（读到的条数），不是「清单里能放行的群数」。
+                    // 旧写法用 platformAllow 的增量，而那个增量已经被黑名单剔过一遍 ——
+                    // 清单里的群全被拉黑时计数为 0 → ScopeOnly 翻成 false → **其余所有群全放行**。
+                    // 方向反了：黑名单只该让那几个群更严，不该顺手把整个世界放开。
+                    // 黑名单的影响**只**体现在 AlwaysAllow（被拉黑的群不进放行集合），不改这个开关。
+                    // 清单读失败（resolved=false）时**不动**开关，保留上一轮的值（与"失败保留上一次结果"同口径）。
+                    if (resolved)
+                    {
+                        _filter.UpdateScopeOnly(platform, listedCount > 0);
+                    }
+                }
+                else
                 {
-                    allResolved = false;
+                    scopeResolved = await AddOwnerGroupsByMembershipAsync(
+                            directory, platform, owner, platformAllow, IsBlacklisted, ct)
+                        .ConfigureAwait(false);
                 }
             }
 
@@ -175,12 +183,16 @@ public sealed class OwnerScopeResolver : BackgroundService, IOwnerScope
     /// <summary>
     /// 读 <c>access.{platform}.scopeGroups</c> 并折成会话 ID（<c>qqbot:g&lt;openid&gt;</c>）。
     /// </summary>
-    /// <returns><c>true</c> = 读到（含"空清单"）；<c>false</c> = 读失败，本轮只保证主人私聊。</returns>
+    /// <returns>
+    /// <c>Resolved</c>：<c>true</c> = 读到（含"空清单"）；<c>false</c> = 读失败，本轮只保证主人私聊。
+    /// <c>ListedCount</c>：清单里的**原始条数**（黑名单剔除**之前**）——
+    /// 「群聊只在清单内」的开关就按它判，见调用处的说明。
+    /// </returns>
     /// <remarks>
     /// 清单为空**不是失败**：它表示"还没放行任何群"，而主人的群服务端本来就无从得知 ——
     /// 这正是"失败/未配置只降级到私聊"的原有精神在新平台上的形态。
     /// </remarks>
-    private async Task<bool> AddAllowListedGroupsAsync(
+    private async Task<(bool Resolved, int ListedCount)> AddAllowListedGroupsAsync(
         string platform,
         List<string> platformAllow,
         Func<string, bool> isBlacklisted,
@@ -211,7 +223,7 @@ public sealed class OwnerScopeResolver : BackgroundService, IOwnerScope
                     platform);
             }
 
-            return true;
+            return (true, scopeGroups.Count);
         }
         catch (OperationCanceledException)
         {
@@ -220,7 +232,7 @@ public sealed class OwnerScopeResolver : BackgroundService, IOwnerScope
         catch (Exception ex)
         {
             _logger.Warning(ex, "{Platform}：读取主人放行清单失败，本次只保证主人私聊放行", platform);
-            return false;
+            return (false, 0);
         }
     }
 

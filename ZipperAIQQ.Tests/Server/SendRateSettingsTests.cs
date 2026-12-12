@@ -224,4 +224,95 @@ public sealed class SendRateSettingsTests
         Assert.Equal(4, ZipperAIQQ.Server.Config.NumericSettingsSchema.Find("send.maxConsecutive")!.Default);
         Assert.Equal(15_000, ZipperAIQQ.Server.Config.NumericSettingsSchema.Find("send.cooldownMs")!.Default);
     }
+
+    // ── P1-10 / A-22 的方向性缺口：调大调小都必须立即生效 ──
+
+    private sealed class ScriptedRateSource(SendRateOptions initial) : ISendRateOptionsSource
+    {
+        public SendRateOptions Options { get; set; } = initial;
+
+        public Task<SendRateOptions> GetAsync(CancellationToken ct = default) => Task.FromResult(Options);
+    }
+
+    private sealed class CountingChannel : ZipperAIQQ.Channel.IMessageChannel
+    {
+        public int Calls { get; private set; }
+
+        public string Platform => "qqbot";
+
+        public ZipperAIQQ.Channel.ChannelCapabilities Capabilities =>
+            ZipperAIQQ.Channel.ChannelCapabilities.Text;
+
+        public Task StartAsync(CancellationToken ct = default) => Task.CompletedTask;
+
+        public Task SendAsync(ZipperAIQQ.Channel.Models.OutgoingMessage message, CancellationToken ct)
+        {
+            Calls++;
+            return Task.CompletedTask;
+        }
+
+        public async IAsyncEnumerable<ZipperAIQQ.Channel.Models.InboundEvent> ReceiveAsync(
+            [System.Runtime.CompilerServices.EnumeratorCancellation] CancellationToken ct)
+        {
+            await Task.CompletedTask;
+            yield break;
+        }
+    }
+
+    private static ZipperAIQQ.Channel.Models.OutgoingMessage RateMessage(string groupId = "1") => new()
+    {
+        Chat = new ZipperAIQQ.Channel.Models.ChatRef
+        {
+            Platform = "qqbot",
+            Type = ZipperAIQQ.Channel.Models.ChatType.Group,
+            Id = groupId,
+        },
+        Segments = [new ZipperAIQQ.Channel.Models.TextSegment("hi")],
+    };
+
+    /// <summary>只要间隔（其余闸门关掉），断言就只盯"相隔多久"。</summary>
+    private static SendRateOptions IntervalOnly(int intervalMs) => new()
+    {
+        GlobalIntervalMs = intervalMs,
+        PerTargetPerMinute = 0,
+        PerTargetPerDay = 0,
+        CooldownMs = 0,
+    };
+
+    [Fact]
+    public async Task Interval_change_applies_in_both_directions_at_the_enforcement_point()
+    {
+        // P1-10（A-22 的方向性缺口）：运行期把 1200 **调小**到 600 时，旧实现里
+        // Agent 层仍按启动值 1200 卡（ChatAgentOptions 是启动快照），
+        // 用户看到的是"改完没反应"——而调大却生效，方向相反的两个坑。
+        // 现在 Agent 层那一道已经撤掉（BuildAgentOptions 里 MinSendIntervalMs = 0），
+        // 发送间隔**只有** ThrottledMessageChannel 这一个执行点：它每次发送前从
+        // ISendRateOptionsSource 现取参数，所以两个方向都立即生效。
+        var clock = new ZipperAIQQ.Tests.Channel.VirtualSendClock();
+        var source = new ScriptedRateSource(IntervalOnly(1_200));
+        var inner = new CountingChannel();
+        var channel = new ThrottledMessageChannel(
+            inner, source, IntervalOnly(1_200), clock);
+
+        // 启动值 1200 生效
+        await channel.SendAsync(RateMessage(), CancellationToken.None);
+        await channel.SendAsync(RateMessage(), CancellationToken.None);
+
+        // 调小到 600：等上一笔预约过期后，下一条间隔应当是新值
+        clock.Advance(TimeSpan.FromSeconds(5));
+        source.Options = IntervalOnly(600);
+        await channel.SendAsync(RateMessage(), CancellationToken.None);
+        await channel.SendAsync(RateMessage(), CancellationToken.None);
+
+        // 调大到 2500：同样立即生效
+        clock.Advance(TimeSpan.FromSeconds(5));
+        source.Options = IntervalOnly(2_500);
+        await channel.SendAsync(RateMessage(), CancellationToken.None);
+        await channel.SendAsync(RateMessage(), CancellationToken.None);
+
+        Assert.Equal(
+            [TimeSpan.FromMilliseconds(1_200), TimeSpan.FromMilliseconds(600), TimeSpan.FromMilliseconds(2_500)],
+            clock.Delays);
+        Assert.Equal(6, inner.Calls);
+    }
 }

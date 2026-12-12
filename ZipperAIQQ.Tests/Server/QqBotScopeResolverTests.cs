@@ -117,6 +117,54 @@ public sealed class QqBotScopeResolverTests
     }
 
     [Fact]
+    public async Task Scope_only_stays_on_when_every_listed_group_is_blacklisted()
+    {
+        // P1-1b（方向性缺口）：开关的判据必须是「**清单非空**」，
+        // 不能是「清单里能放行的群数」—— 后者已经被黑名单剔过一遍。
+        // 旧写法在「清单里的群全被拉黑」时计数为 0 → ScopeOnly 翻成 false →
+        // **其余所有群全放行**。黑名单只该让那几个群更严，不该顺手把整个世界放开。
+        var settings = new MemorySettings();
+        await settings.SetAsync(AccessKeys.Owner(QqBotOwnerBinding.Platform), OwnerOpenId);
+        await settings.SetAsync(AccessKeys.ScopeGroups(QqBotOwnerBinding.Platform), GroupA);
+
+        var filter = new ChatFilter(
+            new ChatFilterOptions { Blacklist = [$"qqbot:g{GroupA}"] },
+            QqBotOwnerBinding.Platform);
+
+        var resolver = new OwnerScopeResolver(settings, RegistryOfQqBotOnly(), filter, Logger);
+        await resolver.RefreshAsync();
+
+        // 被拉黑的那个群当然不放行
+        Assert.DoesNotContain($"qqbot:g{GroupA}", filter.AlwaysAllow(QqBotOwnerBinding.Platform));
+
+        // 但"群聊只在清单内"必须仍然成立：清单外的新群不能被顺手放开
+        Assert.False(filter.IsAllowed(Group(QqBotOwnerBinding.Platform, "SOMETHINGELSE")));
+
+        // 主人私聊不受这个开关影响（认领与日常对话都在私聊）
+        Assert.True(filter.IsAllowed(new ChatRef
+        {
+            Platform = QqBotOwnerBinding.Platform,
+            Type = ChatType.Private,
+            Id = OwnerOpenId,
+        }));
+    }
+
+    [Fact]
+    public async Task Scope_only_stays_off_while_the_list_is_empty()
+    {
+        // 反向：清单为空 = 还没人放行任何群 → 保持旧语义（迁移后立刻可用），
+        // 否则"刚切到官方通道"就会变成一条群消息都收不到。
+        var settings = new MemorySettings();
+        await settings.SetAsync(AccessKeys.Owner(QqBotOwnerBinding.Platform), OwnerOpenId);
+
+        var filter = new ChatFilter();
+        var resolver = new OwnerScopeResolver(settings, RegistryOfQqBotOnly(), filter, Logger);
+        await resolver.RefreshAsync();
+
+        Assert.True(filter.IsAllowed(Group(QqBotOwnerBinding.Platform, GroupB)));
+    }
+
+    [Fact]
     public async Task Napcat_path_is_unchanged_and_platforms_do_not_pollute_each_other()
     {
         var settings = new MemorySettings();
