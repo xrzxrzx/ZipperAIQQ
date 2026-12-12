@@ -267,6 +267,17 @@ public static partial class ServiceRegistration
         services.AddSingleton<IApiAction, SetExpressLevelAction>();
         services.AddSingleton<IApiAction, RollbackExpressAction>();
 
+        // ── 历史会话迁移（B6.5）：旧私聊的历史搬到官方平台 ──
+        // 群聊不迁（官方没有"群号 ↔ group_openid"映射）：store 里对 qq:g* 一律拒绝。
+        services.AddSingleton<ZipperAIQQ.Storage.Sessions.ISessionMigrationStore,
+            ZipperAIQQ.Storage.Sessions.SqliteSessionMigrationStore>();
+        // 主人绑定成功后的自动迁移（开关 qqbot.autoMigrateOwnerPrivateChat，默认开）。
+        // 它只提供方法，**调用点**在 bindQqBotOwner 的成功路径上（QqBotActions.cs）。
+        services.AddSingleton<Identity.QqBotOwnerMigration>();
+        services.AddSingleton<IApiAction, PreviewSessionMigrationAction>();
+        services.AddSingleton<IApiAction, MigrateSessionAction>();
+        services.AddSingleton<IApiAction, RevertSessionMigrationAction>();
+
         // 图片（问题记录 03 #2）：下载字节 + 真实 MIME + GIF/WebP 首帧转 PNG
         services.AddSingleton<IImageFetcher>(sp =>
         {

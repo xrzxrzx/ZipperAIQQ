@@ -19,7 +19,7 @@ namespace ZipperAIQQ.Storage;
 public sealed class DatabaseInitializer
 {
     /// <summary>当前期望的 schema 版本。</summary>
-    public const int CurrentSchemaVersion = 22;
+    public const int CurrentSchemaVersion = 23;
 
     private readonly string _connectionString;
     private readonly ILogger _logger;
@@ -64,6 +64,7 @@ public sealed class DatabaseInitializer
         await ExecuteAsync(conn, TurnLogTable, ct).ConfigureAwait(false);
         await ExecuteAsync(conn, DouyinWriteTable, ct).ConfigureAwait(false);
         await ExecuteAsync(conn, ExpressSnapshotTable, ct).ConfigureAwait(false);
+        await ExecuteAsync(conn, SessionMigrationTables, ct).ConfigureAwait(false);
         await ExecuteAsync(conn, SchemaVersionTable, ct).ConfigureAwait(false);
 
         // ── 迁移（幂等）：v1 → v2 加 Direction 列（0=收到，1=发出）──
@@ -588,6 +589,55 @@ public sealed class DatabaseInitializer
             PayloadJson TEXT    NOT NULL,
             Checksum    TEXT    NOT NULL
         );
+        """;
+
+    /// <summary>
+    /// 历史会话迁移的**运行记录 + 逐行备份**（schema v23 / B6.5）。
+    /// </summary>
+    /// <remarks>
+    /// <para>
+    /// 迁移是「一次性改写 <c>SessionId</c>」，改了就没有第二份真相 ——
+    /// 所以可逆性只能靠这两张表：<c>SessionMigrationRuns</c> 记"迁过什么、影响了多少行"，
+    /// <c>SessionMigrationBackups</c> 记"哪一行是从哪儿来的"。
+    /// </para>
+    /// <para>
+    /// <b>为什么不整库备份</b>：那是运维的事（设计 B6.5 安全约束明写）。这里只留回滚**必需**的那点信息。
+    /// </para>
+    /// <para>
+    /// <c>RowKey</c> 是该表主键的文本形式（<c>Messages.Id</c> / <c>Sessions.SessionId</c> 等）：
+    /// 回滚要靠它精确知道"哪几行是这次搬过来的"，否则会把目标会话**自己在迁移之后新产生**的行
+    /// 一起搬回旧会话（那是不可逆的数据错位）。
+    /// </para>
+    /// <para>
+    /// <c>PayloadJson</c> 只在"迁移会丢行"的三张表上写（<c>Sessions</c> 合并、<c>SessionSummaries</c> /
+    /// <c>SessionPersonas</c> 主键冲突时旧行被丢弃）：这些行光有主键回不来，
+    /// 必须留整行内容。其余表只改名不丢行，<c>RowKey</c> 就够。
+    /// </para>
+    /// </remarks>
+    private const string SessionMigrationTables = """
+        CREATE TABLE IF NOT EXISTS SessionMigrationRuns (
+            MigrationId   TEXT    NOT NULL PRIMARY KEY,
+            FromSessionId TEXT    NOT NULL,
+            ToSessionId   TEXT    NOT NULL,
+            AtMs          INTEGER NOT NULL,
+            CountsJson    TEXT    NOT NULL,
+            RevertedAtMs  INTEGER
+        );
+
+        CREATE INDEX IF NOT EXISTS IX_SessionMigrationRuns_At
+            ON SessionMigrationRuns (AtMs);
+
+        CREATE TABLE IF NOT EXISTS SessionMigrationBackups (
+            MigrationId   TEXT    NOT NULL,
+            TableName     TEXT    NOT NULL,
+            RowKey        TEXT    NOT NULL,
+            FromSessionId TEXT    NOT NULL,
+            AtMs          INTEGER NOT NULL,
+            PayloadJson   TEXT
+        );
+
+        CREATE INDEX IF NOT EXISTS IX_SessionMigrationBackups_Run
+            ON SessionMigrationBackups (MigrationId, TableName);
         """;
 
     /// <summary>
