@@ -47,11 +47,16 @@ public static class QqBotEventMapper
     /// </summary>
     /// <param name="frame">原始帧（<c>op != 0</c> 的心跳 / Hello / ACK 一律返回 <c>null</c>）。</param>
     /// <param name="platform">平台标识（<c>qqbot</c>）。</param>
-    /// <param name="selfOpenId">
-    /// 机器人自己的 openid（@ 事件要带一个指向自己的 <see cref="MentionSegment"/>）。
+    /// <param name="selfMentionId">
+    /// 入站 @ 判定要用的**自身 id**，即 READY 的 <c>user.id</c>（= 通道的 <c>SelfId</c>，
+    /// 编排层比对的就是它）。@ 事件会带一个 <see cref="MentionSegment"/>(这个值)。
     /// 传 <c>null</c> 就不加这个片段 —— 拿不到身份时不编一个假 id。
+    /// <para>
+    /// ⚠️ **不是** <c>bot_state.member_openid</c>（群内身份）：那个只用于出站 @ 标签
+    /// （<c>&lt;qqbot-at-user id="…"/&gt;</c>），两个值不相等，混用会让 @ 判定静默失效（P0-1）。
+    /// </para>
     /// </param>
-    public static InboundEvent? Map(JsonNode? frame, string platform, string? selfOpenId = null)
+    public static InboundEvent? Map(JsonNode? frame, string platform, string? selfMentionId = null)
     {
         if (frame is not JsonObject root)
         {
@@ -67,15 +72,21 @@ public static class QqBotEventMapper
             QqBotJson.ReadOptional(root, "t"),
             root["d"] as JsonObject,
             platform,
-            selfOpenId);
+            selfMentionId);
     }
 
     /// <summary>按类型串 + <c>d</c> 映射（供网关回调直接调用，省一次重组帧）。</summary>
+    /// <param name="type">事件类型串（<c>t</c>）。</param>
+    /// <param name="data">事件体（<c>d</c>）。</param>
+    /// <param name="platform">平台标识。</param>
+    /// <param name="selfMentionId">
+    /// 入站 @ 判定用的自身 id = READY 的 <c>user.id</c>；语义同 <see cref="Map"/>。
+    /// </param>
     public static InboundEvent? MapDispatch(
         string? type,
         JsonObject? data,
         string platform,
-        string? selfOpenId = null)
+        string? selfMentionId = null)
     {
         if (string.IsNullOrWhiteSpace(type) || data is null)
         {
@@ -85,9 +96,9 @@ public static class QqBotEventMapper
         return type switch
         {
             ReadyType => null,
-            GroupAtMessage => MapMessage(data, platform, isGroup: true, isAt: true, selfOpenId),
-            GroupMessage => MapMessage(data, platform, isGroup: true, isAt: false, selfOpenId),
-            C2CMessage => MapMessage(data, platform, isGroup: false, isAt: false, selfOpenId),
+            GroupAtMessage => MapMessage(data, platform, isGroup: true, isAt: true, selfMentionId),
+            GroupMessage => MapMessage(data, platform, isGroup: true, isAt: false, selfMentionId),
+            C2CMessage => MapMessage(data, platform, isGroup: false, isAt: false, selfMentionId),
             _ => MapNotice(type, data, platform),
         };
     }
@@ -129,7 +140,7 @@ public static class QqBotEventMapper
         string platform,
         bool isGroup,
         bool isAt,
-        string? selfOpenId)
+        string? selfMentionId)
     {
         var author = d["author"] as JsonObject;
 
@@ -151,9 +162,11 @@ public static class QqBotEventMapper
 
         var segments = new List<MessageSegment>();
 
-        if (isAt && !string.IsNullOrWhiteSpace(selfOpenId))
+        // @ 片段里的 id 必须与编排层的 selfId 同源（READY 的 user.id），
+        // 否则 ReplyModeDecider.IsMentioned 的整串相等比对永远不成立（P0-1）。
+        if (isAt && !string.IsNullOrWhiteSpace(selfMentionId))
         {
-            segments.Add(new MentionSegment(selfOpenId));
+            segments.Add(new MentionSegment(selfMentionId));
         }
 
         // ⚠️ 判据是「content 非空 **或** attachments 非空」：

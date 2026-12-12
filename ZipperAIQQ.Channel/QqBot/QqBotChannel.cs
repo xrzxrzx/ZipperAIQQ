@@ -70,12 +70,24 @@ public sealed class QqBotChannel : IMessageChannel, IContactDirectory, IRecovera
     private readonly object _passiveGate = new();
     private readonly Dictionary<string, PassiveWindow> _passive = new(StringComparer.Ordinal);
 
-    /// <summary>机器人在各群的 member_openid（来自 bot_state；自激过滤 + @ 自己用）。</summary>
+    /// <summary>
+    /// 机器人在各群的 <c>member_openid</c>（来自 <c>bot_state</c>）。
+    /// </summary>
+    /// <remarks>
+    /// ⚠️ 这两个用途都**不涉及入站 @ 判定**（P0-1，见 <see cref="OnDispatch"/>）：
+    /// <list type="number">
+    ///   <item>自激过滤：判断入站消息的 <c>author.member_openid</c> 是不是机器人自己；</item>
+    ///   <item>出站 @：<c>&lt;qqbot-at-user id="…"/&gt;</c> 的 <c>id</c> 填的是 **member_openid**（群内身份）。</item>
+    /// </list>
+    /// 入站 <see cref="MentionSegment"/> 里放的必须是 <see cref="SelfId"/>（READY 的 <c>user.id</c>）——
+    /// 两者**不是同一个值**，混用会让该群的 @ 静默失效。
+    /// </remarks>
     private readonly ConcurrentDictionary<string, string> _selfMemberOpenIds = new(StringComparer.Ordinal);
 
     private CancellationTokenSource? _loopCts;
     private Task? _loopTask;
     private string? _selfId;
+    private int _disposed;
 
     public QqBotChannel(
         QqBotOptions options,
@@ -112,8 +124,14 @@ public sealed class QqBotChannel : IMessageChannel, IContactDirectory, IRecovera
     /// 机器人**全局账号**（READY 的 <c>user.id</c>）。
     /// </summary>
     /// <remarks>
-    /// ⚠️ 与 <c>bot_state.member_openid</c>（群内身份）**不是同一个值**，别混用：
-    /// 会话 / 名单用 openid，群内 @ 与自激过滤用 member_openid。
+    /// ⚠️ 与 <c>bot_state.member_openid</c>（群内身份）**不是同一个值**，别混用。三个 id 的分工：
+    /// <list type="table">
+    ///   <item><term><c>user.id</c>（= 本属性）</term><description>编排层的 <c>selfId</c>；
+    ///        入站 @ 判定（<see cref="MentionSegment"/>.UserId）**只能**是它</description></item>
+    ///   <item><term><c>member_openid</c></term><description>机器人在**某个群**里的身份；
+    ///        只用于<b>出站 @</b>（<c>&lt;qqbot-at-user id="…"/&gt;</c>）与自激过滤</description></item>
+    ///   <item><term><c>group_openid</c> / <c>user_openid</c></term><description>会话 ID（发送目标）</description></item>
+    /// </list>
     /// </remarks>
     public string? SelfId => _selfId;
 
@@ -254,7 +272,7 @@ public sealed class QqBotChannel : IMessageChannel, IContactDirectory, IRecovera
                 body = QqBotMessageComposer.TextBody(plain, window?.MessageId, NextSeq(window));
             }
 
-            QqBotMessageComposer.WithReference(body, referenceId);
+            AttachReference(body, referenceId);
             await _api.SendMessageAsync(isGroup, openId, body, ct).ConfigureAwait(false);
         }
 
@@ -272,9 +290,32 @@ public sealed class QqBotChannel : IMessageChannel, IContactDirectory, IRecovera
                 .ConfigureAwait(false);
 
             var body = QqBotMessageComposer.MediaBody(fileInfo, window?.MessageId, NextSeq(window));
-            QqBotMessageComposer.WithReference(body, referenceId);
+            AttachReference(body, referenceId);
 
             await _api.SendMessageAsync(isGroup, openId, body, ct).ConfigureAwait(false);
+        }
+    }
+
+    /// <summary>
+    /// 挂引用：锚点必须是 <c>REFIDX_…</c>，不是就**跳过引用**（记 Debug）。
+    /// </summary>
+    /// <remarks>
+    /// 以前这里抛裸 <see cref="ArgumentException"/> —— 它不在 <see cref="SendFailureClassifier"/> 的认识范围内，
+    /// 会被判成 <c>FailureKind.Unknown</c>，上层既不知道该重试还是该停手。
+    /// 引用只是"锦上添花"：挂不上就不挂，正文照发（用户能看到消息，比抛一个没人认识的异常好）。
+    /// </remarks>
+    private void AttachReference(JsonObject body, string? referenceId)
+    {
+        if (QqBotMessageComposer.TryAttachReference(body, referenceId))
+        {
+            return;
+        }
+
+        if (!string.IsNullOrWhiteSpace(referenceId))
+        {
+            _logger.Debug(
+                "引用锚点不是 REFIDX_ 开头（{ReferenceId}），这条消息跳过引用照样发出",
+                Truncate(referenceId));
         }
     }
 
@@ -346,7 +387,13 @@ public sealed class QqBotChannel : IMessageChannel, IContactDirectory, IRecovera
     /// <summary>
     /// 群机器人状态（<c>bot_state</c>）：机器人在该群的身份 / 主动消息开关 / 全量接收设置。
     /// </summary>
-    /// <remarks>三个判断一次拿到，是"主动消息先查后发"与"全量开关可校验"的落点（B4 会用）。</remarks>
+    /// <remarks>
+    /// <para>三个判断一次拿到，是"主动消息先查后发"与"全量开关可校验"的落点（B4 会用）。</para>
+    /// <para>
+    /// ⚠️ 顺手把 <c>member_openid</c> 缓存起来的用途只有两个：出站 @ 与自激过滤。
+    /// 它**不进**入站 <see cref="MentionSegment"/>（P0-1：那会让该群的 @ 判定从此失效）。
+    /// </para>
+    /// </remarks>
     public async Task<QqBotBotStateDto?> GetBotStateAsync(string groupId, CancellationToken ct = default)
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(groupId);
@@ -393,6 +440,13 @@ public sealed class QqBotChannel : IMessageChannel, IContactDirectory, IRecovera
     /// <inheritdoc />
     public async ValueTask DisposeAsync()
     {
+        // 幂等：通道可能被容器释放一次、又被外层 using / 测试再释放一次；
+        // 下面会连带释放**外部注入**的传输层，重入就会双重释放。
+        if (Interlocked.Exchange(ref _disposed, 1) != 0)
+        {
+            return;
+        }
+
         try
         {
             _loopCts?.Cancel();
@@ -424,6 +478,20 @@ public sealed class QqBotChannel : IMessageChannel, IContactDirectory, IRecovera
 
         _loopCts?.Dispose();
         _startGate.Dispose();
+
+        // ⚠️ 所有权约定：传输层是**构造时从外部注入的实例**（服务端注册里是 new ClientTransport(logger)，
+        //    没有进 DI 容器 —— 容器不会替它收尸），所以**由本通道负责释放**。
+        //    谁想把这个实例复用给第二个通道，必须先改这里，否则会双重释放（socket 已被置空）。
+        //    接口已保证可异步释放（IWebSocketTransport : IAsyncDisposable），不需要再判 IDisposable。
+        try
+        {
+            await _transport.DisposeAsync().ConfigureAwait(false);
+        }
+        catch (Exception ex)
+        {
+            // 收尸失败不该把停机流程搅黄（socket 可能已被对端 / Reset 弄坏）
+            _logger.Debug(ex, "释放 QQ 官方通道的传输层时出错");
+        }
     }
 
     // ─────────────────────────── 内部 ───────────────────────────
@@ -542,8 +610,17 @@ public sealed class QqBotChannel : IMessageChannel, IContactDirectory, IRecovera
             _selfMemberOpenIds.TryGetValue(groupId, out groupSelfOpenId);
         }
 
+        // ⚠️ P0-1（修过的坑，别改回去）：入站 @ 判定用的 id **恒为 _selfId**（READY 的 user.id），
+        //    绝不能在有 bot_state 缓存时换成 member_openid：
+        //    · 编排层比对的是 Router.ResolveSelfId → _channel.SelfIdFor("qqbot") → 本类的 SelfId；
+        //    · GROUP_AT_MESSAGE_CREATE 这个**事件类型本身**就代表"在群里 @ 了我"，
+        //      所以这里只需要一个与 selfId 同源的标记，不需要真的去解出"谁被 @"；
+        //    · member_openid（32 位 hex）≠ user.id（17 位十进制），一旦换用，
+        //      该群第一次被主动推送（定时任务/告警/邮件都会走 GetBotStateAsync 缓存）之后，
+        //      MentionSegment.UserId ≠ selfId → mention 模式不回、/status /help 全部静默失效。
+        //    两个 id 的分工见 SelfId 的注释：入站判定用 user.id，出站 @ 用 member_openid。
         var evt = QqBotEventMapper.MapDispatch(
-            type, data, PlatformName, groupSelfOpenId ?? _selfId);
+            type, data, PlatformName, _selfId);
 
         if (evt is null)
         {
@@ -674,6 +751,10 @@ public sealed class QqBotChannel : IMessageChannel, IContactDirectory, IRecovera
         segments.Count == 0
             ? "空"
             : string.Join(" / ", segments.Select(s => s.GetType().Name));
+
+    /// <summary>日志里的 id 只留头部（REFIDX 很长，整条打出来只会把日志刷满）。</summary>
+    private static string Truncate(string value) =>
+        value.Length <= 24 ? value : value[..24] + "…";
 
     /// <summary>
     /// 一次被动回复窗口：入站消息 id + 已经用掉的 <c>msg_seq</c>。

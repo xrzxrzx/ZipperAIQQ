@@ -164,24 +164,38 @@ public static class QqBotMessageComposer
     /// <c>REFIDX_…</c> —— 入站取 <c>message_scene.ext</c> 的 <c>msg_idx</c>，
     /// 自发消息取响应里的 <c>ext_info.ref_idx</c>。**传消息 id 会静默不显示引用**。
     /// </param>
-    public static void WithReference(JsonObject body, string? referenceId)
+    /// <returns>
+    /// <c>true</c> = 引用已挂上；<c>false</c> = 没挂（锚点为空，或不是 <c>REFIDX_…</c>）。
+    /// </returns>
+    /// <remarks>
+    /// <para>
+    /// ⚠️ 锚点不对时**跳过引用**，不再抛裸 <see cref="ArgumentException"/>：
+    /// 那个异常不在 <c>Channel/Failures</c> 家族里，<c>SendFailureClassifier</c> 只会判成
+    /// <c>Unknown</c> —— 上层既不知道该重试还是该停手，用户还一条消息都收不到。
+    /// 引用是可选装饰，挂不上就退化成普通消息（调用方拿到 <c>false</c> 自己记 Debug）。
+    /// </para>
+    /// <para>
+    /// 静默降级不等于静默吞错：**值本身**（传了消息 id 而不是 <c>REFIDX_…</c>）依旧是错的，
+    /// 所以调用方应当把返回值记进日志，别让它彻底看不见。
+    /// </para>
+    /// </remarks>
+    public static bool TryAttachReference(JsonObject body, string? referenceId)
     {
         ArgumentNullException.ThrowIfNull(body);
 
         if (string.IsNullOrWhiteSpace(referenceId))
         {
-            return;
+            return false;
         }
 
         if (!referenceId.StartsWith("REFIDX_", StringComparison.Ordinal))
         {
-            // 不静默改：这是"引用不显示"最隐蔽的一种成因，宁可让调用方看见
-            throw new ArgumentException(
-                $"引用锚点必须是 REFIDX_ 开头的 msg_idx / ref_idx，实际是 {TrimForLog(referenceId)}",
-                nameof(referenceId));
+            // "引用不显示"最隐蔽的一种成因：锚点给成了消息 id。挂不上就不挂，但要把原因交回调用方
+            return false;
         }
 
         body["message_reference"] = new JsonObject { ["message_id"] = referenceId };
+        return true;
     }
 
     private static void ApplyPassive(JsonObject body, string? passiveMessageId, int msgSeq)
@@ -200,7 +214,4 @@ public static class QqBotMessageComposer
         id.Replace("\"", string.Empty, StringComparison.Ordinal)
           .Replace("<", string.Empty, StringComparison.Ordinal)
           .Replace(">", string.Empty, StringComparison.Ordinal);
-
-    private static string TrimForLog(string value) =>
-        value.Length <= 24 ? value : value[..24] + "…";
 }

@@ -103,11 +103,18 @@ internal sealed class QqBotGatewaySession
     }
 
     /// <summary>停掉心跳（连接本身由上层复位）。</summary>
+    /// <remarks>
+    /// 心跳的 <see cref="CancellationTokenSource"/> 在这里**连取消带释放**收干净：
+    /// 只 cancel 不 dispose 的话，每次重连都会漏掉一个 CTS（挂在定时器上的注册表也跟着漏）。
+    /// 传输层不在这里释放 —— 所有权在 <see cref="QqBotChannel"/>（见其 <c>DisposeAsync</c>）。
+    /// </remarks>
     public async Task StopAsync()
     {
+        var heartbeatCts = Interlocked.Exchange(ref _heartbeatCts, null);
+
         try
         {
-            _heartbeatCts?.Cancel();
+            heartbeatCts?.Cancel();
         }
         catch (ObjectDisposedException)
         {
@@ -129,26 +136,52 @@ internal sealed class QqBotGatewaySession
             }
         }
 
+        // 心跳任务已经 await 完，此时释放 CTS 不会让 token 的使用方踩到 ObjectDisposedException
+        heartbeatCts?.Dispose();
+
         _transport.EventHandler = null;
     }
 
+    /// <summary>
+    /// 等 Hello（<c>op=10</c>），超时抛 <see cref="ChannelUnavailableException"/>。
+    /// </summary>
+    /// <remarks>
+    /// 竞速必须能被**双向取消**：以前直接 <c>Task.Delay(timeout, ct)</c> 与 Hello 竞速且不取消输的一方，
+    /// 于是每次重连都残留一个最长 <see cref="QqBotOptions.ConnectTimeoutSeconds"/> 秒的定时器。
+    /// 这里用一个 CTS 同时管"超时"和"输掉的一方"，谁赢了都在 <c>finally</c> 里把它 cancel 掉
+    /// （被取消的 Delay 任务是 Canceled 状态，不产生未观测异常）。
+    /// </remarks>
     private async Task WaitHelloAsync(CancellationToken ct)
     {
         var hello = _hello ?? throw new InvalidOperationException("网关握手状态丢失（Hello 等待器为空）。");
 
         ct.ThrowIfCancellationRequested();
 
-        var timeout = Task.Delay(TimeSpan.FromSeconds(_options.ConnectTimeoutSeconds), ct);
-        var first = await Task.WhenAny(hello.Task, timeout).ConfigureAwait(false);
+        using var race = CancellationTokenSource.CreateLinkedTokenSource(ct);
+        race.CancelAfter(TimeSpan.FromSeconds(_options.ConnectTimeoutSeconds));
 
-        if (first != hello.Task)
+        Task first;
+        try
         {
-            ct.ThrowIfCancellationRequested();
-            throw new ChannelUnavailableException(
-                _platform, $"网关在 {_options.ConnectTimeoutSeconds} s 内没有返回 Hello（op=10）。");
+            // Timeout.InfiniteTimeSpan + 自己的 token：超时与"输掉的一方"共用同一个开关
+            var pending = Task.Delay(Timeout.InfiniteTimeSpan, race.Token);
+            first = await Task.WhenAny(hello.Task, pending).ConfigureAwait(false);
+        }
+        finally
+        {
+            // Hello 赢了 → 收掉定时器；超时/取消赢了 → 这里的 cancel 是幂等的
+            race.Cancel();
         }
 
-        await hello.Task.ConfigureAwait(false);
+        if (first == hello.Task)
+        {
+            await hello.Task.ConfigureAwait(false);
+            return;
+        }
+
+        ct.ThrowIfCancellationRequested();
+        throw new ChannelUnavailableException(
+            _platform, $"网关在 {_options.ConnectTimeoutSeconds} s 内没有返回 Hello（op=10）。");
     }
 
     private async Task IdentifyAsync(CancellationToken ct)

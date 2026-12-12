@@ -101,6 +101,43 @@ public sealed class QqBotAuthTests
     }
 
     [Fact]
+    public async Task 寿命缺失的token不会每个请求都重新鉴权()
+    {
+        // expires_in 缺失时端点给的就是 TimeSpan.Zero —— 原样存下来会让缓存判据永远不成立
+        var endpoint = new CountingEndpoint(TimeSpan.Zero);
+        var auth = new QqBotAuth(endpoint);
+
+        await auth.GetTokenAsync(CancellationToken.None);
+        await auth.GetTokenAsync(CancellationToken.None);
+        await auth.GetTokenAsync(CancellationToken.None);
+
+        // 兜底 7200 s：三次调用只鉴权一次（旧行为是三次都重新取，直接把 token 接口打到限流）
+        Assert.Equal(1, endpoint.Count);
+    }
+
+    [Fact]
+    public async Task 寿命比提前量还短时仍能用掉一半寿命()
+    {
+        // expires_in=60，提前量也是 60：不夹紧的话 refreshAt = 到期 - 60 = 现在 → 取到即作废
+        var time = new FakeTime(DateTimeOffset.UnixEpoch);
+        var endpoint = new CountingEndpoint(TimeSpan.FromSeconds(60));
+        var auth = new QqBotAuth(endpoint, TimeSpan.FromSeconds(60), time);
+
+        await auth.GetTokenAsync(CancellationToken.None);
+        Assert.Equal(1, endpoint.Count);
+
+        // 提前量夹到 60/2 = 30 s：走到第 29 s 仍然是新鲜的
+        time.Advance(TimeSpan.FromSeconds(29));
+        await auth.GetTokenAsync(CancellationToken.None);
+        Assert.Equal(1, endpoint.Count);
+
+        // 越过 30 s 才刷新
+        time.Advance(TimeSpan.FromSeconds(2));
+        await auth.GetTokenAsync(CancellationToken.None);
+        Assert.Equal(2, endpoint.Count);
+    }
+
+    [Fact]
     public async Task 作废后下一次重新取()
     {
         var endpoint = new CountingEndpoint(TimeSpan.FromSeconds(7200));

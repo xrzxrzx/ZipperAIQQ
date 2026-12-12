@@ -101,20 +101,34 @@ public sealed class QqBotMessageComposerTests
     public void 引用用REFIDX挂上去()
     {
         var body = QqBotMessageComposer.TextBody("hi", null, 0);
-        QqBotMessageComposer.WithReference(body, QqBotFixtures.GroupMessageRefIdx);
+        Assert.True(QqBotMessageComposer.TryAttachReference(body, QqBotFixtures.GroupMessageRefIdx));
 
         var reference = Assert.IsType<JsonObject>(body["message_reference"]);
         Assert.Equal(QqBotFixtures.GroupMessageRefIdx, (string)reference["message_id"]!);
     }
 
     [Fact]
-    public void 引用锚点不是REFIDX时直接报错()
+    public void 引用锚点不是REFIDX时跳过引用而不是抛裸参数异常()
     {
         var body = QqBotMessageComposer.TextBody("hi", null, 0);
 
-        // 传消息 id 会静默不显示引用 —— 所以这里宁可在拼装阶段就炸
-        Assert.Throws<ArgumentException>(
-            () => QqBotMessageComposer.WithReference(body, QqBotFixtures.GroupMessageId));
+        // 传消息 id 会静默不显示引用；但拼装层**不抛裸 ArgumentException**
+        // （它不在 Channel/Failures 家族里，SendFailureClassifier 只会判成 Unknown）
+        Assert.False(QqBotMessageComposer.TryAttachReference(body, QqBotFixtures.GroupMessageId));
+
+        // 挂不上就不挂：正文照发，不因为一个装饰性字段把整条消息废掉
+        Assert.Null(body["message_reference"]);
+        Assert.Equal("hi", (string)body["content"]!);
+    }
+
+    [Fact]
+    public void 空锚点不挂引用也不算错()
+    {
+        var body = QqBotMessageComposer.TextBody("hi", null, 0);
+
+        Assert.False(QqBotMessageComposer.TryAttachReference(body, null));
+        Assert.False(QqBotMessageComposer.TryAttachReference(body, "   "));
+        Assert.Null(body["message_reference"]);
     }
 
     [Fact]

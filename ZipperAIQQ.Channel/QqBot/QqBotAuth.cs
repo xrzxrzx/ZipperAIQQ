@@ -27,6 +27,11 @@ public interface IQqBotTokenSource
 /// 刷新判据用的是**剩余寿命**（见 <see cref="QqBotToken.ExpiresIn"/>），
 /// 且提前量从"本次拿到的寿命"里扣 —— 实测见过 1350 s 的 token，固定 7200 会算错。
 /// </para>
+/// <para>
+/// ⚠️ 提前量还要**夹到寿命的一半以内**（P2-1）：<c>expires_in</c> 小于等于提前量时，
+/// <c>expiresAt - lead</c> 会落到"过去"，于是缓存判据永远不成立 → 每个 API 都重新鉴权。
+/// 夹紧之后，短寿命 token 仍然能用掉一半寿命，而不是"取到即作废"。
+/// </para>
 /// </remarks>
 public sealed class QqBotAuth : IQqBotTokenSource
 {
@@ -37,7 +42,12 @@ public sealed class QqBotAuth : IQqBotTokenSource
     private readonly object _sync = new();
 
     private string? _token;
-    private DateTimeOffset _expiresAt;
+
+    /// <summary>
+    /// 该换 token 的时刻（= 到期时刻 - 提前量）。判据只看它：
+    /// 提前量已经按寿命夹紧过，所以"过期时刻"单独存一份没有读者。
+    /// </summary>
+    private DateTimeOffset _refreshAt;
 
     /// <param name="endpoint">真正取 token 的那一跳。</param>
     /// <param name="refreshLead">提前多少秒刷新（默认 60 s）。</param>
@@ -87,7 +97,7 @@ public sealed class QqBotAuth : IQqBotTokenSource
         lock (_sync)
         {
             _token = null;
-            _expiresAt = default;
+            _refreshAt = default;
         }
     }
 
@@ -100,16 +110,22 @@ public sealed class QqBotAuth : IQqBotTokenSource
                 return null;
             }
 
-            return _time.GetUtcNow() < _expiresAt - _refreshLead ? _token : null;
+            return _time.GetUtcNow() < _refreshAt ? _token : null;
         }
     }
 
     private void Store(QqBotToken token)
     {
+        var lifetime = QqBotToken.NormalizeLifetime(token.ExpiresIn);
+
+        // 夹紧：lead 不能吃掉整条寿命（否则"取到即过期"，等于不缓存）
+        var lead = _refreshLead < lifetime / 2 ? _refreshLead : lifetime / 2;
+        var now = _time.GetUtcNow();
+
         lock (_sync)
         {
             _token = token.AccessToken;
-            _expiresAt = _time.GetUtcNow() + token.ExpiresIn;
+            _refreshAt = now + lifetime - lead;
         }
     }
 }
