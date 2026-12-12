@@ -173,6 +173,15 @@ public static partial class ServiceRegistration
         // 主人写入的唯一入口（setOwner action 与 /owner 命令共用）
         services.AddSingleton<OwnerService>();
 
+        // B3：QQ 官方平台的身份（openid 主人认领状态机 + 手工放行清单）。
+        // 官方平台没有好友 / 群列表 / 群成员列表（B0 §3.5 实测 400/404），
+        // 所以「主人是谁」「哪些群放行」只能靠"首次认领 + 客户端口令确认"与"点选清单"。
+        // 无条件注册：NapCat 期间它一次也不会被触发（认领钩子只认 qqbot 的私聊）。
+        services.AddSingleton<Identity.QqBotOwnerBinding>();
+        services.AddSingleton<IApiAction, GetQqBotStatusAction>();
+        services.AddSingleton<IApiAction, BindQqBotOwnerAction>();
+        services.AddSingleton<IApiAction, SetQqBotScopeAction>();
+
         // 自我身份（问题记录 02 #3）：通道发现 self_id 后持久化，并提供只读诊断
         services.AddSingleton<ISelfIdRegistry, SelfIdRegistry>();
         services.AddSingleton<SelfIdRecorder>();

@@ -68,6 +68,22 @@ public static class AccessKeys
     /// <summary>单份名单键（H-1）。</summary>
     public static string Entries(string platform) => $"access.{Normalize(platform)}.entries";
 
+    /// <summary>
+    /// 主人放行清单（<c>qqbot</c> 专用）：主人**允许放行的群**，值是 group_openid 数组。
+    /// </summary>
+    /// <remarks>
+    /// <para>
+    /// 为什么需要它：NapCat 时代「主人的群」是**扫出来的**（群列表 + 群成员列表），
+    /// 而官方平台的好友 / 群列表 / 群成员实测全 404 / 400（见 B0 执行手册 §3.5），
+    /// 自动扫描这条路根本不存在 ⇒ 只能由客户端**手工点选**并落库（G3 / B3）。
+    /// </para>
+    /// <para>
+    /// 存储形态与其它名单一致（逗号分隔）：openid 是十六进制串，不含逗号，不需要 JSON 转义。
+    /// 该键**没有历史版本**，所以不存在旧键回退（<c>qq</c> 也没这个键）。
+    /// </para>
+    /// </remarks>
+    public static string ScopeGroups(string platform) => $"access.{Normalize(platform)}.scopeGroups";
+
     /// <summary>规范化平台名（空 → <see cref="DefaultPlatform"/>，统一小写）。</summary>
     public static string Normalize(string? platform) =>
         string.IsNullOrWhiteSpace(platform) ? DefaultPlatform : platform.Trim().ToLowerInvariant();

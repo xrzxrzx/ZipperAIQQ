@@ -30,6 +30,7 @@ public sealed class MessageRouter : BackgroundService
     private readonly External.ExternalWsHub _external;
     private readonly Configuration.ServerOptions _options;
     private readonly Identity.ISelfIdRegistry _selfIds;
+    private readonly Identity.QqBotOwnerBinding _qqBotClaims;
     private readonly IChatFilter _filter;
     private readonly TurnCoordinator _turns;
     private readonly ILogger _logger;
@@ -46,6 +47,7 @@ public sealed class MessageRouter : BackgroundService
         External.ExternalWsHub external,
         Configuration.ServerOptions options,
         Identity.ISelfIdRegistry selfIds,
+        Identity.QqBotOwnerBinding qqBotClaims,
         IChatFilter filter,
         TurnCoordinator turns,
         ILogger logger)
@@ -61,6 +63,7 @@ public sealed class MessageRouter : BackgroundService
         ArgumentNullException.ThrowIfNull(external);
         ArgumentNullException.ThrowIfNull(options);
         ArgumentNullException.ThrowIfNull(selfIds);
+        ArgumentNullException.ThrowIfNull(qqBotClaims);
         ArgumentNullException.ThrowIfNull(filter);
         ArgumentNullException.ThrowIfNull(turns);
         ArgumentNullException.ThrowIfNull(logger);
@@ -76,6 +79,7 @@ public sealed class MessageRouter : BackgroundService
         _external = external;
         _options = options;
         _selfIds = selfIds;
+        _qqBotClaims = qqBotClaims;
         _filter = filter;
         _turns = turns;
         _logger = logger;
@@ -182,6 +186,9 @@ public sealed class MessageRouter : BackgroundService
                 msg.Chat.SessionId, id);
             return;
         }
+
+        // B3：记录 qqbot 的第一个私聊发送者（待认领主人；已有主人 / 非 qqbot 时是空操作，内部自己吞异常）
+        await _qqBotClaims.RecordFirstSenderAsync(msg.Sender, msg.Chat, ct).ConfigureAwait(false);
 
         // ② 命令优先（FR-9.1）：命中就执行并回复，**不进 agent**
         //    没命中（比如 "/foo" 这种普通文本）继续走原流程，用户无感知（9.2）

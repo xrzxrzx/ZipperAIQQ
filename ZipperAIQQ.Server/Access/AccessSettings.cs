@@ -171,6 +171,33 @@ public static class AccessSettings
             ? []
             : raw.Split(',', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries);
 
+    /// <summary>
+    /// 读主人放行清单（<c>qqbot</c>：手工点选的群 openid）。
+    /// </summary>
+    /// <remarks>
+    /// <para>
+    /// 这里**没有旧键回退**，是刻意的：<see cref="AccessKeys.ScopeGroups"/> 是 B3 才出现的键，
+    /// NapCat 时代「主人的群」从来不落库（每次扫群成员现算），所以没有任何历史值可以回退。
+    /// 硬凑一个回退只会让人以为"配置过"。
+    /// </para>
+    /// <para>
+    /// 「清单为空」与「从没配过」在这里**同义**（都返回空）：放行清单是**加法**语义，
+    /// 空就是"只放行主人私聊"，不需要区分显式清空与从未配置
+    /// （与白/黑名单不同 —— 那份有 deny-by-default 语义，才必须区分）。
+    /// </para>
+    /// </remarks>
+    public static async Task<IReadOnlyList<string>> GetScopeGroupsAsync(
+        IRuntimeSettingsStore settings, string platform, CancellationToken ct = default)
+    {
+        ArgumentNullException.ThrowIfNull(settings);
+
+        var raw = await settings
+            .GetAsync(AccessKeys.ScopeGroups(platform), ct)
+            .ConfigureAwait(false);
+
+        return SplitList(raw);
+    }
+
     private static async Task<string?> ReadWithLegacyAsync(
         IRuntimeSettingsStore settings,
         string key,

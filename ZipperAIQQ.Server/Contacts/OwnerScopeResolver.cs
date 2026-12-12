@@ -38,6 +38,11 @@ public interface IOwnerScope
 /// 开销控制：群成员列表逐个查，超过 <see cref="MaxGroupsToInspect"/> 个群时只查前 N 个并记日志。
 /// 成功后 10 分钟刷新一次，失败 60 秒后重试。
 /// </para>
+/// <para>
+/// <b>平台差异（B3）</b>：<c>qq</c>（NapCat）仍是"扫群列表 + 群成员"；<c>qqbot</c>（官方平台）
+/// 没有群列表也没有群成员列表（实测 400 / 404，B0 §3.5），所以改读**手工放行清单**
+/// <c>access.qqbot.scopeGroups</c>。两条路径都遵守同一条底线：**算不出来就只放行主人私聊**。
+/// </para>
 /// </remarks>
 public sealed class OwnerScopeResolver : BackgroundService, IOwnerScope
 {
@@ -120,43 +125,30 @@ public sealed class OwnerScopeResolver : BackgroundService, IOwnerScope
                     platformAllow.Add(ownerPrivate);
                 }
 
-                try
+                // 两条路径的差别只有"主人的群从哪来"：
+                //  · qq（NapCat）→ 扫群列表 + 群成员（原行为，一个字没改）
+                //  · qqbot（官方）→ 读手工放行清单（平台根本没给群成员接口）
+                var allowCountBeforeManual = platformAllow.Count;
+                var scopeResolved = UsesManualAllowList(platform)
+                    ? await AddAllowListedGroupsAsync(platform, platformAllow, IsBlacklisted, ct)
+                        .ConfigureAwait(false)
+                    : await AddOwnerGroupsByMembershipAsync(
+                            directory, platform, owner, platformAllow, IsBlacklisted, ct)
+                        .ConfigureAwait(false);
+
+                // B3 追加（2026-12-12）：手工清单**非空**时，把该平台切成"群聊只在清单内"。
+                // 不加这一步，清单只是「额外放行」（ChatFilter 里白/黑名单都空时等于全放行），
+                // 清单就成了装饰品 —— A-13「清单外的群不回」根本无从落地。
+                // 清单为空则**不开**：迁移后立刻可用，不至于"一条群消息都收不到"。
+                if (UsesManualAllowList(platform))
                 {
-                    var groups = await directory.GetGroupsAsync(ct).ConfigureAwait(false);
-                    if (groups.Count > MaxGroupsToInspect)
-                    {
-                        _logger.Information(
-                            "{Platform}：群数量 {Total} 超过上限 {Max}，只检查前 {Max} 个",
-                            platform, groups.Count, MaxGroupsToInspect, MaxGroupsToInspect);
-                    }
-
-                    foreach (var group in groups.Take(MaxGroupsToInspect))
-                    {
-                        ct.ThrowIfCancellationRequested();
-
-                        var groupSession = $"{platform}:g{group.GroupId}";
-                        if (IsBlacklisted(groupSession))
-                        {
-                            continue;
-                        }
-
-                        var members = await directory.GetGroupMembersAsync(group.GroupId, ct).ConfigureAwait(false);
-                        if (members.Any(m => string.Equals(m.UserId, owner, StringComparison.Ordinal)))
-                        {
-                            platformAllow.Add(groupSession);
-                        }
-                    }
+                    var scopeGroupCount = platformAllow.Count - allowCountBeforeManual;
+                    _filter.UpdateScopeOnly(platform, scopeGroupCount > 0);
                 }
-                catch (OperationCanceledException)
-                {
-                    throw;
-                }
-                catch (Exception ex)
+
+                if (!scopeResolved)
                 {
                     allResolved = false;
-                    _logger.Warning(ex,
-                        "{Platform}：解析主人所在群失败，本次只保证主人私聊放行（群里可能仍会被名单过滤）",
-                        platform);
                 }
             }
 
@@ -167,6 +159,123 @@ public sealed class OwnerScopeResolver : BackgroundService, IOwnerScope
 
         _groupsResolved = allResolved;
         Apply(allow);
+    }
+
+    /// <summary>
+    /// 该平台的"主人的群"是否只能靠**手工放行清单**（官方平台：没有群列表 / 群成员列表）。
+    /// </summary>
+    /// <remarks>
+    /// 这里按平台标识分支是**不得已**：目录能力（<c>IContactDirectory</c>）由通道实现，
+    /// 它没有"我支持扫描群成员吗"这种能力声明，而通道层不归本批次改。
+    /// 平台名一律引常量 <see cref="AccessKeys.QqBotPlatform"/>，别处不再写字面量。
+    /// </remarks>
+    private static bool UsesManualAllowList(string platform) =>
+        string.Equals(platform, AccessKeys.QqBotPlatform, StringComparison.OrdinalIgnoreCase);
+
+    /// <summary>
+    /// 读 <c>access.{platform}.scopeGroups</c> 并折成会话 ID（<c>qqbot:g&lt;openid&gt;</c>）。
+    /// </summary>
+    /// <returns><c>true</c> = 读到（含"空清单"）；<c>false</c> = 读失败，本轮只保证主人私聊。</returns>
+    /// <remarks>
+    /// 清单为空**不是失败**：它表示"还没放行任何群"，而主人的群服务端本来就无从得知 ——
+    /// 这正是"失败/未配置只降级到私聊"的原有精神在新平台上的形态。
+    /// </remarks>
+    private async Task<bool> AddAllowListedGroupsAsync(
+        string platform,
+        List<string> platformAllow,
+        Func<string, bool> isBlacklisted,
+        CancellationToken ct)
+    {
+        try
+        {
+            var scopeGroups = await AccessSettings
+                .GetScopeGroupsAsync(_settings, platform, ct)
+                .ConfigureAwait(false);
+
+            foreach (var groupOpenId in scopeGroups)
+            {
+                ct.ThrowIfCancellationRequested();
+
+                // 黑名单优先：清单里被显式拉黑的群不进「主人放行」（与 qq 那条路径同一口径）
+                var groupSession = $"{platform}:g{groupOpenId}";
+                if (!isBlacklisted(groupSession))
+                {
+                    platformAllow.Add(groupSession);
+                }
+            }
+
+            if (scopeGroups.Count == 0)
+            {
+                _logger.Debug(
+                    "{Platform}：主人放行清单为空，只放行主人私聊（群需在客户端逐群放行）",
+                    platform);
+            }
+
+            return true;
+        }
+        catch (OperationCanceledException)
+        {
+            throw;
+        }
+        catch (Exception ex)
+        {
+            _logger.Warning(ex, "{Platform}：读取主人放行清单失败，本次只保证主人私聊放行", platform);
+            return false;
+        }
+    }
+
+    /// <summary>
+    /// NapCat 路径：扫群列表 + 群成员，找出主人所在的群（**行为与 B3 之前完全一致**）。
+    /// </summary>
+    /// <returns><c>true</c> = 扫描完成；<c>false</c> = 中途失败，本轮只保证主人私聊。</returns>
+    private async Task<bool> AddOwnerGroupsByMembershipAsync(
+        Channel.IContactDirectory directory,
+        string platform,
+        string owner,
+        List<string> platformAllow,
+        Func<string, bool> isBlacklisted,
+        CancellationToken ct)
+    {
+        try
+        {
+            var groups = await directory.GetGroupsAsync(ct).ConfigureAwait(false);
+            if (groups.Count > MaxGroupsToInspect)
+            {
+                _logger.Information(
+                    "{Platform}：群数量 {Total} 超过上限 {Max}，只检查前 {Max} 个",
+                    platform, groups.Count, MaxGroupsToInspect, MaxGroupsToInspect);
+            }
+
+            foreach (var group in groups.Take(MaxGroupsToInspect))
+            {
+                ct.ThrowIfCancellationRequested();
+
+                var groupSession = $"{platform}:g{group.GroupId}";
+                if (isBlacklisted(groupSession))
+                {
+                    continue;
+                }
+
+                var members = await directory.GetGroupMembersAsync(group.GroupId, ct).ConfigureAwait(false);
+                if (members.Any(m => string.Equals(m.UserId, owner, StringComparison.Ordinal)))
+                {
+                    platformAllow.Add(groupSession);
+                }
+            }
+
+            return true;
+        }
+        catch (OperationCanceledException)
+        {
+            throw;
+        }
+        catch (Exception ex)
+        {
+            _logger.Warning(ex,
+                "{Platform}：解析主人所在群失败，本次只保证主人私聊放行（群里可能仍会被名单过滤）",
+                platform);
+            return false;
+        }
     }
 
     private void Apply(IReadOnlyCollection<string> allow)
