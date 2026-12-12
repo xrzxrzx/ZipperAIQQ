@@ -60,7 +60,7 @@ public sealed class QqBotDriverTests
         // NapCat 的 wsUrl 空着也不该拦 —— 那条判断随 NapCat 一起删了
         // （旧部署的 server.yaml 里还有 napcat.wsUrl，读到它只是不再消费）。
         // 这里缺的是 qqbot 凭据，所以报的是凭据，不是 ZIPPER_NAPCAT_WS。
-        var ex = Assert.Throws<InvalidOperationException>(options.ValidateRequired);
+        var ex = Assert.Throws<InvalidOperationException>(() => options.ValidateRequired());
         Assert.DoesNotContain("ZIPPER_NAPCAT_WS", ex.Message, StringComparison.Ordinal);
         Assert.Contains("ZIPPER_QQBOT_APPID", ex.Message, StringComparison.Ordinal);
     }
@@ -75,7 +75,7 @@ public sealed class QqBotDriverTests
             QqBot = new QqBotOptions { AppId = "app", AppSecret = "secret" },
         };
 
-        var ex = Assert.Throws<InvalidOperationException>(options.ValidateRequired);
+        var ex = Assert.Throws<InvalidOperationException>(() => options.ValidateRequired());
 
         // 三件事必须在文案里：① 已归档 ② 归档点在哪 ③ 想回切看哪份文档
         Assert.Contains("已不可用", ex.Message, StringComparison.Ordinal);
@@ -105,7 +105,7 @@ public sealed class QqBotDriverTests
             QqBot = new QqBotOptions { AppId = "app" }, // 少 secret
         };
 
-        var ex = Assert.Throws<InvalidOperationException>(options.ValidateRequired);
+        var ex = Assert.Throws<InvalidOperationException>(() => options.ValidateRequired());
         Assert.Contains("ZIPPER_QQBOT_APPID", ex.Message, StringComparison.Ordinal);
         Assert.Contains("ZIPPER_QQBOT_SECRET", ex.Message, StringComparison.Ordinal);
     }

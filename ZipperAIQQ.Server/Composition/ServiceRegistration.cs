@@ -172,6 +172,11 @@ public static partial class ServiceRegistration
         services.AddSingleton<IApiAction, BindQqBotOwnerAction>();
         services.AddSingleton<IApiAction, SetQqBotScopeAction>();
 
+        // B8（2026-12-13）：QQ 官方平台的 AppID / AppSecret 由客户端配（**QQ 是核心平台，不算第三方**，
+        // 所以入口在「状态」页的「QQ 官方平台」卡片，不在「第三方平台」页）。
+        // AppSecret 走 ISecretProtector 加密落库，启动时由 QqBotCredentials 回读（库 > 环境变量 > YAML）。
+        services.AddSingleton<IApiAction, SetQqBotConfigAction>();
+
         // 自我身份（问题记录 02 #3）：通道发现 self_id 后持久化，并提供只读诊断
         services.AddSingleton<ISelfIdRegistry, SelfIdRegistry>();
         services.AddSingleton<SelfIdRecorder>();

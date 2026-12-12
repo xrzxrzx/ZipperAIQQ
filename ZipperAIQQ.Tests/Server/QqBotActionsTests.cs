@@ -63,6 +63,40 @@ public sealed class QqBotActionsTests
     }
 
     [Fact]
+    public async Task Status_reports_secret_source_from_the_database_after_ui_config()
+    {
+        // 客户端刚在「状态」页配完（B8）：库里是密文 + 明文 AppID。
+        // 这里只关心**来源口径**，密文用任意串模拟 —— 状态接口不解密，只看"有没有"。
+        var h = new Harness();
+        await h.Settings.SetAsync(QqBotCredentials.AppIdKey, "10209999999");
+        await h.Settings.SetAsync(QqBotCredentials.AppSecretCipherKey, "cipher-not-a-secret");
+
+        var json = await RunAsync(h.NewStatus(channelConnected: true), "{}");
+
+        Assert.Equal("db", json.GetProperty("secretSource").GetString());
+        Assert.True(json.GetProperty("hasSecret").GetBoolean());
+
+        // 库里的 AppID 压过引导配置，且依旧**打码**
+        Assert.Equal("1020…9999", json.GetProperty("appId").GetString());
+
+        // 密文与明文都不出现在响应里
+        Assert.DoesNotContain("cipher-not-a-secret", json.GetRawText(), StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public async Task Status_reports_env_source_when_nothing_is_stored()
+    {
+        // 老部署：凭据在环境变量 / YAML 里（Harness 的 options 就代表它们），库里空着
+        var h = new Harness();
+
+        var json = await RunAsync(h.NewStatus(channelConnected: true), "{}");
+
+        Assert.Equal("env", json.GetProperty("secretSource").GetString());
+        Assert.True(json.GetProperty("hasSecret").GetBoolean());
+        Assert.DoesNotContain("not-a-real-secret", json.GetRawText(), StringComparison.Ordinal);
+    }
+
+    [Fact]
     public async Task Status_reports_unavailable_channel_when_it_is_not_registered()
     {
         // B6 之后"官方驱动未启用"这种状态已经不存在（napcat 会启动失败），

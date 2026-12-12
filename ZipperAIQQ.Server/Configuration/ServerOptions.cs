@@ -451,8 +451,19 @@ public sealed record ServerOptions
     /// <summary>
     /// 校验必需项（**YAML 合并之后**调用）。缺一项就拒绝启动，不带半个配置继续跑。
     /// </summary>
+    /// <param name="skipQqBotCredentials">
+    /// <c>true</c> = **先不判**官方通道的 AppID / AppSecret。
+    /// </param>
+    /// <remarks>
+    /// 为什么要留一个"先不判"的开关（2026-12-13）：QQ 凭据现在多了一条来源 ——
+    /// 客户端配、加密落库（见 <see cref="QqBotCredentials"/>）。而这条来源**必须先建库才能读**，
+    /// 启动流程是「配置加载 → 建库 → 回读凭据」，配置加载那一刻还没法判断"库里有值没有"。
+    /// 所以加载器用 <c>skipQqBotCredentials: true</c> 先放行，等回读把值灌进
+    /// <see cref="QqBot"/> 之后再调一次**完整**校验（<c>Program.cs</c>）——
+    /// 里外都没有时照样拒绝启动，只是那句话晚了几十毫秒。
+    /// </remarks>
     /// <exception cref="InvalidOperationException">缺少必需配置，或选了已归档的 <c>napcat</c> 驱动。</exception>
-    public void ValidateRequired()
+    public void ValidateRequired(bool skipQqBotCredentials = false)
     {
         // ── 0. 已归档的驱动：fail-fast，不静默回落 ──
         // B6（2026-12-12）NapCat / OneBot 通道已下线。配成 qq.driver=napcat 的部署必须
@@ -473,9 +484,11 @@ public sealed record ServerOptions
         // 走官方通道时必须配好 AppID / AppSecret。
         // （NapCat 的 wsUrl 曾是必需项 —— B6 之后它没有意义了，这个判断已删：
         //   留着它会让「官方通道也起不来」，而这正是下线 NapCat 的目的反面。）
-        if (UseOfficialQq && !QqBot.IsConfigured)
+        if (UseOfficialQq && !QqBot.IsConfigured && !skipQqBotCredentials)
         {
-            missing.Add("ZIPPER_QQBOT_APPID / ZIPPER_QQBOT_SECRET（qq.driver=official 时必需）");
+            missing.Add(
+                "ZIPPER_QQBOT_APPID / ZIPPER_QQBOT_SECRET（qq.driver=official 时必需；" +
+                "也可以在客户端「状态」页的「QQ 官方平台」卡片里配，加密落库、重启生效）");
         }
 
         if (string.IsNullOrWhiteSpace(LlmApiKey))

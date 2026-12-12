@@ -28,7 +28,24 @@ public static class ServerConfigLoader
     /// <summary>默认配置文件路径（相对工作目录）。</summary>
     public const string DefaultPath = "config/server.yaml";
 
-    public static ServerOptions Load(string? configPath = null, ILogger? logger = null)
+    /// <summary>
+    /// 读配置（环境变量 → YAML 覆盖 → 必需项校验）。
+    /// </summary>
+    /// <param name="configPath">yaml 路径；<c>null</c> = <c>ZIPPER_CONFIG</c> 或 <c>config/server.yaml</c>。</param>
+    /// <param name="logger">日志。</param>
+    /// <param name="deferQqBotCredentials">
+    /// <c>true</c> = **先不判**官方通道的 AppID / AppSecret（2026-12-13）。
+    /// </param>
+    /// <remarks>
+    /// <paramref name="deferQqBotCredentials"/> 只给 <c>Program.cs</c> 的真实启动用：QQ 凭据现在
+    /// 还能由客户端配、加密落库，而"库里有不有"要等建库之后才知道。启动流程因此变成
+    /// 「加载（跳过凭据）→ 建库 → 回读凭据 → <see cref="ServerOptions.ValidateRequired()"/> 完整校验」。
+    /// 其余必需项（<c>llm.*</c> 等）照旧在这里就判定 —— 它们没有第二条来源。
+    /// </remarks>
+    public static ServerOptions Load(
+        string? configPath = null,
+        ILogger? logger = null,
+        bool deferQqBotCredentials = false)
     {
         var options = ServerOptions.FromEnvironment();
 
@@ -39,12 +56,12 @@ public static class ServerConfigLoader
         if (!File.Exists(path))
         {
             logger?.Information("没有配置文件 {Path}，沿用环境变量", path);
-            options.ValidateRequired();
+            options.ValidateRequired(skipQqBotCredentials: deferQqBotCredentials);
             return options;
         }
 
         var (merged, loaded) = ReadFromFile(path, options, logger);
-        merged.ValidateRequired();
+        merged.ValidateRequired(skipQqBotCredentials: deferQqBotCredentials);
 
         if (loaded)
         {

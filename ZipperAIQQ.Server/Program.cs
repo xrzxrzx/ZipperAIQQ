@@ -31,8 +31,10 @@ builder.AddZipperLogging();
 ServerOptions options;
 try
 {
-    // 只解析一次：缺配置就在这里一次性说清，不带半个配置继续跑
-    options = ServerConfigLoader.Load(logger: Log.Logger);
+    // 只解析一次：缺配置就在这里一次性说清，不带半个配置继续跑。
+    // QQ 官方平台凭据**推迟到建库之后**再判（deferQqBotCredentials）：它还能由客户端配、加密落库，
+    // 而"库里到底有没有"要等 DatabaseInitializer 跑完才知道（见下方回读）。
+    options = ServerConfigLoader.Load(logger: Log.Logger, deferQqBotCredentials: true);
 }
 catch (InvalidOperationException ex)
 {
@@ -72,6 +74,15 @@ static async Task<int> RunAsync(WebApplicationBuilder builder, ServerOptions opt
 
     // M2-E：库里的数值参数覆盖引导配置（发送限速 / 热窗 / 文件上限），改完重启生效
     options = await RuntimeSettingsOverrides.ApplyAsync(options, connectionString, Log.Logger);
+
+    // 2026-12-13：QQ 官方平台凭据（客户端「状态」页可配）回读到引导配置。
+    // 优先级：**库 > 环境变量 > YAML** —— 库里的值是用户当场在界面上改的，它压过部署时写的值
+    // 才谈得上"界面能配"。**必须早于 AddZipperServices**：QqBotChannel 拿的是这里这份快照。
+    options = await QqBotCredentials.ApplyStoredAsync(options, connectionString, Log.Logger);
+
+    // 回读之后的**完整**校验：库 / 环境变量 / YAML 三处都没有凭据时照样拒绝启动
+    // （加载器那一次把凭据这一项跳过了，不能就这么带着半套配置往下跑）。
+    options.ValidateRequired();
 
     builder.Services.AddZipperServices(options, connectionString);
 

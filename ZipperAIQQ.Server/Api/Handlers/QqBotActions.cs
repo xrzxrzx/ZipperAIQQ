@@ -1,8 +1,10 @@
 using System.Text.Json;
+using Serilog;
 using ZipperAIQQ.Channel.Filtering;
 using ZipperAIQQ.Channel.Reliability;
 using ZipperAIQQ.Channel.Throttling;
 using ZipperAIQQ.Server.Access;
+using ZipperAIQQ.Server.Config;
 using ZipperAIQQ.Server.Configuration;
 using ZipperAIQQ.Server.Contacts;
 using ZipperAIQQ.Server.Dto;
@@ -30,6 +32,8 @@ namespace ZipperAIQQ.Server.Api.Handlers;
 ///   <item><b>当前主人打码</b> —— 只用来确认"是不是我"，不需要明文；</item>
 ///   <item><b>claimCode 明文</b> —— 它本来就是"在客户端看、在客户端抄"的东西；</item>
 ///   <item><b>appId 打码</b> —— 半截足够辨认是哪套机器人，避免把凭据的一部分当谈资散出去。</item>
+///   <item><b>secret 只有 <c>hasSecret</c> / <c>secretSource</c></b> —— 明文、密文都不出现
+///   （2026-12-13 加：凭据现在可以由客户端配，回显口径必须与 LLM key / 抖音 token 一致）。</item>
 /// </list>
 /// <para>
 /// <b>配额余量（方案 §6.1 的第 6 类字段）</b>：B5 落地后每目标的桶与每日额度都在
@@ -82,6 +86,21 @@ public sealed class GetQqBotStatusAction : IApiAction
             .GetScopeGroupsAsync(_settings, platform, ct)
             .ConfigureAwait(false);
 
+        // 凭据来源（B8，2026-12-13）：AppID 在两个地方都可能 —— 客户端配的（库）优先，
+        // 其次是引导配置（环境变量 / YAML）。**只读不写**，且不看明文 secret：
+        // 这里只需要"配没配 / 从哪来"，为这一句话去解一次密文是把明文往内存里多搬一趟。
+        var storedAppId = await _settings
+            .GetAsync(QqBotCredentials.AppIdKey, ct)
+            .ConfigureAwait(false);
+        var storedSecretCipher = await _settings
+            .GetAsync(QqBotCredentials.AppSecretCipherKey, ct)
+            .ConfigureAwait(false);
+
+        var effectiveAppId = string.IsNullOrWhiteSpace(storedAppId)
+            ? _options.QqBot.AppId
+            : storedAppId.Trim();
+        var secretSource = QqBotCredentials.SecretSource(storedSecretCipher, _options.QqBot.AppSecret);
+
         // 官方通道只在 qq.driver=official 时注册 —— 没注册就是"没接入"，不是"断线"
         var channel = _channels.FirstOrDefault(
             c => string.Equals(c.Platform, platform, StringComparison.OrdinalIgnoreCase));
@@ -133,8 +152,14 @@ public sealed class GetQqBotStatusAction : IApiAction
             // 三态：没接入（未注册）/ 已接入但断线 / 已连接。客户端据此决定提示哪一句
             available = channel is not null,
             connected = channel?.IsConnected ?? false,
+
+            // configured 是**运行时真值**（进程里那把是否齐），与 secretSource 不是一回事：
+            // 客户端刚保存完、还没重启时，source 已经是 db，而 configured 仍是旧进程的值 ——
+            // 这个差异正是页面上那句"需要重启服务端生效"的依据。
             configured = _options.QqBot.IsConfigured,
-            appId = QqBotOwnerBinding.Mask(_options.QqBot.AppId),
+            appId = QqBotOwnerBinding.Mask(effectiveAppId),
+            hasSecret = secretSource != QqBotCredentials.SourceNone,
+            secretSource,
 
             owner = new
             {
@@ -328,5 +353,167 @@ public sealed class SetQqBotScopeAction : IApiAction
             .Where(s => !string.IsNullOrWhiteSpace(s))
             .Select(s => s!)
             .ToList();
+    }
+}
+
+/// <summary>
+/// 写 QQ 官方平台的 AppID / AppSecret（B8，2026-12-13 用户要求）。
+/// </summary>
+/// <remarks>
+/// <para>
+/// <b>为什么这条路必须有</b>：用户的原话是「QQ 是核心平台，不能算作第三方，你在现有合适的 tab 页里
+/// 加上配置 AppID/Secret 的 UI」。而在那之前凭据只有服务器 YAML（<c>qqbot.appId</c>）与环境变量
+/// （<c>ZIPPER_QQBOT_APPID</c> / <c>ZIPPER_QQBOT_SECRET</c>）两条来源 —— 换一套机器人就得进服务器
+/// 改文件、重启，客户端上**没有任何入口**。方案 §6.1 里的 <c>setQqBotConfig</c> 一直是缺的那块。
+/// </para>
+/// <para>
+/// <b>payload</b>：<c>{ appId?, appSecret? }</c>，两个都可省：省了（或给空串）= <b>不改</b>，
+/// 与 <c>saveMailAccount</c>「空就保留旧密文」同一个口径 —— 轮换 secret 时不该要求把 AppID
+/// 也重打一遍，反之亦然。
+/// </para>
+/// <para>
+/// <b>落库口径</b>（细节见 <see cref="QqBotCredentials"/>）：AppID 明文存进
+/// <see cref="QqBotCredentials.AppIdKey"/>；AppSecret **必须** <see cref="ISecretProtector.Protect"/>
+/// 之后才存进 <see cref="QqBotCredentials.AppSecretCipherKey"/> —— 对齐 LLM key / 抖音 token 的做法，
+/// **明文永不落库、永不回显、永不进日志**（审计只记"改没改"，不记值）。
+/// </para>
+/// <para>
+/// <b>为什么 <c>effective = "restart"</c></b>：AppID / AppSecret 是**装配期**参数 ——
+/// <c>QqBotChannel</c> 的鉴权链（token 端点 / 网关 / API 客户端）在容器构建时就按那份快照算好了，
+/// 运行中换掉凭据不会让已经建立的长连接改头换面。热换当然做得出来（重建通道），
+/// 但那是在运行中换一条已认证的连接，代价与风险都比"重启一下"高 —— 所以这里明说 <c>restart</c>，
+/// 页面就照这句话提示用户。
+/// </para>
+/// </remarks>
+public sealed class SetQqBotConfigAction : IApiAction
+{
+    /// <summary>没有用户体系，审计主体固定成"经 HTTP 配置的客户端"（与 setApiKey 同口径）。</summary>
+    private const string Actor = "http-client";
+
+    private readonly IRuntimeSettingsStore _settings;
+    private readonly ISecretProtector _protector;
+    private readonly IConfigStore _configs;
+    private readonly ServerOptions _options;
+    private readonly ILogger _logger;
+
+    public SetQqBotConfigAction(
+        IRuntimeSettingsStore settings,
+        ISecretProtector protector,
+        IConfigStore configs,
+        ServerOptions options,
+        ILogger logger)
+    {
+        ArgumentNullException.ThrowIfNull(settings);
+        ArgumentNullException.ThrowIfNull(protector);
+        ArgumentNullException.ThrowIfNull(configs);
+        ArgumentNullException.ThrowIfNull(options);
+        ArgumentNullException.ThrowIfNull(logger);
+
+        _settings = settings;
+        _protector = protector;
+        _configs = configs;
+        _options = options;
+        _logger = logger;
+    }
+
+    public string Name => "setQqBotConfig";
+
+    public async Task<object?> HandleAsync(JsonElement payload, CancellationToken ct)
+    {
+        if (payload.ValueKind != JsonValueKind.Object)
+        {
+            throw new ApiException(
+                ApiResponse.BadRequest,
+                "payload 需要 appId / appSecret（两者都可省：省了 = 不改）。");
+        }
+
+        var appIdInput = PayloadReader.GetString(payload, "appId")?.Trim();
+        var secretInput = PayloadReader.GetString(payload, "appSecret")?.Trim();
+
+        var storedAppId = await _settings
+            .GetAsync(QqBotCredentials.AppIdKey, ct)
+            .ConfigureAwait(false);
+        var storedCipher = await _settings
+            .GetAsync(QqBotCredentials.AppSecretCipherKey, ct)
+            .ConfigureAwait(false);
+
+        // 空输入 = 不改：先看库，库里没有再看引导配置（环境变量 / YAML）——
+        // 老部署早把 AppID 写在服务器上，这里不该因为它"库里没存过"就判成"没有已有值"。
+        var effectiveAppId = string.IsNullOrWhiteSpace(appIdInput)
+            ? (string.IsNullOrWhiteSpace(storedAppId) ? _options.QqBot.AppId : storedAppId.Trim())
+            : appIdInput;
+
+        var secretChanged = !string.IsNullOrWhiteSpace(secretInput);
+        var secretSource = secretChanged
+            ? QqBotCredentials.SourceDatabase
+            : QqBotCredentials.SecretSource(storedCipher, _options.QqBot.AppSecret);
+
+        if (string.IsNullOrWhiteSpace(effectiveAppId))
+        {
+            throw new ApiException(
+                ApiResponse.BadRequest,
+                "appId 不能为空：库里还没有存过 AppID（也没有环境变量 / YAML 兜底）。" +
+                "AppID 在 QQ 开放平台 → 机器人 → 开发设置 里，形如 10201234567。");
+        }
+
+        if (secretSource == QqBotCredentials.SourceNone)
+        {
+            // 首次配置必须两个一起给：只存一个 AppID 的话，服务端重启后照样起不来，
+            // 而界面上会显示"已保存" —— 那种"存上了但没配好"的中间态最难查。
+            throw new ApiException(
+                ApiResponse.BadRequest,
+                "appSecret 不能为空：库里还没有存过 AppSecret（也没有环境变量兜底）。" +
+                "首次配置请把 AppID 与 AppSecret 一起填；之后留空 = 不改。");
+        }
+
+        // ⚠️ 只有**用户真的填了** AppID 才写库：空输入时 effectiveAppId 可能来自环境变量 / YAML，
+        // 把它顺手抄进库就等于给绑定配置"钉了钉子" —— 以后运维改环境变量会被库里那份压住，
+        // 而界面上并没有任何地方说"这个值已经存进库了"。
+        var appIdChanged = !string.IsNullOrWhiteSpace(appIdInput)
+            && !string.Equals(
+                effectiveAppId,
+                string.IsNullOrWhiteSpace(storedAppId) ? null : storedAppId.Trim(),
+                StringComparison.Ordinal);
+
+        if (appIdChanged)
+        {
+            // AppID **明文**存：它是机器人的公开身份，不是密钥（见 QqBotCredentials 的说明）
+            await _settings
+                .SetAsync(QqBotCredentials.AppIdKey, effectiveAppId!, ct)
+                .ConfigureAwait(false);
+        }
+
+        if (secretChanged)
+        {
+            // 明文只在这一行存在：落库前立刻加密，之后整个系统只见密文
+            await _settings
+                .SetAsync(QqBotCredentials.AppSecretCipherKey, _protector.Protect(secretInput!), ct)
+                .ConfigureAwait(false);
+        }
+
+        if (appIdChanged || secretChanged)
+        {
+            // 审计只记"谁动了哪一项"，**绝不记值**（AppID 也不记：日志口径比状态接口更松没道理）
+            await _configs
+                .AppendAuditAsync(
+                    secretChanged ? "setQqBotConfig(+secret)" : "setQqBotConfig",
+                    Actor,
+                    "qqbot",
+                    ct)
+                .ConfigureAwait(false);
+        }
+
+        _logger.Information(
+            "QQ 官方平台凭据已更新：appId={AppIdState} secret={SecretState}（重启服务端后生效）",
+            appIdChanged ? "已更新" : "未变",
+            secretChanged ? "已更新" : "未变");
+
+        // 出参：appId 明文（客户端要回显在输入框里）、secret **永不回显**、effective 说明生效时机
+        return new
+        {
+            appId = effectiveAppId,
+            hasSecret = true,
+            effective = "restart",
+        };
     }
 }

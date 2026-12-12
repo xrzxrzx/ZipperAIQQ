@@ -142,7 +142,7 @@ public sealed class ServerOptionsTests
             LlmModel = string.Empty,
         };
 
-        var ex = Assert.Throws<InvalidOperationException>(options.ValidateRequired);
+        var ex = Assert.Throws<InvalidOperationException>(() => options.ValidateRequired());
 
         // NapCat 的 wsUrl 不再是必需项（B6），报的是官方通道的凭据
         Assert.DoesNotContain("ZIPPER_NAPCAT_WS", ex.Message);
