@@ -384,6 +384,32 @@ public sealed class SessionMigrationStoreTests : IAsyncLifetime
 
     // ─────────────────────────── 造数 ───────────────────────────
 
+    [Fact]
+    public async Task 定时任务的投递目标跟着会话一起搬_回滚也一起回来()
+    {
+        // 2026-12-13 真机部署发现：执行器发消息读的是行里的 Platform / ChatId，
+        // SessionId 是**算出来的** —— 只改 SessionId 会让任务"看得见、发不出去"。
+        await SeedLegacyAsync();
+
+        // createTargetSession: 这条用例只关心投递目标改写，不关心目标会话怎么来的
+        var result = await _store.MigrateAsync(Legacy, Target, createTargetSession: true);
+
+
+        // 迁移后：会话与投递目标都指向官方平台
+        Assert.Equal(
+            "qqbot|OPENID0001",
+            await ReadScalarAsync(
+                "SELECT Platform || '|' || ChatId FROM ScheduleTasks WHERE SessionId = @sid;",
+                ("@sid", Target)));
+
+        // 回滚后：两样都回到旧值
+        await _store.RevertAsync(result.MigrationId!);
+        Assert.Equal(
+            "qq|1001",
+            await ReadScalarAsync(
+                "SELECT Platform || '|' || ChatId FROM ScheduleTasks WHERE SessionId = @sid;",
+                ("@sid", Legacy)));
+    }
     private async Task SeedLegacyAsync()
     {
         await ExecAsync(
