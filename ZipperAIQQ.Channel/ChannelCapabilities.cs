@@ -36,7 +36,7 @@ public enum ChannelCapabilities
     /// <remarks>
     /// <para>
     /// 2026-12-12 实测：QQ 官方 <c>msg_type=2</c> 可用，标题 / 加粗 / 列表 / 链接渲染正常。
-    /// NapCat（OneBot 11）协议里**没有** markdown 段，所以这个位只在官方通道上是 true。
+    /// NapCat（OneBot 11，**已归档**）协议里**没有** markdown 段；B6 之后只剩官方通道，这个位恒为 true。
     /// </para>
     /// <para>
     /// ⚠️ <see cref="Mention"/> **依赖**这一位：官方 @ 单个成员只写在 markdown 里
@@ -51,7 +51,7 @@ public enum ChannelCapabilities
     /// </summary>
     /// <remarks>
     /// <para>
-    /// NapCat（OneBot 11）有 <c>face</c> 段与表情表，所以 <c>NapCatChannel</c> 声明这一位；
+    /// NapCat（OneBot 11）有 <c>face</c> 段与表情表，所以它那个通道（**已归档**，B6）声明这一位；
     /// QQ 官方（<c>qqbot</c>）的 <c>msg_type=2</c> markdown 里只有 <c>&lt;qqbot-face&gt;</c> 的
     /// 有限表情语法，**没有可检索的表情表**，所以官方通道**不声明**这一位。
     /// </para>

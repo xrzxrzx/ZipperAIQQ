@@ -218,7 +218,7 @@ public sealed record DouyinQueryResult(
 /// </summary>
 /// <remarks>
 /// <para>
-/// 和 <c>OneBotEventMapper</c> 同一定位：只做协议翻译。区别是这里多一个方向（出站序列化），
+/// 和已归档的 OneBot 映射器同一定位：只做协议翻译。区别是这里多一个方向（出站序列化），
 /// 因为抖音的出站帧要拼 <c>segments</c> 并支持超长文本分段。
 /// </para>
 /// <para>

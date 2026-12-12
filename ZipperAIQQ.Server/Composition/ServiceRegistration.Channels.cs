@@ -12,11 +12,7 @@ using ZipperAIQQ.Agent.Search;
 using ZipperAIQQ.Agent.Tools;
 using ZipperAIQQ.Channel;
 using ZipperAIQQ.Channel.Reliability;
-using ZipperAIQQ.Channel.Apis;
-using ZipperAIQQ.Server.Ai;
-using ZipperAIQQ.Channel.Audio;
 using ZipperAIQQ.Channel.Filtering;
-using ZipperAIQQ.Channel.NapCat;
 using ZipperAIQQ.Channel.QqBot;
 using ZipperAIQQ.Channel.Throttling;
 using ZipperAIQQ.Core.Events;
@@ -68,70 +64,26 @@ public static partial class ServiceRegistration
 {
     private static void RegisterChannels(IServiceCollection services, ServerOptions options)
     {
-        // ── 接收过滤（S3-C：按平台分桶）：启动种子只喂 qq（环境变量 / YAML 是单平台时代的写法），
-        //    其余平台的名单由 Program.cs 从库里按平台灌入 ──
+        // ── 接收过滤（S3-C：按平台分桶）：构造种子仍是 legacy 的 qq
+        //    （环境变量 / YAML 里的 whitelist 是单平台时代的写法，那时只有 qq），
+        //    活平台（qqbot / douyin）的名单由 Program.cs 遍历目录表从库里灌入 ──
         services.AddSingleton<IChatFilter>(_ =>
             new ChatFilter(BuildFilterOptions(options), Access.AccessKeys.DefaultPlatform));
 
-        // ── 通道（内层 NapCat + 外层节流）──
+        // ── 通道（内层平台通道 + 外层节流）──
+        // 这个单例从 NapCat 时代起就是"内层通道用的那条连接"：
+        // 现在没有内层 QQ 通道了，但 getStatus / WS hello 帧仍按接口取它（历史契约），
+        // 所以保留注册 —— 它**不再连接任何东西**，取到的 IsConnected 恒为 false。
+        // 官方通道用的是自己 new 出来的 ClientTransport（见下），不吃这个实例。
         services.AddSingleton<IClientTransport>(sp =>
             new ClientTransport(sp.GetRequiredService<ILogger>()));
-        // 内层通道单独注册：IContactDirectory（好友/群/群成员查询）需要它，
-        // 而消息发送要过外层节流 —— 两者拿的不是同一个对象。
-        services.AddSingleton<NapCatChannel>(sp =>
-        {
-            var logger = sp.GetRequiredService<ILogger>();
-
-            // B00001：单条语音的墙上时间上限与全局 API 超时分开 ——
-            // 复用 30 秒会让「一条转不出来的语音」把事件接收卡 30~60 秒
-            var speech = new SpeechOptions { Enabled = options.SttEnabled, TimeoutMs = options.SttTimeoutMs };
-
-            var channel = new NapCatChannel(
-                sp.GetRequiredService<IClientTransport>(),
-                sp.GetRequiredService<IChatFilter>(),
-                new NapCatOptions
-                {
-                    WebSocketUrl = options.NapCatWebSocketUrl,
-                    AccessToken = options.NapCatAccessToken,
-                },
-                logger,
-                speech);
-
-            // 语音转写链（B00001，用户 2026-11-28 定）：**NapCat 自转优先，转不出走 DS ASR**。
-            // 顺序不能反：自转免费且不用下载音频；ASR 要取音频 + 按秒计费。
-            // ASR 客户端在 Server 侧（要 key），通道只拿到一个 ISpeechTranscriber —— 依赖方向不变。
-            var media = sp.GetService<ZipperAIQQ.Agent.Media.IDeepSeekMediaClient>();
-            if (media is not null)
-            {
-                // B00001（用户 2026-11-28 定）：音频走网络（record.data.url）下载，
-                // 不读 NapCat 那台机器的本地文件；SILK → WAV 的必要转码用 vendored silk-wasm。
-                var asr = new AsrSpeechTranscriber(
-                    options.Ai,
-                    media,
-                    channel,
-                    new FfmpegAudioTranscoder(options.Ai, logger),
-                    new NodeSilkDecoder(options.Ai, logger),
-                    speech,
-                    sp.GetRequiredService<IHttpClientFactory>(),
-                    logger);
-
-                channel.UseSpeechTranscriber(
-                    new FallbackSpeechTranscriber(channel.SpeechTranscriber, asr, logger));
-            }
-
-            return channel;
-        });
-
-        services.AddSingleton<IContactDirectory>(sp => sp.GetRequiredService<NapCatChannel>());
-
         // 通道健康与看门狗：平台只实现 IRecoverableChannel，循环/退避/熔断共用一份
         services.AddSingleton(sp => sp.GetRequiredService<Configuration.ServerOptions>().ChannelReliability);
         services.AddSingleton(sp => sp.GetRequiredService<Configuration.ServerOptions>().Alerts);
         services.AddSingleton<ChannelHealthRegistry>();
 
         // B4：主动消息"先查后发"的预检（定时任务 / 告警 / 邮件汇总 / 外部代发 / 主人反馈共用同一份）。
-        // 官方通道没注册（qq.driver=napcat）时传 null —— 守卫对非 qqbot 平台一律放行，
-        // 所以这里可以**无条件注册**，不必再加一层"驱动判断"（少一个会漂的分支）。
+        // 守卫对非 qqbot 平台一律放行，所以这里**无条件注册**（少一个会漂的分支）。
         services.AddSingleton<Channels.IProactiveSendGuard>(sp => new Channels.QqBotProactiveSendGuard(
             sp.GetService<QqBotChannel>(),
             sp.GetRequiredService<ILogger>()));
@@ -156,57 +108,43 @@ public static partial class ServiceRegistration
         services.AddHostedService<Billing.BalanceMonitor>();
         services.AddHttpClient(nameof(Billing.BalanceMonitor));
         services.AddSingleton<Api.IApiAction, Api.Handlers.GetAlertsAction>();
-        // 看门狗盯的是**当前生效的那条 QQ 通道**（B6 预备修正）：
-        // 以前无条件盯 NapCat，换成 official 之后就成了"盯一个根本不连的通道"——
-        // 官方通道掉线不会被发现，而 NapCat 永远显示未连接。
-        // 注意这里读的是**启动值**（options），与复合通道二选一同源。
+        // 看门狗盯的是**当前生效的那条 QQ 通道**。B6 之后只剩官方通道一条，
+        // 所以不再是"按驱动二选一"，就是它。
         //
-        // ⚠️ <c>IRecoverableChannel</c> 只许在**这一处**按驱动二选一（P1-4）。
+        // ⚠️ <c>IRecoverableChannel</c> 只许在**这一处**注册 QQ 那一条（P1-4）。
         //    <c>ChannelSupervisor</c> 收的是 <c>IEnumerable&lt;IRecoverableChannel&gt;</c>，
-        //    同一个实例注册两次 → 官方驱动下起**两条恢复循环盯同一个对象**：
+        //    同一个实例注册两次 → 起**两条恢复循环盯同一个对象**：
         //    日志每轮打两遍，<c>TryRecoverAsync</c> 还会并发跑（"循环在跑"与"连接已断"两个判断
         //    交错时，一边刚拉住 StartAsync，另一边又判断成该重连）。
         //    B6 预备提交当时在下面的官方通道块里又加了一次，就是这么撞上的 —— 别再往那儿加。
-        if (options.UseOfficialQq)
-        {
-            services.AddSingleton<IRecoverableChannel>(sp => sp.GetRequiredService<QqBotChannel>());
-        }
-        else
-        {
-            services.AddSingleton<IRecoverableChannel>(sp => sp.GetRequiredService<NapCatChannel>());
-        }
+        services.AddSingleton<IRecoverableChannel>(sp => sp.GetRequiredService<QqBotChannel>());
         services.AddSingleton<ZipperAIQQ.Agent.IChannelHealthLookup, ChannelHealthLookup>();
         services.AddHostedService<ChannelSupervisor>();
 
         // ── QQ 官方通道底座（B1：鉴权 + 网关 + 事件映射 + 文本/图片出站）──
-        // 只有 qq.driver=official 时才注册：默认 napcat 期间它连一条连接都不该建立
-        // （迁移方案 G-8 / A-6：切回 NapCat 是唯一需要的回滚动作）。
-        var useOfficialQq = options.UseOfficialQq;
+        // B6（NapCat 下线）之后它是**唯一**的 QQ 通道，无条件注册。
         services.AddHttpClient("qqbot");
 
-        if (useOfficialQq)
+        services.AddSingleton(sp =>
         {
-            services.AddSingleton(sp =>
-            {
-                var logger = sp.GetRequiredService<ILogger>();
-                var http = sp.GetRequiredService<IHttpClientFactory>().CreateClient("qqbot");
-                var qqbot = sp.GetRequiredService<Configuration.ServerOptions>().QqBot;
+            var logger = sp.GetRequiredService<ILogger>();
+            var http = sp.GetRequiredService<IHttpClientFactory>().CreateClient("qqbot");
+            var qqbot = sp.GetRequiredService<Configuration.ServerOptions>().QqBot;
 
-                // ⚠️ 必须用**自己的** ClientTransport：
-                //    上面那个 IClientTransport 单例归 NapCat 用，两个通道共用一个实例会互相覆盖
-                //    EventHandler —— 入站帧会全进错通道（且表现为"某一侧永远收不到消息"）。
-                var transport = new ClientTransport(logger);
+            // ⚠️ 必须用**自己的** ClientTransport，不要复用容器里那个 IClientTransport 单例：
+            //    那是给"历史内层通道"留的位置，两个通道共用一个实例会互相覆盖
+            //    EventHandler —— 入站帧会全进错通道（且表现为"某一侧永远收不到消息"）。
+            var transport = new ClientTransport(logger);
 
-                var auth = new QqBotAuth(
-                    new QqBotTokenEndpoint(http, qqbot, logger),
-                    TimeSpan.FromSeconds(qqbot.TokenRefreshLeadSeconds));
+            var auth = new QqBotAuth(
+                new QqBotTokenEndpoint(http, qqbot, logger),
+                TimeSpan.FromSeconds(qqbot.TokenRefreshLeadSeconds));
 
-                var api = new QqBotApiClient(http, qqbot, auth, logger);
-                var uploader = new QqBotMediaUploader(api, TimeProvider.System, logger);
+            var api = new QqBotApiClient(http, qqbot, auth, logger);
+            var uploader = new QqBotMediaUploader(api, TimeProvider.System, logger);
 
-                return new QqBotChannel(qqbot, transport, auth, api, uploader, logger);
-            });
-        }
+            return new QqBotChannel(qqbot, transport, auth, api, uploader, logger);
+        });
 
         // sidecar 卡死看护（进程活着但 /ws/channel 迟迟连不回来）
         services.AddHostedService<SidecarHealthMonitor>();
@@ -272,25 +210,18 @@ public static partial class ServiceRegistration
             var map = new Dictionary<string, IContactDirectory>(StringComparer.OrdinalIgnoreCase)
             {
                 [Channels.DouyinChannel.PlatformName] = sp.GetRequiredService<Channels.DouyinChannel>(),
+                // QQ 官方通道（<c>qqbot</c>）：openid 语义，能力只有"单群信息"。
+                // 目录表是"这个平台接没接"的唯一事实来源 —— B6 之后 QQ 只挂这一条。
+                [QqBotChannel.PlatformName] = sp.GetRequiredService<QqBotChannel>(),
             };
 
-            // <c>qq</c> → NapCat 的目录**只在 napcat 驱动下挂**（P1-5）：
-            // 官方驱动下 NapCat 根本不连，而 <c>OwnerScopeResolver</c> 会遍历目录里的所有平台、
-            // 对 qq 走"扫群列表 + 群成员"→ 未连接必然抛 <c>ChannelUnavailableException</c> →
-            // ① 每 60 秒一条 Warning（重试间隔）；②「主人放行范围已更新」那条 10 分钟节奏的日志
-            //    再也轮不到（失败即 allResolved=false，永远停在 60 秒重试分支）。
-            // 目录表是"这个平台接没接"的唯一事实来源：没连的通道不该在里面。
-            // （napcat 驱动下行为一个字没变 —— 那一支就是原来的写法。）
-            if (!useOfficialQq)
-            {
-                map[Access.AccessKeys.DefaultPlatform] = sp.GetRequiredService<IContactDirectory>();
-            }
-
-            // QQ 官方通道走 openid 语义，与 NapCat 的 qq 完全不同的目录能力（只有单群信息）
-            if (useOfficialQq)
-            {
-                map[QqBotChannel.PlatformName] = sp.GetRequiredService<QqBotChannel>();
-            }
+            // ⚠️ <c>qq</c>（NapCat）**不再进目录表**（B6 / P1-5）：
+            //    NapCat 已下线、根本没有这个通道实例；而 <c>OwnerScopeResolver</c> 会遍历目录里的
+            //    所有平台并对非清单平台"扫群列表 + 群成员" → 每轮必抛
+            //    <c>ChannelUnavailableException</c> → ① 每 60 秒一条 Warning（重试间隔）；
+            //    ②「主人放行范围已更新」那条 10 分钟节奏的日志再也轮不到（失败即停在 60 秒重试分支）。
+            //    历史 <c>qq:</c> 会话仍是**只读**数据：会话页 / 检索照旧能看（见 SessionNameResolver
+            //    的 legacy 说明），只是不再出现在"平台接入"里。
 
             return new ContactDirectoryRegistry(map);
         });
@@ -305,8 +236,11 @@ public static partial class ServiceRegistration
         // 主人查询（Agent 用）：复用 AccessSettings 的每平台口径 + 旧键回退
         services.AddSingleton<ZipperAIQQ.Agent.IOwnerLookup, AccessOwnerLookup>();
 
-        // 语音转写：契约在 Channel，实现是 NapCat 的 fetch_ptt_text（Q5：不接本地模型）
-        services.AddSingleton<ISpeechTranscriber>(sp => sp.GetRequiredService<NapCatChannel>().SpeechTranscriber);
+        // 语音转写（<c>ISpeechTranscriber</c>）：B6 之前唯一的生产实现是 NapCat 的
+        // <c>fetch_ptt_text</c>，随 NapCat 一起下线。官方平台没有语音转文字能力
+        // （见迁移方案 G2 的"无事件 / 无能力"清单），所以这里**不再注册**实现 ——
+        // 契约与 <c>FallbackSpeechTranscriber</c> / <c>AsrSpeechTranscriber</c> 保留，
+        // 归档代码取回后照旧能接线（NapCat-OneBot通道归档.md §四）。
 
         // 主人放行范围（私聊 + 主人所在的群）：后台刷新，失败自动重试
         services.AddSingleton<OwnerScopeResolver>();
@@ -324,22 +258,10 @@ public static partial class ServiceRegistration
         {
             var channels = new List<IMessageChannel>();
 
-            // QQ 的**两条实现是互斥的**（B6 预备修正）：同一时刻只允许一条进复合通道。
-            //
-            // ⚠️ 以前 NapCat 是**无条件**加进来的，于是 qq.driver=official 时它会同时在场：
-            //   ① 复合通道的 Platform 恒为 qq（NapCat 排第一）→ 所有"按通道取平台"的地方都会错判；
-            //   ② 它还会照样去连 NapCat 的 WS（部署里根本没有 NapCat 时，日志刷满连接失败）；
-            //   ③ 出站若 Platform 判错，消息会走 NapCat 的 SendAsync —— 静默发不出去。
-            //    现在按驱动二选一：official → 只 qqbot；napcat → 只 NapCat。
-            if (useOfficialQq)
-            {
-                // 平台标识 qqbot（与 NapCat 的 qq 不同），会话 ID / 名单 / 主人各自独立。
-                channels.Add(sp.GetRequiredService<QqBotChannel>());
-            }
-            else
-            {
-                channels.Add(sp.GetRequiredService<NapCatChannel>());
-            }
+            // QQ 这边只剩**一条**实现（B6：NapCat 下线）：官方通道。
+            // 顺序即"主平台"—— 复合通道的 Platform 取第一位，所以它必须排在最前
+            // （ChatAgent / 出站路由 / 平台标签都靠这个口径）。
+            channels.Add(sp.GetRequiredService<QqBotChannel>());
 
             // 抖音是另一个 IMessageChannel：**常驻**注册（S3-F 补）。
             // 启不启用由 DouyinOptionsService 快照决定（入站丢弃 / 出站抛「已停用」），
@@ -388,13 +310,13 @@ public static partial class ServiceRegistration
             sp.GetRequiredService<IMessageChannel>() as ISendQuotaReader ?? NullSendQuotaReader.Instance);
 
         // Q-9：官方平台「群消息接收」巡检（recv_msg_setting 必须是 all）。
-        // 无条件注册、由 IsEnabled 自己判断：qq.driver != official 时**一次查询都不发**，
-        // 与"官方通道只在 official 下注册"同一口径（少一个会漂的分支）。
+        // 无条件注册；B6 之后官方通道是唯一 QQ 通道，所以启用位直接给 true
+        // （保留参数是为了单测能造"未启用"的实例，与 IsEnabled 的既有口径一致）。
         services.AddHostedService(sp => new QqBotRecvSettingMonitor(
             sp.GetRequiredService<IRuntimeSettingsStore>(),
             sp.GetRequiredService<ILogger>(),
             sp.GetService<QqBotChannel>(),
-            useOfficialQq,
+            useOfficialQq: true,
             sp.GetService<Alerts.IAlertSink>(),
             TimeSpan.FromMinutes(options.QqBotRecvSettingCheckMinutes)));
     }

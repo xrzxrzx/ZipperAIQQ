@@ -74,7 +74,7 @@ public sealed class MailDigestProactiveTests : IAsyncLifetime
     {
         await SeedMailAsync();
         var settings = new FakeSettings().Set("access.qqbot.owner", QqBotOwner);
-        var channel = new FakeChannel("qq");     // 复合通道的 Platform 仍是 qq（NapCat 在列表首位）
+        var channel = new FakeChannel("qq");     // 故意给一个"错"的通道平台：证明这里不靠 _channel.Platform
 
         var result = await Service(channel, settings, Server(QqDriver.Official)).FlushAsync(10);
 
@@ -87,20 +87,6 @@ public sealed class MailDigestProactiveTests : IAsyncLifetime
     }
 
     [Fact]
-    public async Task NapCat驱动_汇总仍发到qq的主人()
-    {
-        // 要求 5 的回归：还在 NapCat 上的部署一个字节都不该变
-        await SeedMailAsync();
-        var settings = new FakeSettings().Set("access.qq.owner", "10001");
-        var channel = new FakeChannel("qq");
-
-        var result = await Service(channel, settings, Server(QqDriver.NapCat)).FlushAsync(10);
-
-        Assert.True(result.Sent);
-        Assert.Equal("qq:p10001", Assert.Single(channel.Sent).Chat.SessionId);
-    }
-
-    [Fact]
     public async Task 配置可覆盖_显式键优先于驱动()
     {
         await SeedMailAsync();
@@ -109,9 +95,9 @@ public sealed class MailDigestProactiveTests : IAsyncLifetime
             .Set("access.douyin.owner", DouyinOwner);
         var channel = new FakeChannel("qq");
 
-        var result = await Service(channel, settings, Server(QqDriver.NapCat)).FlushAsync(10);
+        var result = await Service(channel, settings, Server(QqDriver.Official)).FlushAsync(10);
 
-        // 覆盖键压过驱动推导：NapCat 驱动下也能指定发到抖音
+        // 覆盖键压过驱动推导：官方驱动下也能指定发到抖音
         Assert.True(result.Sent);
         Assert.Equal($"douyin:p{DouyinOwner}", Assert.Single(channel.Sent).Chat.SessionId);
     }
@@ -173,11 +159,14 @@ public sealed class MailDigestProactiveTests : IAsyncLifetime
     }
 
     [Fact]
-    public async Task 守卫只拦官方平台_qq转发不受影响()
+    public async Task 守卫只拦官方平台_转发到历史qq会话不受影响()
     {
-        // 要求 5：qq 路径行为不变 —— 守卫按平台判断，qq 直接放行
+        // 守卫按平台判断：历史 qq 平台直接放行（B6 之后它要走覆盖键才可能被选中，
+        // 但"按平台分流"这条逻辑仍必须成立 —— 否则守卫会误拦抖音 / 历史会话）
         await SeedMailAsync();
-        var settings = new FakeSettings().Set("access.qq.owner", "10001");
+        var settings = new FakeSettings()
+            .Set(MailDigestService.ForwardPlatformKey, "qq")
+            .Set("access.qq.owner", "10001");
         var channel = new FakeChannel("qq");
         var guard = new FakeGuard
         {
@@ -186,10 +175,10 @@ public sealed class MailDigestProactiveTests : IAsyncLifetime
                 : ProactiveSendCheck.Ok,
         };
 
-        var result = await Service(channel, settings, Server(QqDriver.NapCat), guard).FlushAsync(10);
+        var result = await Service(channel, settings, Server(QqDriver.Official), guard).FlushAsync(10);
 
         Assert.True(result.Sent);
-        Assert.Single(channel.Sent);
+        Assert.Equal("qq:p10001", Assert.Single(channel.Sent).Chat.SessionId);
     }
 
     // ───────────────────────── 测试数据与小工具 ─────────────────────────

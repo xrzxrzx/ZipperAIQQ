@@ -14,11 +14,15 @@ namespace ZipperAIQQ.Tests.Server;
 ///   明文密钥落盘就收不回来。所以即使 YAML 里写了 <c>qqbot.appSecret</c>，也**不能**被采纳
 ///   —— 校验必须照样因为它缺失而拒绝启动。</item>
 ///   <item><b>驱动值大小写不敏感并回落</b>：<c>qq.driver</c> 写 <c>NAPCAT</c> / <c>Official</c>
-///   都要认；认不出的值一律回落 <c>napcat</c>（回切路径必须始终存在）。</item>
+///   都要认；认不出的值一律回落 <c>official</c>（B6 之后的唯一可用值）。</item>
+///   <item><b>已归档的驱动值照旧被识别</b>：<c>napcat</c> 不会被悄悄改写 ——
+///   它读进来是 <c>napcat</c>，然后由启动校验明确拒绝（<c>ServerOptions.ValidateRequired</c>）。</item>
 /// </list>
 /// <para>
-/// ⚠️ 测试会写临时 YAML 再调 <see cref="ServerConfigLoader.Load"/>；它内部会先取环境变量再被 YAML 覆盖，
-/// 所以每个用例都在 YAML 里把**必需项**写全（<c>llm.*</c> 与 <c>napcat.wsUrl</c>），不依赖这台机器的环境。
+/// ⚠️ 测试会写临时 YAML 再调 <see cref="ServerConfigLoader.Load"/>；它内部会先取环境变量再被 YAML 覆盖。
+/// B6 之后必需项是 <c>llm.*</c> 与 <c>qqbot.appId</c>（<c>napcat.wsUrl</c> 已不再是必需项），
+/// 而 <c>appSecret</c> 只能走环境变量 —— 需要"加载成功"的用例统一借 <see cref="QqBotTestEnv.WithAppSecret"/>，
+/// 不依赖这台机器的真实环境。
 /// </para>
 /// </remarks>
 public sealed class ServerConfigLoaderQqBotTests : IDisposable
@@ -50,14 +54,14 @@ public sealed class ServerConfigLoaderQqBotTests : IDisposable
         """;
 
     [Fact]
-    public void QqBot_section_is_read_from_yaml_and_driver_is_normalized()
+    public void QqBot_section_is_read_from_yaml()
     {
         File.WriteAllText(_path, """
 
             napcat:
               wsUrl: ws://127.0.0.1:3001
             qq:
-              driver: NAPCAT
+              driver: Official
             qqbot:
               appId: '1000000001'
               apiBase: https://example.test
@@ -68,10 +72,16 @@ public sealed class ServerConfigLoaderQqBotTests : IDisposable
               tokenRefreshLeadSeconds: 30
             """ + RequiredTail);
 
+        using var secret = QqBotTestEnv.WithAppSecret();
         var options = ServerConfigLoader.Load(_path);
 
-        Assert.Equal("napcat", options.QqDriver);
-        Assert.False(options.UseOfficialQq);
+        // legacy 的 napcat.wsUrl 照旧读进来（字段保留兼容旧 yaml），但**不再参与校验**
+        Assert.Equal("ws://127.0.0.1:3001", options.NapCatWebSocketUrl);
+
+        // 大小写不敏感
+        Assert.Equal("official", options.QqDriver);
+        Assert.True(options.UseOfficialQq);
+
         Assert.Equal("1000000001", options.QqBot.AppId);
         Assert.Equal("https://example.test", options.QqBot.ApiBase);
         Assert.Equal("wss://example.test/websocket/", options.QqBot.WebSocketUrl);
@@ -82,7 +92,29 @@ public sealed class ServerConfigLoaderQqBotTests : IDisposable
     }
 
     [Fact]
-    public void Unknown_driver_falls_back_to_napcat()
+    public void Retired_napcat_driver_refuses_to_start_from_yaml()
+    {
+        // B6 的 fail-fast 走的是**真实启动路径**：yaml 里还写着 napcat 的旧部署，
+        // 一加载就得到"已归档 + 归档点 + 看哪份文档"，而不是被静默换一条链路。
+        File.WriteAllText(_path, """
+
+            napcat:
+              wsUrl: ws://127.0.0.1:3001
+            qq:
+              driver: NAPCAT
+            qqbot:
+              appId: '1000000001'
+            """ + RequiredTail);
+
+        using var secret = QqBotTestEnv.WithAppSecret();
+        var ex = Assert.Throws<InvalidOperationException>(() => ServerConfigLoader.Load(_path));
+
+        Assert.Contains("archive/napcat-onebot-2026-12", ex.Message);
+        Assert.Contains("NapCat-OneBot通道归档.md", ex.Message);
+    }
+
+    [Fact]
+    public void Unknown_driver_falls_back_to_official()
     {
         File.WriteAllText(_path, """
 
@@ -90,11 +122,15 @@ public sealed class ServerConfigLoaderQqBotTests : IDisposable
               wsUrl: ws://127.0.0.1:3001
             qq:
               driver: something-else
+            qqbot:
+              appId: '1000000001'
             """ + RequiredTail);
 
+        using var secret = QqBotTestEnv.WithAppSecret();
         var options = ServerConfigLoader.Load(_path);
 
-        Assert.Equal("napcat", options.QqDriver);
+        Assert.Equal("official", options.QqDriver);
+        Assert.True(options.UseOfficialQq);
     }
 
     [Fact]

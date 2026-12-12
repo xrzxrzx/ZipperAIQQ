@@ -839,17 +839,10 @@ public sealed class ChatAgent : IChatAgent
         tools.AddRange(SendToOtherSessionTool.Create(
             _channel, _store, context, _permissionGate, _configs, maxResults: 10));
 
-        // 平台信息查询（第 19 项）：好友 / 群 / 群成员 / 群头衔
-        // 通道实现了 IContactDirectory 才给工具，否则模型会去调一个不存在的能力
-        if (_channel is Channel.IContactDirectory contacts)
-        {
-            tools.AddRange(ContactTools.Create(contacts, context, _policy));
-
-            // 写操作（改自己签名 / 戳别人）：同样是"通道支持才给"，
-            // 内部再按权限门禁逐个判断 —— 没权限就连工具都不给模型看
-            tools.AddRange(ProfileTools.Create(contacts, context, _permissionGate, _configs));
-        }
-
+        // 平台信息查询 / 写资料（<c>query_napcat_api</c> / <c>poke_someone</c> / <c>set_my_signature</c>）
+        // 已随 NapCat 归档下线（B6）：官方平台没有"任意 action 调用""戳一戳""改签名"这三样能力
+        // （B0 实测 §3.5），留一个"调了必失败"的工具只会让模型把失败说成成功。
+        // 跨平台通讯录（<c>query_contacts</c>）走独立的 <c>IPlatformContacts</c>，见下方。
         // 策略过滤（#28）：关掉的工具不给 schema；角色不够的也不给。
         // 可见性不是唯一防线 —— 每个工具执行前仍会再过一次门禁。
         if (_webSearch is { IsAvailable: true })
@@ -909,15 +902,15 @@ public sealed class ChatAgent : IChatAgent
         var allowed = new List<AITool>(tools.Count);
         foreach (var tool in tools)
         {
-            // 平台专用工具（戳一戳 / 改签名 / NapCat API 查询）只在自己的平台上给模型看。
+            // 平台专用工具（抖音的好友 / 群 / 视频 / 评论区）只在自己的平台上给模型看。
             // 为什么必须在**可见性**这层拦：抖音会话下复合通道的 IContactDirectory 是转发
-            // QQ 主平台的，工具会被原样塞进列表 —— 模型于是以为"抖音也能戳一戳"，
+            // QQ 主平台的，工具会被原样塞进列表 —— 模型于是以为"这儿也能查抖音好友"，
             // 调用失败了它还会把失败当成功回给用户（幻觉成功）。连 schema 都不给，就没有这个念头。
             // 平台 + 能力**两道**判据（独立审查 P1-7 / A-8）：
             // 平台位回答"这类工具属不属于这个平台"；能力位回答"这条通道真的做不做得到"。
             // ⚠️ 必须用 CapabilitiesFor(platform) 而不是 Capabilities —— 后者是复合通道的
-            //    **并集**：同时接 NapCat（有表情）与官方平台（没有表情）时并集里就有 Face，
-            //    官方会话里照样漏出表情工具，模型调了才发现发不出去（A-8 等于没做）。
+            //    **并集**：复合通道里若有一条带 Face 的通道，并集就会带上 Face，
+            //    没有表情表的会话里照样漏出表情工具，模型调了才发现发不出去（A-8 等于没做）。
             if (!ToolCatalog.IsAvailableOn(
                     tool.Name,
                     request.Chat.Platform,

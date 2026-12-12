@@ -42,8 +42,8 @@ public class MailDigestService
     /// 汇总转发平台的**显式覆盖键**（<c>mail.forwardPlatform</c>，客户端可写、立即生效）。
     /// </summary>
     /// <remarks>
-    /// <b>为什么需要这个口子</b>：默认平台跟着 <c>qq.driver</c> 走（见 <see cref="ResolveForwardPlatformAsync"/>），
-    /// 但总有"想在官方驱动下把汇总发到 NapCat 那号"这类临时需求；写死就没有回头路，
+    /// <b>为什么需要这个口子</b>：B6 之后默认平台是 <c>qqbot</c>（见 <see cref="ResolveForwardPlatformAsync"/>），
+    /// 但总有"想发到抖音"或"还想发到历史 <c>qq</c> 会话"这类临时需求；写死就没有回头路，
     /// 而多一个可读写一次就是几行的事。
     /// </remarks>
     public const string ForwardPlatformKey = "mail.forwardPlatform";
@@ -175,7 +175,7 @@ public class MailDigestService
         var target = new ChatRef
         {
             // ⚠️ 用**解析出来的平台**，不是 _channel.Platform：
-            // 复合通道的 Platform 是"第一个子通道"（NapCat 的 qq），官方驱动下那个号并不收主人消息。
+            // 复合通道的 Platform 是"第一个子通道"，而"主人私聊在哪个平台"是配置问题，不是路由问题。
             Platform = platform,
             Type = ChatType.Private,
             Id = ownerId.Trim(),
@@ -304,13 +304,13 @@ public class MailDigestService
     /// </summary>
     /// <remarks>
     /// <para>
-    /// <b>不写死 <c>qq</c>，也不写死 <c>qqbot</c></b>：写死 <c>qq</c> 会让官方驱动下的部署把汇总
-    /// 塞给一个 NapCat 号（那个号可能根本不在线）；直接把默认值改成 <c>qqbot</c> 则会让**仍在 NapCat 上**
-    /// 的部署转错平台。所以按 <c>qq.driver</c> 决定：<c>official → qqbot</c>、<c>napcat → qq</c>。
+    /// <b>默认跟驱动走</b>：B6（NapCat 下线）之后 <c>qq.driver</c> 只有一个可用值 ——
+    /// 官方平台，所以默认平台就是 <c>qqbot</c>。旧 <c>qq</c> 平台仍然**可达**
+    /// （历史私聊会话还在库里），但要靠 <see cref="ForwardPlatformKey"/> 显式指定。
     /// </para>
     /// <para>
-    /// 优先级：显式覆盖键 <see cref="ForwardPlatformKey"/> &gt; 驱动推导 &gt; <c>qq</c>（旧默认）。
-    /// 覆盖键只在库里写过才生效，所以升级不会静默改掉任何人的既有行为。
+    /// 优先级：显式覆盖键 <see cref="ForwardPlatformKey"/> &gt; 驱动推导（<c>qqbot</c>）
+    /// &gt; <c>qqbot</c>。覆盖键只在库里写过才生效，所以升级不会静默改掉任何人的既有行为。
     /// </para>
     /// </remarks>
     protected virtual async Task<string> ResolveForwardPlatformAsync(CancellationToken ct)
@@ -321,9 +321,12 @@ public class MailDigestService
             return configured.Trim().ToLowerInvariant();
         }
 
-        return _server is { } server && server.UseOfficialQq
-            ? ZipperAIQQ.Channel.QqBot.QqBotChannel.PlatformName
-            : ZipperAIQQ.Server.Access.AccessKeys.DefaultPlatform;
+        // 驱动已定死 official（napcat 会在启动校验里直接失败），所以正常路径就是 qqbot。
+        // 仍按驱动判一次而不是写死：这条 fallback 是给"取回归档代码后 qq.driver=napcat"
+        // 那条路留的，那时默认平台该回到旧的 qq（归档文档 §四 第 4 条）。
+        return _server is { } server && !server.UseOfficialQq
+            ? ZipperAIQQ.Server.Access.AccessKeys.DefaultPlatform
+            : ZipperAIQQ.Channel.QqBot.QqBotChannel.PlatformName;
     }
 
     /// <summary>主动消息预检（B4）；没有守卫时一律放行（<c>qq</c> / <c>douyin</c> 与单测）。</summary>

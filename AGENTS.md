@@ -43,7 +43,7 @@
 | **配置** | `Microsoft.Extensions.Configuration` + `IOptions<T>`；**Options 类型跟着消费者模块走**（不集中在 Core）；**主密钥**只走环境变量 / `appsettings.Local.json`；**LLM API key 由客户端配置并加密落库** |
 | **日志** | **Serilog** —— 容器里注册 `Serilog.ILogger` 直接注入（`ForContext<T>()` 取上下文）；**写盘前脱敏** |
 | 客户端通信 | **HTTP 单端点（非 REST）+ WebSocket**；**不引 gRPC** |
-| QQ 通道 | **NapCat**（OneBot 11），抽象为 **`IMessageChannel`**（平台无关；QQ 只是首个实现，**正向 WS** 已实现，反向 WS 未做） |
+| QQ 通道 | **QQ 官方机器人平台**（v2 API + 官方网关，`qq.driver=official` 为唯一可用值），抽象为 **`IMessageChannel`**（平台无关；`qqbot` 与 `douyin` 两个实现）。<br>NapCat / OneBot 11 已于 **2026-12-12（B6）归档下线**：留档在 tag `archive/napcat-onebot-2026-12` / 分支 `archive/napcat`，取回步骤见 [`docs/99-归档/NapCat-OneBot通道归档.md`](docs/99-归档/NapCat-OneBot通道归档.md)；`qq.driver=napcat` 现在**启动即失败**（不静默回落） |
 | AI | **MEAI（`Microsoft.Extensions.AI`）打底 + 部分自研** —— 自动工具循环用 MEAI 的 `FunctionInvokingChatClient`，OpenAI 兼容端点（DeepSeek）用 `Microsoft.Extensions.AI.OpenAI`；**自研**会话隔离 / 上下文压缩策略 / 工具注册与权限门禁 / `AgentEvent` 事件流。**不引 MAF**（理由见 `docs/07-记忆/决策记录.md`）<br>**接入走 Responses API**（`GetResponsesClient`），**不用 `previous_response_id`**（上下文自管理） |
 | **JSON 库** | **`System.Text.Json`（全项目统一）** —— 契约 DTO、OneBot 事件、LLM 报文、配置一律用它（**与 MEAI 同栈，避免双轨**） |
 | 存储 | SQLite |
@@ -63,7 +63,7 @@
 | 接缝 | 约束 |
 |---|---|
 | **A. 表现层 ↔ 编排层** | 必须走 HTTP/WS，**不得进程内直连**——这是「本机单体」与「服务器分离」共用一套代码的前提 |
-| **B. 平台通道 ↔ 编排层** | 必须经**平台无关的消息通道抽象**，**上层不得直接依赖任何平台类型**（QQ 实现为 `NapCatChannel`，接口是 `IMessageChannel`） |
+| **B. 平台通道 ↔ 编排层** | 必须经**平台无关的消息通道抽象**，**上层不得直接依赖任何平台类型**（QQ 实现为 `QqBotChannel`，接口是 `IMessageChannel`） |
 | **C. 工具执行 → 权限门禁** | 危险操作（执行命令、写/删文件、访问外部服务）**默认仅管理员**；门禁放在**服务端** |
 
 ---

@@ -43,6 +43,12 @@ public sealed class ServiceGraphTests
                 LlmBaseUrl = "https://api.example",
                 LlmModel = "deepseek-chat",
                 HttpAddress = "127.0.0.1:5180",
+                // B6：默认驱动就是 official，所以 qqbot 凭据要给齐（真实部署缺它会拒绝启动）
+                QqBot = new ZipperAIQQ.Channel.QqBot.QqBotOptions
+                {
+                    AppId = "1000000001",
+                    AppSecret = "test-secret",
+                },
             },
             "Data Source=:memory:");
 

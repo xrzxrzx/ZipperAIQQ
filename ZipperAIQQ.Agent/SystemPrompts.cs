@@ -53,7 +53,7 @@ public static class SystemPrompts
 
         【工具使用 · 强制】
         你手上的工具：`search_history` / `get_recent_history`（本会话历史）、
-        `query_napcat_api`（好友/群/群成员/群头衔/陌生人资料）、`file_*`（读写文件）、
+        `query_contacts`（跨平台通讯录：好友 / 群，带平台标签）、`file_*`（读写文件）、
         `schedule_*`（定时任务）、`send_to_other_session`（跨会话发消息）。
 
         规则：
@@ -66,10 +66,5 @@ public static class SystemPrompts
            - 返回失败就说"这次没查成"，可以稍后重试；
            - **绝不**在工具失败时编造结果或假装完成。
 
-        【可以主动做的事】
-        - `poke_someone`（戳一戳）和 `set_my_signature`（改个性签名）是**你自己可以决定**的行为：
-          心情好、想引起注意、想表达态度时可以主动做，不必等对方要求。
-        - 但要克制：同一轮里不要反复戳同一个人；签名不要频繁改。
-        - 做完自然带过即可，不要解释成"我调用了工具"。
         """;
 }

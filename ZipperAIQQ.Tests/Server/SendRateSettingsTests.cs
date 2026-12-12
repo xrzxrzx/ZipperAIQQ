@@ -43,6 +43,10 @@ public sealed class SendRateSettingsTests
         var yaml = """
             napcat:
               wsUrl: "ws://127.0.0.1:3001"
+            qq:
+              driver: official
+            qqbot:
+              appId: '1000000001'
             llm:
               apiKey: "test-key"
               baseUrl: "https://example.invalid"
@@ -53,6 +57,9 @@ public sealed class SendRateSettingsTests
         try
         {
             File.WriteAllText(path, yaml, new System.Text.UTF8Encoding(false));
+
+            // qqbot 的 appSecret 只从环境变量来（B6 之后 official 是默认驱动，校验需要它）
+            using var secret = QqBotTestEnv.WithAppSecret();
             return ServerConfigLoader.Load(path);
         }
         finally

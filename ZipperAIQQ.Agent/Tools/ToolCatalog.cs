@@ -17,14 +17,16 @@ namespace ZipperAIQQ.Agent.Tools;
 /// 它们本来就是所有人都能用的。
 /// </para>
 /// <para>
-/// **平台归属**（决策五 / S3-D 的 D1）：只有真正"某个平台独有"的工具才标（QQ 的
-/// 戳一戳 / 改签名 / NapCat API 查询），其余一律默认 <see cref="ToolPlatform.All"/>。
+/// **平台归属**（决策五 / S3-D 的 D1）：只有真正"某个平台独有"的工具才标（如抖音的
+/// 好友 / 群 / 视频 / 评论区），其余一律默认 <see cref="ToolPlatform.All"/>。
 /// 发消息 / 表情 / 文件 / 定时 / 历史 / 网页搜索都是**平台无关**的 ——
 /// 它们走统一抽象，不该因为换了平台就消失。
 /// </para>
 /// <para>
-/// ⚠️ **<see cref="ToolPlatform.Qq"/> 是 NapCat / OneBot 语义，官方平台 <see cref="ToolPlatform.QqBot"/> 是另一个平台**：
-/// 标了 <c>Qq</c> 的工具在 <c>qqbot</c> 会话里自动不可见（<c>Qq != QqBot</c>），这是**刻意的**，不是漏标。
+/// ⚠️ **<see cref="ToolPlatform.Qq"/> 是已归档的 NapCat / OneBot 语义，官方平台
+/// <see cref="ToolPlatform.QqBot"/> 是另一个平台**：B6（2026-12-12）之后表里**没有任何工具**
+/// 标 <c>Qq</c>（那三个 NapCat 专有工具随通道一起下线）。<c>Qq</c> 这个位保留，是因为
+/// 历史 <c>qq:</c> 会话仍在库里 —— 按平台判可见性时它们还得落到"通用工具可见、平台专用不可见"。
 /// </para>
 /// </remarks>
 public static class ToolCatalog
@@ -49,14 +51,6 @@ public static class ToolCatalog
         Item(SendToOtherSessionTool.ToolName, "跨会话发消息", ToolCapability.SendToOtherSession),
         Item(CrossPlatformTools.ToolName, "跨平台通讯录", ToolCapability.QueryContacts),
 
-        // ── 平台专用：这三样是 OneBot / NapCat 语义，别的平台根本不懂 ──
-        // ⚠️ 只标 Qq、**刻意不标 QqBot**：官方 QQ 机器人平台没有这三个能力
-        //    （B0 实测 §3.5：无好友/群成员列表；官方 API 无戳一戳/改签名/任意 API 调用）。
-        //    这不是漏标 —— 给它们补上 QqBot 会让模型在官方会话里看到一个"调了必失败"的工具，
-        //    然后在用户面前把失败说成成功。要加官方版本，走新增工具，别改这三行的平台位。
-        Item(ContactTools.ToolName, "查询 NapCat API", null, ToolPlatform.Qq),
-        Item(ProfileTools.SetSignatureToolName, "修改个性签名", ToolCapability.WriteProfile, ToolPlatform.Qq),
-        Item(ProfileTools.PokeToolName, "戳一戳", ToolCapability.SendPoke, ToolPlatform.Qq),
         Item(Search.WebSearchTool.SearchToolName, "网页搜索", null),
         Item(Search.WebSearchTool.FetchToolName, "抓取网页", null),
 
@@ -188,8 +182,6 @@ public static class ToolCatalog
         MessageTools.CrossSessionSearchToolName => ToolCapability.CrossSessionHistory,
         MemoryRecallTool.ToolName => ToolCapability.CrossSessionHistory,
         SendToOtherSessionTool.ToolName => ToolCapability.SendToOtherSession,
-        ProfileTools.SetSignatureToolName => ToolCapability.WriteProfile,
-        ProfileTools.PokeToolName => ToolCapability.SendPoke,
         CrossPlatformTools.ToolName => ToolCapability.QueryContacts,
         MediaTools.OcrToolName => ToolCapability.MediaRead,
         MediaTools.TtsToolName => ToolCapability.MediaSpeak,

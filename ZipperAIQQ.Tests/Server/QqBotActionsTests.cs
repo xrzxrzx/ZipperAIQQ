@@ -63,15 +63,18 @@ public sealed class QqBotActionsTests
     }
 
     [Fact]
-    public async Task Status_reports_unavailable_channel_when_official_driver_is_off()
+    public async Task Status_reports_unavailable_channel_when_it_is_not_registered()
     {
+        // B6 之后"官方驱动未启用"这种状态已经不存在（napcat 会启动失败），
+        // 但"通道没注册"这条降级路径仍在代码里 —— 三态里的第一态：
+        // available=false → 客户端提示"还没接入"，与"已接入但断线"是两句不同的话。
         var h = new Harness();
         var json = await RunAsync(
-            h.NewStatus(channelConnected: false, official: false, withChannel: false),
+            h.NewStatus(channelConnected: false, withChannel: false),
             "{}");
 
-        // "没接入"与"断线"是两件事：official=false + available=false，客户端提示完全不同
-        Assert.False(json.GetProperty("official").GetBoolean());
+        // 驱动恒为 official（B6），差别只在"有没有通道实例"
+        Assert.True(json.GetProperty("official").GetBoolean());
         Assert.False(json.GetProperty("available").GetBoolean());
         Assert.False(json.GetProperty("connected").GetBoolean());
         Assert.Equal(JsonValueKind.Null, json.GetProperty("pendingClaim").ValueKind);
@@ -260,7 +263,7 @@ public sealed class QqBotActionsTests
         }
 
         public GetQqBotStatusAction NewStatus(
-            bool channelConnected, bool official = true, bool withChannel = true)
+            bool channelConnected, bool withChannel = true)
         {
             var options = new ServerOptions
             {
@@ -269,9 +272,7 @@ public sealed class QqBotActionsTests
                 LlmApiKey = "test",
                 LlmBaseUrl = "https://api.example",
                 LlmModel = "deepseek-chat",
-                QqDriver = official
-                    ? ZipperAIQQ.Channel.QqBot.QqDriver.Official
-                    : ZipperAIQQ.Channel.QqBot.QqDriver.NapCat,
+                // B6：官方通道是唯一实现（读的是默认值，不写死 —— 默认错了这里也会红）
                 QqBot = new ZipperAIQQ.Channel.QqBot.QqBotOptions
                 {
                     AppId = "10201234567",

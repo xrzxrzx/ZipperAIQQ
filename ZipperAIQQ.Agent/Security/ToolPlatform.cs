@@ -19,10 +19,15 @@ public enum ToolPlatform
     /// <summary>不属于任何平台（等价于"哪儿都不能用"，正常不该出现）。</summary>
     None = 0,
 
-    /// <summary>QQ 的 **NapCat / OneBot 11 语义**（<c>qq</c>）。</summary>
+    /// <summary>QQ 的 **NapCat / OneBot 11 语义**（<c>qq</c>）—— **已归档**（B6 2026-12-12）。</summary>
     /// <remarks>
     /// ⚠️ 这里说的是**协议语义**，不是"QQ 这个 App"：NapCat 才给得出戳一戳 / 改签名 / 任意 API 调用。
-    /// 官方 QQ 机器人平台是另一个标识（<see cref="QqBot"/>），过渡期两者并存。
+    /// 官方 QQ 机器人平台是另一个标识（<see cref="QqBot"/>），B6 之后**只剩它**。
+    /// <para>
+    /// 这个位**必须保留**：库里还有 <c>qq:p…</c> / <c>qq:g…</c> 的历史会话，按平台判可见性 /
+    /// 显示名 / 权限时它还得解析得出（NapCat-OneBot通道归档.md §四 第 2 条：取回归档代码时要指回这里）。
+    /// 但**没有任何工具**声明它了。
+    /// </para>
     /// </remarks>
     Qq = 1 << 0,
 
@@ -32,8 +37,8 @@ public enum ToolPlatform
     /// <summary>QQ **官方机器人平台**（<c>qqbot</c>，openid 身份）。</summary>
     /// <remarks>
     /// 与 <see cref="Qq"/> 是**两个平台、不是同一个平台的两个名字**：官方平台没有好友列表 / 群成员列表、
-    /// 没有戳一戳 / 改签名 / NapCat API（B0 实测 §3.5），所以 <see cref="Qq"/> 专有工具在它上面必须自动消失。
-    /// 过渡期 NapCat 与官方通道并存，两个标识都要能解析。
+    /// 没有戳一戳 / 改签名 / 任意 API 调用（B0 实测 §3.5），所以 <see cref="Qq"/> 专有工具在它上面必须自动消失。
+    /// B6 之后它是**唯一在跑的 QQ 平台**。
     /// </remarks>
     QqBot = 1 << 2,
 
@@ -125,9 +130,10 @@ public static class ToolPlatforms
     /// </summary>
     /// <remarks>
     /// <para>
-    /// 口径：<c>qq</c>（NapCat）与 <c>qqbot</c>（官方）**对用户都是「QQ」**，
+    /// 口径：<c>qq</c>（已归档的 NapCat）与 <c>qqbot</c>（官方）**对用户都是「QQ」**，
     /// 官方平台多一层括号注记 —— 两者的账号 id 完全不同（QQ 号 vs 32 位 openid），
     /// 模型若把两者当成同一个"QQ 号"就会说错话，所以留一个可区分的写法。
+    /// 文案对 <c>qq</c> **一个字都不改**：历史会话标题还在用它。
     /// </para>
     /// <para>
     /// 未登记平台原样返回（保持可读，不硬编造）；空值给「未知平台」。

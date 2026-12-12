@@ -9,7 +9,7 @@ namespace ZipperAIQQ.Transport.Client;
 /// </summary>
 /// <remarks>
 /// <para>
-/// 只负责「连上 + 收发 + 关闭」，**不做自动重连** —— 重连策略属于上层通道（NapCatChannel）的职责，
+/// 只负责「连上 + 收发 + 关闭」，**不做自动重连** —— 重连策略属于上层通道（今天的 <c>QqBotChannel</c>）的职责，
 /// 因为它还涉及「重连后要不要重新同步状态」，那是业务语义，不是传输层该管的。
 /// </para>
 /// <para>

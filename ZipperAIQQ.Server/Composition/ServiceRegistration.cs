@@ -11,10 +11,7 @@ using ZipperAIQQ.Agent.Media;
 using ZipperAIQQ.Agent.Search;
 using ZipperAIQQ.Agent.Tools;
 using ZipperAIQQ.Channel;
-using ZipperAIQQ.Channel.Apis;
-using ZipperAIQQ.Channel.Audio;
 using ZipperAIQQ.Channel.Filtering;
-using ZipperAIQQ.Channel.NapCat;
 using ZipperAIQQ.Channel.Throttling;
 using ZipperAIQQ.Core.Events;
 using ZipperAIQQ.Mail;
@@ -127,26 +124,19 @@ public static partial class ServiceRegistration
         services.AddSingleton<IApiAction, ClearPersonaAction>();
         services.AddSingleton<IApiAction, GetOwnerAction>();
         services.AddSingleton<IApiAction, SetOwnerAction>();
-        services.AddSingleton<IApiAction, ProbeNapcatAction>();
         services.AddSingleton<IApiAction, GetAccessAction>();
         services.AddSingleton<IApiAction, SetAccessAction>();
 
-        // ── #28：工具 / 命令 / NapCat API 的策略目录与开关 ──
+        // ── #28：工具 / 命令的策略目录与开关 ──
+        // 第三类（平台 API / OneBot action 白名单）随 NapCat 一起下线（B6）：
+        // <c>PolicyCategory.ChannelApi</c> 这个枚举值保留，只为读得懂库里既有的策略行，
+        // 已经没有任何项会产出它。
         services.AddSingleton<IExecutionPolicy>(sp =>
         {
             var items = new List<PolicyItem>(ToolCatalog.All);
 
             items.AddRange(CommandCatalog.All.Select(c =>
                 new PolicyItem(PolicyCategory.Command, c.Name, c.Label, c.MinRole)));
-
-            items.AddRange(ChannelApiCatalog.All
-                .Where(a => a.ShowInCatalog)
-                .Select(a =>
-                    new PolicyItem(
-                        PolicyCategory.ChannelApi,
-                        a.Action,
-                        a.Label,
-                        a.IsWrite ? Role.Admin : Role.Normal)));
 
             return new ExecutionPolicy(
                 sp.GetRequiredService<IRuntimeSettingsStore>(),
@@ -176,7 +166,7 @@ public static partial class ServiceRegistration
         // B3：QQ 官方平台的身份（openid 主人认领状态机 + 手工放行清单）。
         // 官方平台没有好友 / 群列表 / 群成员列表（B0 §3.5 实测 400/404），
         // 所以「主人是谁」「哪些群放行」只能靠"首次认领 + 客户端口令确认"与"点选清单"。
-        // 无条件注册：NapCat 期间它一次也不会被触发（认领钩子只认 qqbot 的私聊）。
+        // 无条件注册（认领钩子只认 qqbot 的私聊；B6 之后 qqbot 是唯一的 QQ 通道）。
         services.AddSingleton<Identity.QqBotOwnerBinding>();
         services.AddSingleton<IApiAction, GetQqBotStatusAction>();
         services.AddSingleton<IApiAction, BindQqBotOwnerAction>();

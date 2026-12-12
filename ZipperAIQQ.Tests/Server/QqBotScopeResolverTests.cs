@@ -11,13 +11,16 @@ using ZipperAIQQ.Storage.Settings;
 namespace ZipperAIQQ.Tests.Server;
 
 /// <summary>
-/// 主人放行范围的两条路径（B3）：<c>qqbot</c> 读**手工放行清单**，<c>qq</c> 仍扫群成员。
+/// 主人放行范围的两条路径（B3 / B6）：<c>qqbot</c> 读**手工放行清单**，其余平台（抖音）扫群成员。
 /// </summary>
 /// <remarks>
 /// <para>
-/// 这一组用例守的是两件事：新平台按清单放行（⑤），以及**旧平台行为一个字都没变**（⑥ 回归）。
-/// 第六条尤其重要：NapCat 的回切能力全靠它 —— 顺手把 qq 的扫描改成读清单，
-/// 用户切回去就会发现"主人在群里收不到消息"，而且没有任何报错。
+/// 这一组用例守的是三件事：新平台按清单放行（⑤）、扫群那条路仍然只按"主人在不在群里"算（⑥ 回归）、
+/// 以及 <c>qq</c>（NapCat）**已归档、不再参与遍历**（B6）。
+/// </para>
+/// <para>
+/// 扫群那条路原本是 NapCat 的默认路径，NapCat 下线后它只服务抖音 —— 所以这里的"扫群"用例
+/// 换成抖音平台（断言口径一个字没改），而 qq 平台另有用例钉住"根本不去碰"。
 /// </para>
 /// <para>
 /// <c>qqbot</c> 的假目录故意**照抄真实实现的脾气**（好友 / 群 / 群成员一律
@@ -165,45 +168,72 @@ public sealed class QqBotScopeResolverTests
     }
 
     [Fact]
-    public async Task Napcat_path_is_unchanged_and_platforms_do_not_pollute_each_other()
+    public async Task Scan_path_is_unchanged_and_platforms_do_not_pollute_each_other()
     {
         var settings = new MemorySettings();
 
-        // 两个平台各有自己的主人：qq 是 QQ 号，qqbot 是 openid
-        await settings.SetAsync(AccessKeys.Owner(AccessKeys.DefaultPlatform), "10001");
+        // 两个平台各有自己的主人：抖音是抖音 uid，qqbot 是 openid
+        await settings.SetAsync(AccessKeys.Owner(AccessKeys.DouyinPlatform), "10001");
         await settings.SetAsync(AccessKeys.Owner(QqBotOwnerBinding.Platform), OwnerOpenId);
         await settings.SetAsync(AccessKeys.ScopeGroups(QqBotOwnerBinding.Platform), GroupA);
 
-        // 黑名单配上：qq 侧的老用例正是"主人在 g10 但那群被拉黑了"，这里原样保留
+        // 黑名单配上：抖音侧的老用例正是"主人在 g10 但那群被拉黑了"，这里原样保留
         var filter = new ChatFilter(
-            new ChatFilterOptions { Blacklist = ["qq:g10"] },
-            AccessKeys.DefaultPlatform);
+            new ChatFilterOptions { Blacklist = [$"{AccessKeys.DouyinPlatform}:g10"] },
+            AccessKeys.DouyinPlatform);
         var registry = new ContactDirectoryRegistry(new Dictionary<string, IContactDirectory>
         {
-            [AccessKeys.DefaultPlatform] = new NapCatDirectory(),
+            [AccessKeys.DouyinPlatform] = new ScanDirectory(),
             [QqBotOwnerBinding.Platform] = new QqBotDirectory(),
         });
 
         var resolver = new OwnerScopeResolver(settings, registry, filter, Logger);
         await resolver.RefreshAsync();
 
-        var qqAllow = filter.AlwaysAllow(AccessKeys.DefaultPlatform);
+        var scanAllow = filter.AlwaysAllow(AccessKeys.DouyinPlatform);
 
-        // ⑥ 回归：qq 仍然是"扫群列表 + 群成员"，主人在 g11 不在 g10
-        Assert.Contains("qq:p10001", qqAllow);
-        Assert.Contains("qq:g11", qqAllow);
-        Assert.DoesNotContain("qq:g10", qqAllow);
+        // ⑥ 回归：扫群那条路仍然是"群列表 + 群成员"，主人在 g11 不在 g10
+        Assert.Contains($"{AccessKeys.DouyinPlatform}:p10001", scanAllow);
+        Assert.Contains($"{AccessKeys.DouyinPlatform}:g11", scanAllow);
+        Assert.DoesNotContain($"{AccessKeys.DouyinPlatform}:g10", scanAllow);
 
-        // 两个平台互不污染：qq 的放行集合里没有半个 qqbot 会话，反之亦然
-        Assert.DoesNotContain(qqAllow, session => session.StartsWith("qqbot:", StringComparison.Ordinal));
+        // 两个平台互不污染：一个平台的放行集合里没有半个另一个平台的会话
+        Assert.DoesNotContain(scanAllow, session => session.StartsWith("qqbot:", StringComparison.Ordinal));
 
         var qqBotAllow = filter.AlwaysAllow(QqBotOwnerBinding.Platform);
-        Assert.DoesNotContain(qqBotAllow, session => session.StartsWith("qq:", StringComparison.Ordinal));
+        Assert.DoesNotContain(qqBotAllow, session => session.StartsWith(AccessKeys.DouyinPlatform + ":", StringComparison.Ordinal));
         Assert.Contains($"qqbot:g{GroupA}", qqBotAllow);
 
-        // 过滤器本身也按平台判定（qq 的名单不会替 qqbot 做决定）
-        Assert.True(filter.IsAllowed(Group("qq", "11")));
-        Assert.False(filter.IsAllowed(Group("qq", "10")));
+        // 过滤器本身也按平台判定（抖音的名单不会替 qqbot 做决定）
+        Assert.True(filter.IsAllowed(Group(AccessKeys.DouyinPlatform, "11")));
+        Assert.False(filter.IsAllowed(Group(AccessKeys.DouyinPlatform, "10")));
+    }
+
+    /// <summary>
+    /// <c>qq</c>（NapCat）已归档（B6）：目录表里就算有它也**不遍历**，一条放行都不给它算。
+    /// </summary>
+    /// <remarks>
+    /// 反例是最容易踩的那一种：历史部署的库里还留着 <c>access.qq.owner</c>，
+    /// 若解析器照旧遍历，每轮都会对着一个不存在的通道抛 <c>ChannelUnavailable</c> →
+    /// 整轮刷新停进 60 秒重试分支（10 分钟节奏的日志再也轮不到，且刷 Warning）。
+    /// </remarks>
+    [Fact]
+    public async Task Retired_qq_platform_is_skipped_even_if_its_directory_is_mounted()
+    {
+        var settings = new MemorySettings();
+        await settings.SetAsync(AccessKeys.Owner(AccessKeys.DefaultPlatform), "10001");
+
+        var filter = new ChatFilter();
+        var registry = new ContactDirectoryRegistry(new Dictionary<string, IContactDirectory>
+        {
+            [AccessKeys.DefaultPlatform] = new ScanDirectory(),
+        });
+
+        var resolver = new OwnerScopeResolver(settings, registry, filter, Logger);
+        await resolver.RefreshAsync();
+
+        Assert.Empty(filter.AlwaysAllow(AccessKeys.DefaultPlatform));
+        Assert.Empty(resolver.Current);
     }
 
     // ─────────────────────────── 帮手 ───────────────────────────
@@ -275,8 +305,8 @@ public sealed class QqBotScopeResolverTests
             Task.FromResult<JsonNode?>(null);
     }
 
-    /// <summary>NapCat 侧的目录：两个群，主人在 g11、不在 g10。</summary>
-    private sealed class NapCatDirectory : IContactDirectory
+    /// <summary>扫群路径的目录：两个群，主人在 g11、不在 g10（NapCat 归档后这条只服务抖音）。</summary>
+    private sealed class ScanDirectory : IContactDirectory
     {
         public Task<IReadOnlyList<ContactInfo>> GetFriendsAsync(CancellationToken ct = default) =>
             Task.FromResult<IReadOnlyList<ContactInfo>>([new ContactInfo("10001", "主人", null)]);

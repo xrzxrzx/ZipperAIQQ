@@ -11,10 +11,7 @@ using ZipperAIQQ.Agent.Media;
 using ZipperAIQQ.Agent.Search;
 using ZipperAIQQ.Agent.Tools;
 using ZipperAIQQ.Channel;
-using ZipperAIQQ.Channel.Apis;
-using ZipperAIQQ.Channel.Audio;
 using ZipperAIQQ.Channel.Filtering;
-using ZipperAIQQ.Channel.NapCat;
 using ZipperAIQQ.Channel.Throttling;
 using ZipperAIQQ.Core.Events;
 using ZipperAIQQ.Mail;
@@ -84,7 +81,7 @@ public static partial class ServiceRegistration
             },
             sp.GetRequiredService<ILogger>()));
         // 源**不**注册成 HostedService（实施微调 M12）：由 MailPipeline 在 ExecuteAsync 里
-        // StartAsync / StopAsync，与 MessageRouter 启动 NapCatChannel 完全同构 —— 生命周期只有一处。
+        // StartAsync / StopAsync，与 MessageRouter 启动平台通道完全同构 —— 生命周期只有一处。
         // 邮件策略参数进容器：action 与两个服务都直接注入 MailOptions，不引 IOptions<T>。
         services.AddSingleton(options.Mail);
 

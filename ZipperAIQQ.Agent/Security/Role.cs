@@ -70,13 +70,18 @@ public enum ToolCapability
     /// </remarks>
     QueryContacts,
 
-    /// <summary>改自己的资料（个性签名等）。</summary>
-    /// <remarks>写的是**自己的账号**，对外可见，但影响面限于"我这个人看起来什么样"。</remarks>
+    /// <summary>改自己的资料（个性签名等）。**legacy**：B6 之后没有任何工具使用它。</summary>
+    /// <remarks>
+    /// 写的是**自己的账号**，对外可见，但影响面限于"我这个人看起来什么样"。
+    /// 唯一的使用者（<c>set_my_signature</c>）随 NapCat 归档下线；能力码与门禁默认值保留，
+    /// 一为读得懂库里既有的策略/审计行，二为归档代码取回后不必重新设计权限档位。
+    /// </remarks>
     WriteProfile,
 
-    /// <summary>戳一戳别人。</summary>
+    /// <summary>戳一戳别人。**legacy**：B6 之后没有任何工具使用它。</summary>
     /// <remarks>
     /// 影响**别人**：会在他那边弹提示。滥用就是骚扰，所以比改签名更严（同样硬底线管理员）。
+    /// 唯一的使用者（<c>poke_someone</c>）随 NapCat 归档下线；保留理由同 <see cref="WriteProfile"/>。
     /// </remarks>
     SendPoke,
 

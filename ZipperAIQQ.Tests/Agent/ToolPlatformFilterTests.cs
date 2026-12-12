@@ -13,9 +13,11 @@ namespace ZipperAIQQ.Tests.Agent;
 public sealed class ToolPlatformFilterTests
 {
     [Fact]
-    public void ToolCatalog_PlatformsOf_PokeIsQqOnly()
+    public void ToolCatalog_PlatformsOf_DouyinToolIsDouyinOnly()
     {
-        Assert.Equal(ToolPlatform.Qq, ToolCatalog.PlatformsOf(ProfileTools.PokeToolName));
+        // B6 之后表里已经没有任何"只属 qq"的工具（NapCat 的三个随通道下线），
+        // 所以平台专用的样例改用抖音侧的 —— 它同样是"别的平台根本不懂"的那一类。
+        Assert.Equal(ToolPlatform.Douyin, ToolCatalog.PlatformsOf(DouyinTools.FriendsToolName));
         Assert.Equal(ToolPlatform.All, ToolCatalog.PlatformsOf(SendMessageTool.ToolName));
     }
 
@@ -27,18 +29,21 @@ public sealed class ToolPlatformFilterTests
     }
 
     [Fact]
-    public void ToolCatalog_IsAvailableOn_QqTool_HiddenOnDouyin()
+    public void ToolCatalog_IsAvailableOn_DouyinTool_HiddenOnQqBot()
     {
-        Assert.False(ToolCatalog.IsAvailableOn(ProfileTools.PokeToolName, ToolPlatforms.DouyinId));
-        Assert.True(ToolCatalog.IsAvailableOn(ProfileTools.PokeToolName, ToolPlatforms.QqId));
+        Assert.True(ToolCatalog.IsAvailableOn(DouyinTools.FriendsToolName, ToolPlatforms.DouyinId));
+        Assert.False(ToolCatalog.IsAvailableOn(DouyinTools.FriendsToolName, ToolPlatforms.QqBotId));
+
+        // 已归档的 qq 平台同理：没有通道就没有这个工具
+        Assert.False(ToolCatalog.IsAvailableOn(DouyinTools.FriendsToolName, ToolPlatforms.QqId));
     }
 
     [Fact]
     public void ToolCatalog_IsAvailableOn_UnknownPlatform_HidesPlatformTools()
     {
         // 未知平台（将来的 telegram…）：平台专用工具一律不给，通用工具照给
-        Assert.False(ToolCatalog.IsAvailableOn(ContactTools.ToolName, "telegram"));
-        Assert.False(ToolCatalog.IsAvailableOn(ProfileTools.SetSignatureToolName, "telegram"));
+        Assert.False(ToolCatalog.IsAvailableOn(DouyinTools.GroupsToolName, "telegram"));
+        Assert.False(ToolCatalog.IsAvailableOn(VideoTools.VideoToolName, "telegram"));
         Assert.True(ToolCatalog.IsAvailableOn(SendMessageTool.ToolName, "telegram"));
     }
 

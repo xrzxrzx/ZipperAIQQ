@@ -144,7 +144,7 @@ public static class QqBotEventMapper
     {
         var author = d["author"] as JsonObject;
 
-        // 自激过滤（口径同 NapCatChannel）：平台实测不推机器人自己的消息，
+        // 自激过滤（口径同已归档的 OneBot 通道）：平台实测不推机器人自己的消息，
         // 但"不推"是观察不是契约，所以仍然按字段判一次。
         if (author is not null && QqBotJson.ReadBool(author, "bot"))
         {

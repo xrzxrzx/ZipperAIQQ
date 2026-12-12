@@ -39,9 +39,14 @@ public interface IOwnerScope
 /// 成功后 10 分钟刷新一次，失败 60 秒后重试。
 /// </para>
 /// <para>
-/// <b>平台差异（B3）</b>：<c>qq</c>（NapCat）仍是"扫群列表 + 群成员"；<c>qqbot</c>（官方平台）
-/// 没有群列表也没有群成员列表（实测 400 / 404，B0 §3.5），所以改读**手工放行清单**
-/// <c>access.qqbot.scopeGroups</c>。两条路径都遵守同一条底线：**算不出来就只放行主人私聊**。
+/// <b>平台差异（B3）</b>：<c>qqbot</c>（官方平台）没有群列表也没有群成员列表
+/// （实测 400 / 404，B0 §3.5），所以读**手工放行清单** <c>access.qqbot.scopeGroups</c>；
+/// 其余平台（今天的抖音）仍是"扫群列表 + 群成员"。两条路径都遵守同一条底线：
+/// **算不出来就只放行主人私聊**。
+/// </para>
+/// <para>
+/// <b>B6（2026-12-12）</b>：NapCat 下线后 <c>qq</c> 平台**不再参与遍历** ——
+/// 它既没有通道也没有目录，历史 <c>qq:</c> 会话只读。见 <see cref="IsRetiredPlatform"/>。
 /// </para>
 /// </remarks>
 public sealed class OwnerScopeResolver : BackgroundService, IOwnerScope
@@ -94,6 +99,15 @@ public sealed class OwnerScopeResolver : BackgroundService, IOwnerScope
                 continue;
             }
 
+            // qq（NapCat）已归档（B6）：即便有人手工把它的目录塞进注册表也不遍历 ——
+            // 那条"扫群列表 + 群成员"的路只会对着一个不存在的通道抛 ChannelUnavailable，
+            // 把整轮刷新拖进 60 秒重试分支。历史 qq: 会话保持只读，放行范围不再为它计算。
+            if (IsRetiredPlatform(platform))
+            {
+                _logger.Debug("主人放行范围：跳过已归档平台 {Platform}（NapCat / OneBot 已下线）", platform);
+                continue;
+            }
+
             string? owner;
             try
             {
@@ -126,8 +140,8 @@ public sealed class OwnerScopeResolver : BackgroundService, IOwnerScope
                 }
 
                 // 两条路径的差别只有"主人的群从哪来"：
-                //  · qq（NapCat）→ 扫群列表 + 群成员（原行为，一个字没改）
                 //  · qqbot（官方）→ 读手工放行清单（平台根本没给群成员接口）
+                //  · 其余平台（抖音）→ 扫群列表 + 群成员
                 bool scopeResolved;
                 if (UsesManualAllowList(platform))
                 {
@@ -162,7 +176,7 @@ public sealed class OwnerScopeResolver : BackgroundService, IOwnerScope
                 // ⚠️ 逐平台失败必须汇进 allResolved（2026-12-12 复检抓到的回归）：
                 // 上一版重写这段时漏了这一句，`scopeResolved` 于是成了"赋了值没人读"的死变量 ——
                 // 后果是某平台解析失败时 `_groupsResolved` 仍是 true，重试节拍从 60 秒退化成 10 分钟
-                // （启动时 NapCat 还没连上 → 主人的群身份最长错 10 分钟，且一条日志都不报）。
+                // （启动时通道还没连上 → 主人的群身份最长错 10 分钟，且一条日志都不报）。
                 // 两条路径都要汇，所以放在分支外。
                 if (!scopeResolved)
                 {
@@ -189,6 +203,16 @@ public sealed class OwnerScopeResolver : BackgroundService, IOwnerScope
     /// </remarks>
     private static bool UsesManualAllowList(string platform) =>
         string.Equals(platform, AccessKeys.QqBotPlatform, StringComparison.OrdinalIgnoreCase);
+
+    /// <summary>
+    /// 这个平台是否**已归档、不再参与遍历**（今天只有 <c>qq</c>：NapCat / OneBot 已下线，B6）。
+    /// </summary>
+    /// <remarks>
+    /// 引 <see cref="AccessKeys.DefaultPlatform"/> 而不是写字面量：那是"旧键归属的平台"，
+    /// 正是这里要跳过的那个。历史会话与旧键仍可读，只是不再为它算放行范围。
+    /// </remarks>
+    private static bool IsRetiredPlatform(string platform) =>
+        string.Equals(platform, AccessKeys.DefaultPlatform, StringComparison.OrdinalIgnoreCase);
 
     /// <summary>
     /// 读 <c>access.{platform}.scopeGroups</c> 并折成会话 ID（<c>qqbot:g&lt;openid&gt;</c>）。
@@ -218,7 +242,7 @@ public sealed class OwnerScopeResolver : BackgroundService, IOwnerScope
             {
                 ct.ThrowIfCancellationRequested();
 
-                // 黑名单优先：清单里被显式拉黑的群不进「主人放行」（与 qq 那条路径同一口径）
+                // 黑名单优先：清单里被显式拉黑的群不进「主人放行」（与扫群那条路径同一口径）
                 var groupSession = $"{platform}:g{groupOpenId}";
                 if (!isBlacklisted(groupSession))
                 {
@@ -247,8 +271,12 @@ public sealed class OwnerScopeResolver : BackgroundService, IOwnerScope
     }
 
     /// <summary>
-    /// NapCat 路径：扫群列表 + 群成员，找出主人所在的群（**行为与 B3 之前完全一致**）。
+    /// 扫群路径（今天由**抖音**使用）：扫群列表 + 群成员，找出主人所在的群。
     /// </summary>
+    /// <remarks>
+    /// 这条实现原本是 NapCat（<c>qq</c>）的默认路径，B6 之后 NapCat 已归档、不再进目录表，
+    /// 于是它只服务"平台给了群列表 / 群成员列表"的通道（今天的抖音 sidecar）。
+    /// </remarks>
     /// <returns><c>true</c> = 扫描完成；<c>false</c> = 中途失败，本轮只保证主人私聊。</returns>
     private async Task<bool> AddOwnerGroupsByMembershipAsync(
         Channel.IContactDirectory directory,

@@ -117,8 +117,8 @@ public sealed class ExternalCommandHandler
             return;
         }
 
-        // 目标平台按**驱动**走（B4 要求 4）：官方驱动下"没写平台前缀"这种老写法该落到 qqbot，
-        // 而不是继续落到 NapCat 的 qq（那个号在有官方通道的部署里可能压根不在线）。
+        // 目标平台按**驱动**走（B4 要求 4，B6 之后驱动恒为 official）："没写平台前缀"这种老写法
+        // 落到 qqbot，而不是旧 NapCat 的 qq（那个通道已经下线，写了也发不出去）。
         // 前缀本身是白名单（qq / qqbot / douyin 都认），所以 `qqbot:p<openid>` 一直可用 ——
         // 这里改的只是**默认值**与报错文案，不让使用者靠猜。
         if (!SessionRefParser.TryParse(sessionId, DefaultPlatform, out var chat, out var sessionError))
@@ -170,7 +170,8 @@ public sealed class ExternalCommandHandler
     }
 
     /// <summary>
-    /// 解析会话时用的**默认平台**：<c>qq.driver=official → qqbot</c>，其余 <c>_channel.Platform</c>。
+    /// 解析会话时用的**默认平台**：<c>qq.driver=official → qqbot</c>（B6 之后的唯一路径），
+    /// 归档驱动 <c>napcat</c> 下回落到通道自己的平台（取回归档代码时才可能发生）。
     /// </summary>
     /// <remarks>
     /// 只影响"前缀不在白名单里"或调用方没写前缀的那一小撮输入；常见前缀（qq / qqbot / douyin）

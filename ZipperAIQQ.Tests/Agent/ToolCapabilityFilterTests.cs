@@ -15,7 +15,7 @@ namespace ZipperAIQQ.Tests.Agent;
 /// </remarks>
 public sealed class ToolCapabilityFilterTests
 {
-    /// <summary>NapCat 的声明（<c>NapCatChannel.Capabilities</c>）。</summary>
+    /// <summary>NapCat 当时的声明（<c>NapCatChannel.Capabilities</c>，通道已归档；这里只当一个"能力很全"的样例）。</summary>
     private const ChannelCapabilities NapCat = ChannelCapabilities.Standard | ChannelCapabilities.Face;
 
     /// <summary>
@@ -68,11 +68,11 @@ public sealed class ToolCapabilityFilterTests
     public void Platform_filter_still_wins_over_capabilities()
     {
         // 两层判定是"与"：平台位不放行时，能力再全也不可见
-        Assert.False(ToolCatalog.IsAvailableOn(ProfileTools.PokeToolName, ToolPlatforms.QqBotId, NapCat));
-        Assert.False(ToolCatalog.IsAvailableOn(ProfileTools.PokeToolName, ToolPlatforms.DouyinId, NapCat));
+        Assert.False(ToolCatalog.IsAvailableOn(DouyinTools.FriendsToolName, ToolPlatforms.QqBotId, NapCat));
+        Assert.False(ToolCatalog.IsAvailableOn(DouyinTools.FriendsToolName, ToolPlatforms.QqId, NapCat));
 
         // 平台位放行 + 无能力要求 → 可见
-        Assert.True(ToolCatalog.IsAvailableOn(ProfileTools.PokeToolName, ToolPlatforms.QqId, NapCat));
+        Assert.True(ToolCatalog.IsAvailableOn(DouyinTools.FriendsToolName, ToolPlatforms.DouyinId, NapCat));
     }
 
     [Fact]

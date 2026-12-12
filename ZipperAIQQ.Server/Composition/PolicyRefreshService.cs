@@ -5,7 +5,7 @@ using ZipperAIQQ.Agent.Security;
 namespace ZipperAIQQ.Server.Composition;
 
 /// <summary>
-/// 定期刷新执行策略快照（工具 / 命令 / NapCat API 的开关与角色）。
+/// 定期刷新执行策略快照（工具 / 命令的开关与角色）。
 /// </summary>
 /// <remarks>
 /// 写策略时已经会 <c>ReloadAsync</c>；这个定时刷新只是兜底 ——

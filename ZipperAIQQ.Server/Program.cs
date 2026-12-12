@@ -278,7 +278,10 @@ static async Task LogStartupSummaryAsync(
     var faces = services.GetRequiredService<FaceCatalog>();
     var mode = options.Whitelist.Count > 0 ? "Whitelist" : "Blacklist（空=全放行）";
 
-    Log.Information("通道={Ws} 模型={Model}", options.NapCatWebSocketUrl, options.LlmModel);
+    // B6：NapCat 下线后不再有"通道地址"这回事 —— 打的是**驱动与平台**（官方通道的网关地址要
+    // 靠 /gateway/bot 现取，不是配置项）。日志口径与 /status 的 platforms 一致：qqbot + douyin。
+    Log.Information("QQ 通道=qq.driver:{Driver}（平台 {Platform}）模型={Model}",
+        options.QqDriver, ZipperAIQQ.Channel.QqBot.QqBotChannel.PlatformName, options.LlmModel);
     Log.Information("数据库={Db}", databasePath);
     Log.Information("过滤={Mode}（{Count} 条）", mode, options.Whitelist.Count);
     Log.Information("发送限速={Interval} ms，连发 {Max} 条后冷却 {Cooldown} ms",

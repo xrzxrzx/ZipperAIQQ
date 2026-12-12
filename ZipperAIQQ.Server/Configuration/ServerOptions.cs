@@ -19,12 +19,26 @@ namespace ZipperAIQQ.Server.Configuration;
 public sealed record ServerOptions
 {
     // ── 通道 ──
+
+    /// <summary>
+    /// NapCat（OneBot 11）正向 WS 地址 —— **legacy，已无消费者**（B6 下线 NapCat）。
+    /// </summary>
+    /// <remarks>
+    /// 字段保留的唯一理由：旧 <c>server.yaml</c> 里还有 <c>napcat.wsUrl</c>，删了字段会让整份配置
+    /// 解析报错。<c>ServerConfigLoader</c> 照旧读入，只是**再没有人消费它**，也不再是必需项。
+    /// 想复活 NapCat 见 <c>docs/99-归档/NapCat-OneBot通道归档.md</c> §四。
+    /// </remarks>
     public required string NapCatWebSocketUrl { get; init; }
+
+    /// <summary>NapCat 的 access token —— **legacy，已无消费者**（同 <see cref="NapCatWebSocketUrl"/>）。</summary>
     public string? NapCatAccessToken { get; init; }
+
     public IReadOnlyList<string> Whitelist { get; init; } = [];
 
     /// <summary>
-    /// 语音转写开关（默认开）：走 NapCat 自带的 <c>fetch_ptt_text</c>，不接本地模型（Q5 定稿）。
+    /// 语音转写开关（默认开）。**NapCat 下线后没有生产实现**：官方平台不提供语音转文字，
+    /// 这条链（<c>fetch_ptt_text</c> 优先 + 外部 ASR 回退）随归档一并停用。
+    /// 开关与超时字段保留，供归档代码取回时直接复用。
     /// </summary>
     public bool SttEnabled { get; init; } = true;
 
@@ -202,19 +216,20 @@ public sealed record ServerOptions
     // ── QQ 平台驱动（B1：官方通道底座）──
 
     /// <summary>
-    /// 谁接管 QQ 收发：<c>napcat</c>（默认）| <c>official</c>。
+    /// 谁接管 QQ 收发：<c>official</c>（默认，也是**唯一可用值**）| <c>napcat</c>（已归档，配了就启动失败）。
     /// </summary>
     /// <remarks>
     /// <para>
-    /// B1 交付的是官方通道**底座**，默认仍由 NapCat 跑真实流量（迁移方案 G-8 / A-6）：
-    /// 切回 NapCat 是唯一需要的回滚动作，所以这个键必须存在且默认 <c>napcat</c>。
+    /// B6（2026-12-12）下线 NapCat 之后，官方通道是唯一实现。这个键**保留**是为了让
+    /// 还写着 <c>napcat</c> 的旧部署得到一句明确的错误，而不是被静默换一条链路
+    /// （见 <see cref="ValidateRequired"/>）。
     /// </para>
     /// <para>
-    /// 取值不合法（拼错 / 空）一律按 <c>napcat</c> 处理，**不拒绝启动** ——
+    /// 取值不合法（拼错 / 空）一律按 <c>official</c> 处理，**不拒绝启动** ——
     /// 一个拼写错误不该让整个服务起不来（与 <c>douyin.driver</c> 的口径一致）。
     /// </para>
     /// </remarks>
-    public string QqDriver { get; init; } = ZipperAIQQ.Channel.QqBot.QqDriver.NapCat;
+    public string QqDriver { get; init; } = ZipperAIQQ.Channel.QqBot.QqDriver.Official;
 
     /// <summary>
     /// QQ 官方机器人参数（<c>qqbot</c> 节）。
@@ -244,7 +259,6 @@ public sealed record ServerOptions
     /// <para>
     /// 不设"关闭"开关：它是"群主悄悄把接收改成仅 @我"的唯一兜底 ——
     /// 关掉之后这种故障只能等到主人自己发现「这个群怎么一直不理人」。
-    /// 真的不想让它跑，把 <c>qq.driver</c> 留在 <c>napcat</c> 即可（那时它本来就不工作）。
     /// </para>
     /// </remarks>
     public int QqBotRecvSettingCheckMinutes { get; init; } = 10;
@@ -437,19 +451,28 @@ public sealed record ServerOptions
     /// <summary>
     /// 校验必需项（**YAML 合并之后**调用）。缺一项就拒绝启动，不带半个配置继续跑。
     /// </summary>
-    /// <exception cref="InvalidOperationException">缺少必需配置。</exception>
+    /// <exception cref="InvalidOperationException">缺少必需配置，或选了已归档的 <c>napcat</c> 驱动。</exception>
     public void ValidateRequired()
     {
-        var missing = new List<string>();
-
-        // NapCat 的 WS 地址只在「NapCat 接管 QQ」时是必需的：
-        // 切到官方通道后它没有意义，不该因为没配它而拒绝启动。
-        if (!UseOfficialQq && string.IsNullOrWhiteSpace(NapCatWebSocketUrl))
+        // ── 0. 已归档的驱动：fail-fast，不静默回落 ──
+        // B6（2026-12-12）NapCat / OneBot 通道已下线。配成 qq.driver=napcat 的部署必须
+        // **明确失败**：静默改走官方通道会让它"以为跑在旧链路上"，而实际账号 / 会话 / 名单全变了一遍。
+        // 这里刻意抛**单独**一条消息（不走下面的 missing 汇总）：它要告诉人的是三件事 ——
+        // ① 已归档 ② 归档点在哪 ③ 想回切看哪份文档。
+        if (ZipperAIQQ.Channel.QqBot.QqDriver.IsRetired(QqDriver))
         {
-            missing.Add("ZIPPER_NAPCAT_WS（或 napcat.wsUrl）");
+            throw new InvalidOperationException(
+                "qq.driver=napcat 已不可用：NapCat / OneBot 11 通道已于 2026-12-12 归档下线（B6）。" +
+                "归档点：tag archive/napcat-onebot-2026-12 / 分支 archive/napcat（指向 9df5e9d）。" +
+                "想回切旧通道，取回步骤与要恢复的四处接线见 docs/99-归档/NapCat-OneBot通道归档.md。" +
+                "继续跑官方通道请把 qq.driver 改成 official（或直接删掉这个键，默认就是 official）。");
         }
 
-        // 反过来：走官方通道时必须配好 AppID / AppSecret
+        var missing = new List<string>();
+
+        // 走官方通道时必须配好 AppID / AppSecret。
+        // （NapCat 的 wsUrl 曾是必需项 —— B6 之后它没有意义了，这个判断已删：
+        //   留着它会让「官方通道也起不来」，而这正是下线 NapCat 的目的反面。）
         if (UseOfficialQq && !QqBot.IsConfigured)
         {
             missing.Add("ZIPPER_QQBOT_APPID / ZIPPER_QQBOT_SECRET（qq.driver=official 时必需）");

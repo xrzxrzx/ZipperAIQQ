@@ -111,7 +111,8 @@ public sealed class ChatFilterScopeOnlyTests
     [Fact]
     public void ScopeOnly_is_per_platform()
     {
-        // 同一进程里 qq（NapCat）不能被 qqbot 的规则波及。
+        // 同一进程里抖音不能被 qqbot 的规则波及（B6 之后 QQ 只剩 qqbot 一个平台，
+        // 所以这里换成另一个真实平台；口径与原来完全一致：ScopeOnly 按平台分桶）。
         var filter = Filter(new ChatFilterOptions
         {
             AlwaysAllow = ["qqbot:gA"],
@@ -120,7 +121,7 @@ public sealed class ChatFilterScopeOnlyTests
 
         Assert.True(filter.IsAllowed(Group("A", platform: "qqbot")));    // 清单内
         Assert.False(filter.IsAllowed(Group("B", platform: "qqbot")));   // 清单外 → 拒
-        Assert.True(filter.IsAllowed(Group("B", platform: "qq")));       // qq 平台不受影响
+        Assert.True(filter.IsAllowed(Group("B", platform: "douyin")));   // 抖音不受影响
     }
 
     [Fact]

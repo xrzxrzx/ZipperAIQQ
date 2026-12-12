@@ -6,7 +6,11 @@ using ZipperAIQQ.Storage.Settings;
 
 namespace ZipperAIQQ.Server.Api.Handlers;
 
-/// <summary>列出工具 / 命令 / NapCat API 三类能力的开关与权限（问题记录 #28）。</summary>
+/// <summary>列出工具 / 命令两类能力的开关与权限（问题记录 #28）。</summary>
+/// <remarks>
+/// 第三类（平台 API / OneBot action 白名单）随 NapCat 归档下线（B6）。
+/// <see cref="PolicyCategory.ChannelApi"/> 仍可解析，只为读得懂库里既有的策略行。
+/// </remarks>
 public sealed class GetToolCatalogAction : IApiAction
 {
     private readonly IExecutionPolicy _policy;
@@ -51,7 +55,8 @@ public sealed class GetToolCatalogAction : IApiAction
     {
         PolicyCategory.Tool => "工具",
         PolicyCategory.Command => "命令",
-        _ => "NapCat API",
+        // 已无产出方（NapCat 下线）；留着文案是为了历史策略行在页面上还能显示成人话
+        _ => "平台 API（已归档）",
     };
 }
 

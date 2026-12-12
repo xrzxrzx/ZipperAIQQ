@@ -97,24 +97,34 @@ public sealed class ToolPlatformMatrixTests
     }
 
     /// <summary>
-    /// 那三个 NapCat 专有工具：**<c>qqbot</c> 上必须不可见，且声明里不许带 <see cref="ToolPlatform.QqBot"/>**。
+    /// <c>qq</c> 位**不许**再被任何工具声明（B6：NapCat 的三个专有工具随通道一起下线）。
     /// </summary>
     /// <remarks>
-    /// 这一条是刻意的"负面锁定"：官方平台没有戳一戳 / 改签名 / 任意 API 调用（B0 实测 §3.5），
-    /// 谁要是"顺手把 qqbot 补上去"，用例会立刻红，而不是等上线后模型对着用户把失败说成成功。
+    /// <para>
+    /// 这是原「NapCatOnlyTools_StayInvisibleOnQqBot」的替代：那条断言的对象已经不存在
+    /// （<c>query_napcat_api</c> / <c>poke_someone</c> / <c>set_my_signature</c> 全删），
+    /// 但"别再往 <c>qq</c> 上挂工具"这条约束仍然有意义 ——
+    /// <c>qq</c> 上没有通道，挂上去的工具永远不会有人能调成功，
+    /// 而历史 <c>qq:</c> 会话里模型却会看见它（幻觉成功的温床）。
+    /// </para>
+    /// <para>
+    /// 要加官方平台能力，标 <see cref="ToolPlatform.QqBot"/>；要加抖音，标 <see cref="ToolPlatform.Douyin"/>。
+    /// </para>
     /// </remarks>
-    [Theory]
-    [InlineData(ContactTools.ToolName)]
-    [InlineData(ProfileTools.SetSignatureToolName)]
-    [InlineData(ProfileTools.PokeToolName)]
-    public void NapCatOnlyTools_StayInvisibleOnQqBot(string toolName)
+    [Fact]
+    public void NoToolDeclaresTheRetiredQqPlatform()
     {
-        Assert.True(ToolCatalog.IsAvailableOn(toolName, ToolPlatforms.QqId));
-        Assert.False(ToolCatalog.IsAvailableOn(toolName, ToolPlatforms.QqBotId));
-        Assert.False(ToolCatalog.IsAvailableOn(toolName, ToolPlatforms.DouyinId));
+        var qqTools = ToolCatalog.All
+            // 通用工具声明的是 All（「不限定平台」的哨兵值，位运算上包含 Qq 位），
+            // 它不是"声明了 qq"—— 要排除掉才测得准。
+            .Where(i => i.Platforms != ToolPlatform.All && (i.Platforms & ToolPlatform.Qq) != 0)
+            .Select(i => i.Key)
+            .ToList();
 
-        // 声明本身也不许带 QqBot —— 否则将来"按声明展示"的地方会把它当成官方能力
-        Assert.Equal(ToolPlatform.Qq, ToolCatalog.PlatformsOf(toolName));
+        Assert.Empty(qqTools);
+
+        // 位本身还在（历史会话要能解析），只是没有工具用它
+        Assert.Equal(ToolPlatform.Qq, ToolPlatforms.Parse(ToolPlatforms.QqId));
     }
 
     [Fact]
