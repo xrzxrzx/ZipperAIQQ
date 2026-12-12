@@ -105,6 +105,23 @@ public static class ServerConfigLoader
             SelfId = s.Str("napcat", "selfId", o.SelfId),
             // 按平台的自身账号（多平台）：selfIds: { qq: "...", douyin: "..." }
             SelfIds = s.MapSection("selfIds", o.SelfIds),
+            // ── qq / qqbot（B1 收尾：官方通道的驱动开关与参数）──
+            // 优先级与本加载器既有口径一致：YAML > 环境变量 > 默认值。
+            // ⚠️ appSecret **刻意不从 YAML 读**：它是机密，只走 ZIPPER_QQBOT_SECRET。
+            //    server.yaml 会被部署脚本备份、也可能被误提交，明文密钥一旦落盘就收不回来
+            //    （AGENTS.md §七：机密明文绝不进仓库）。加密落库是后续批次的事。
+            QqDriver = ZipperAIQQ.Channel.QqBot.QqDriver.Normalize(s.Str("qq", "driver", o.QqDriver)),
+            QqBot = o.QqBot with
+            {
+                AppId = s.Str("qqbot", "appId", o.QqBot.AppId) ?? string.Empty,
+                ApiBase = s.Str("qqbot", "apiBase", o.QqBot.ApiBase) ?? o.QqBot.ApiBase,
+                WebSocketUrl = s.Str("qqbot", "wsUrl", o.QqBot.WebSocketUrl) ?? string.Empty,
+                Intents = s.Int("qqbot", "intents", o.QqBot.Intents),
+                ConnectTimeoutSeconds = s.Int("qqbot", "connectTimeoutSeconds", o.QqBot.ConnectTimeoutSeconds),
+                ApiTimeoutSeconds = s.Int("qqbot", "apiTimeoutSeconds", o.QqBot.ApiTimeoutSeconds),
+                TokenRefreshLeadSeconds = s.Int("qqbot", "tokenRefreshLeadSeconds", o.QqBot.TokenRefreshLeadSeconds),
+            },
+
             SearchEnabled = s.Bool("search", "enabled", o.SearchEnabled),
             SearchBaseUrl = s.Str("search", "baseUrl", o.SearchBaseUrl),
             ExternalAllowSend = s.Bool("external", "allowSend", o.ExternalAllowSend),
