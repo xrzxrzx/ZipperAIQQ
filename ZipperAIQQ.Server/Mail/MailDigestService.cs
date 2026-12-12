@@ -318,7 +318,25 @@ public class MailDigestService
         var configured = await _settings.GetAsync(ForwardPlatformKey, ct).ConfigureAwait(false);
         if (!string.IsNullOrWhiteSpace(configured))
         {
-            return configured.Trim().ToLowerInvariant();
+            var value = configured.Trim().ToLowerInvariant();
+
+            // ⚠️ 显式覆盖键也要确认**它指向的平台还活着**（2026-12-12 独立审查 P1-2）：
+            //    库里可能存着 B6 之前写下的 `qq`。退役平台**没有通道**，发过去会撞
+            //    CompositeMessageChannel 的「没有平台 qq 的通道」—— 于是每轮都失败、
+            //    邮件永远待转发，日志里只有一条 Warning，看起来像"邮件服务坏了"。
+            //    这里**不静默改写用户的配置**（那是别人的数据），只本轮按现役平台处理并告警，
+            //    让日志有一句能查的话；要彻底清掉得由用户在客户端重存一次。
+            if (!IsLivePlatform(value))
+            {
+                var live = LiveQqPlatform();
+                _logger.Warning(
+                    "邮件汇总的转发平台配的是已退役的 {Retired}（该平台已无通道），本轮按 {Live} 处理；"
+                    + "建议在客户端「第三方平台接入」里重存一次以清掉这个旧值",
+                    value, live);
+                return live;
+            }
+
+            return value;
         }
 
         // 驱动已定死 official（napcat 会在启动校验里直接失败），所以正常路径就是 qqbot。
@@ -328,6 +346,27 @@ public class MailDigestService
             ? ZipperAIQQ.Server.Access.AccessKeys.DefaultPlatform
             : ZipperAIQQ.Channel.QqBot.QqBotChannel.PlatformName;
     }
+
+    /// <summary>现役的 QQ 平台标识（B6 之后是 <c>qqbot</c>；取回归档代码跑 napcat 时回到 <c>qq</c>）。</summary>
+    private string LiveQqPlatform() =>
+        _server is { } server && !server.UseOfficialQq
+            ? ZipperAIQQ.Server.Access.AccessKeys.DefaultPlatform
+            : ZipperAIQQ.Channel.QqBot.QqBotChannel.PlatformName;
+
+    /// <summary>
+    /// 这个平台现在还有没有通道。
+    /// </summary>
+    /// <remarks>
+    /// 唯一要防的就是"旧配置指向退役的 QQ 平台"这一类，所以判据写成一条：
+    /// 退役标识等于 <c>AccessKeys.DefaultPlatform</c>（<c>qq</c>），且在官方驱动下它已无通道。
+    /// 不建成"查目录表"是因为本类拿的是 <c>ServerOptions</c> 快照而非容器 —— 一行判断最不容易漂。
+    /// </remarks>
+    private bool IsLivePlatform(string platform) =>
+        !string.Equals(
+            platform,
+            ZipperAIQQ.Server.Access.AccessKeys.DefaultPlatform,
+            StringComparison.OrdinalIgnoreCase)
+        || _server is { UseOfficialQq: false };
 
     /// <summary>主动消息预检（B4）；没有守卫时一律放行（<c>qq</c> / <c>douyin</c> 与单测）。</summary>
     private async Task<ProactiveSendCheck> CheckProactiveAsync(ChatRef target, CancellationToken ct)

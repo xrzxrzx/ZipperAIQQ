@@ -283,7 +283,11 @@ static async Task LogStartupSummaryAsync(
     Log.Information("QQ 通道=qq.driver:{Driver}（平台 {Platform}）模型={Model}",
         options.QqDriver, ZipperAIQQ.Channel.QqBot.QqBotChannel.PlatformName, options.LlmModel);
     Log.Information("数据库={Db}", databasePath);
-    Log.Information("过滤={Mode}（{Count} 条）", mode, options.Whitelist.Count);
+    // 日志要说真话（2026-12-12 独立审查 P1-1）：这份名单现在种进**现役平台桶**
+    // （qqbot；退役的 qq 也种一份，但那边已不收消息）。以前它种进 qq 桶 ——
+    // 配了也不生效，而这条日志照样宣称在过滤，"配了不生效且无人报错"就是这么来的。
+    Log.Information("过滤={Mode}（{Count} 条，作用于平台 {Platform}）",
+        mode, options.Whitelist.Count, ZipperAIQQ.Channel.QqBot.QqBotChannel.PlatformName);
     Log.Information("发送限速={Interval} ms，连发 {Max} 条后冷却 {Cooldown} ms",
         options.SendIntervalMs, options.MaxConsecutive, options.CooldownMs);
     Log.Information("表情目录={Count} 个（{Path}）", faces.Count, options.FacesPath);

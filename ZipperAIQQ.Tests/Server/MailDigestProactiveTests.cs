@@ -159,15 +159,32 @@ public sealed class MailDigestProactiveTests : IAsyncLifetime
     }
 
     [Fact]
-    public async Task 守卫只拦官方平台_转发到历史qq会话不受影响()
+    public async Task 转发平台配到已退役的qq时按现役平台处理而不是每轮失败()
     {
-        // 守卫按平台判断：历史 qq 平台直接放行（B6 之后它要走覆盖键才可能被选中，
-        // 但"按平台分流"这条逻辑仍必须成立 —— 否则守卫会误拦抖音 / 历史会话）
+        // B6 之后 `qq` 已无通道：库里若存着旧的 `qq` 覆盖键，原样发过去会撞
+        // 「没有平台 qq 的通道」→ 每轮失败、邮件永远待转发（独立审查 P1-2）。
+        // 修法是"本轮按现役平台处理 + 告警"，**不静默改写用户的配置**。
         await SeedMailAsync();
         var settings = new FakeSettings()
             .Set(MailDigestService.ForwardPlatformKey, "qq")
-            .Set("access.qq.owner", "10001");
-        var channel = new FakeChannel("qq");
+            .Set($"access.{QqBotChannel.PlatformName}.owner", QqBotOwner);
+        var channel = new FakeChannel(QqBotChannel.PlatformName);
+
+        var result = await Service(channel, settings, Server(QqDriver.Official)).FlushAsync(10);
+
+        Assert.True(result.Sent);
+        Assert.Equal($"{QqBotChannel.PlatformName}:p{QqBotOwner}", Assert.Single(channel.Sent).Chat.SessionId);
+    }
+
+    [Fact]
+    public async Task 守卫只拦官方平台_其它平台按平台分流不受影响()
+    {
+        // 原意图保留：守卫的判断是**按平台**的，不能因为拦官方平台就把抖音一起拦了。
+        await SeedMailAsync();
+        var settings = new FakeSettings()
+            .Set(MailDigestService.ForwardPlatformKey, "douyin")
+            .Set("access.douyin.owner", DouyinOwner);
+        var channel = new FakeChannel("douyin");
         var guard = new FakeGuard
         {
             Rule = chat => string.Equals(chat.Platform, QqBotChannel.PlatformName, StringComparison.Ordinal)
@@ -178,7 +195,7 @@ public sealed class MailDigestProactiveTests : IAsyncLifetime
         var result = await Service(channel, settings, Server(QqDriver.Official), guard).FlushAsync(10);
 
         Assert.True(result.Sent);
-        Assert.Equal("qq:p10001", Assert.Single(channel.Sent).Chat.SessionId);
+        Assert.Equal($"douyin:p{DouyinOwner}", Assert.Single(channel.Sent).Chat.SessionId);
     }
 
     // ───────────────────────── 测试数据与小工具 ─────────────────────────

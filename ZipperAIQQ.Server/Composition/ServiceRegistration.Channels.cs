@@ -64,11 +64,27 @@ public static partial class ServiceRegistration
 {
     private static void RegisterChannels(IServiceCollection services, ServerOptions options)
     {
-        // ── 接收过滤（S3-C：按平台分桶）：构造种子仍是 legacy 的 qq
-        //    （环境变量 / YAML 里的 whitelist 是单平台时代的写法，那时只有 qq），
-        //    活平台（qqbot / douyin）的名单由 Program.cs 遍历目录表从库里灌入 ──
+        // ── 接收过滤（S3-C：按平台分桶）──
+        //
+        // ⚠️ 种子必须种进**现役**平台桶（2026-12-12 独立审查 P1-1）：
+        //    环境变量 / YAML 的 `whitelist` 是单平台时代的写法，那时只有 `qq`；
+        //    B6 之后 `qq` 已无通道，种进那个桶等于**一条都不生效**，而空桶 = 全放行
+        //    （ChatFilter 的口径：白/黑名单都空 = 全放行）—— 于是"配了白名单"与"没配"
+        //    行为完全一样，启动日志却还在宣称在过滤。典型的静默失效。
+        //
+        //    现在两个桶都种：各自的读者不同。
+        //      · 现役 QQ 平台（qqbot）→ 这份**真正生效**
+        //      · 退役的 qq          → 只服务历史会话的过滤判定（不再收消息，但旧数据还在）
+        //    库里按平台存的 `access.{platform}.*` 仍由 Program.cs 遍历目录表灌入并覆盖。
         services.AddSingleton<IChatFilter>(_ =>
-            new ChatFilter(BuildFilterOptions(options), Access.AccessKeys.DefaultPlatform));
+        {
+            var seeded = BuildFilterOptions(options);
+            var filter = new ChatFilter(seeded, ZipperAIQQ.Agent.Security.ToolPlatforms.QqBotId);
+
+            // 退役平台也种一份同样的名单：历史 `qq:` 会话若被别处判定，行为与从前一致
+            filter.Update(Access.AccessKeys.DefaultPlatform, seeded);
+            return filter;
+        });
 
         // ── 通道（内层平台通道 + 外层节流）──
         // ⚠️ 这里**不再**注册 `IClientTransport` 单例（B7 ①）：
