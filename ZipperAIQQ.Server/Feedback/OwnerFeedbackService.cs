@@ -8,6 +8,7 @@ using ZipperAIQQ.Storage.Settings;
 
 using ZipperAIQQ.Core.Time;
 using ZipperAIQQ.Server.Alerts;
+using ZipperAIQQ.Server.Channels;
 using ZipperAIQQ.Server.Config;
 namespace ZipperAIQQ.Server.Feedback;
 
@@ -37,7 +38,27 @@ public sealed class OwnerFeedbackService
 
     public static string TargetKey(string platform) => $"feedback.{platform}.target";
 
-    public const string DefaultTypes = "MessageRecalled";
+    /// <summary>
+    /// 默认订阅的通知类型（Q-5 已定，2026-12-12）。
+    /// </summary>
+    /// <remarks>
+    /// <para>
+    /// <b>为什么不再是 <c>MessageRecalled</c></b>：官方平台**没有撤回事件** ——
+    /// <c>DELETE /v2/messages</c> 返回 200，但 12 秒内**零事件**（B0 实测 P-10），
+    /// 也就是说"撤回"这类反馈在官方通道上永远不会被触发。
+    /// </para>
+    /// <para>
+    /// 换成三类**官方确实会推**的通知：入群（<c>GROUP_MEMBER_ADD</c>）、
+    /// 退群（<c>GROUP_MEMBER_REMOVE</c>）、加群申请（<c>GROUP_JOIN_REQUEST</c>）——
+    /// 映射见 <c>QqBotEventMapper</c> 的 notice 分支。枚举名与 <see cref="NoticeType"/> 一致。
+    /// </para>
+    /// <para>
+    /// ⚠️ <b>旧配置保留</b>：已经写成 <c>feedback.{platform}.types = MessageRecalled</c>（或旧键
+    /// <c>feedback.types</c>）的部署**照旧读得出来**，只是它在官方通道上**永远不会触发**。
+    /// 这里只改"没写过的人"的默认值 —— 静默改写别人的配置是更坏的事。
+    /// </para>
+    /// </remarks>
+    public const string DefaultTypes = "GroupIncrease,GroupDecrease,GroupRequest";
 
     /// <summary>伪类型：外部接口发出的消息（不是 <see cref="NoticeType"/>）。</summary>
     public const string ExternalMessageType = "ExternalMessage";
@@ -47,13 +68,15 @@ public sealed class OwnerFeedbackService
     private readonly IMessageChannel _channel;
     private readonly ILogger _logger;
     private readonly IAlertSink? _alerts;
+    private readonly IProactiveSendGuard? _proactive;
 
     public OwnerFeedbackService(
         IRuntimeSettingsStore settings,
         IMessageStore messages,
         IMessageChannel channel,
         ILogger logger,
-        IAlertSink? alerts = null)
+        IAlertSink? alerts = null,
+        IProactiveSendGuard? proactive = null)
     {
         ArgumentNullException.ThrowIfNull(settings);
         ArgumentNullException.ThrowIfNull(messages);
@@ -65,6 +88,7 @@ public sealed class OwnerFeedbackService
         _channel = channel;
         _logger = logger;
         _alerts = alerts;
+        _proactive = proactive;
     }
 
     public async Task HandleAsync(IncomingNotice notice, CancellationToken ct = default)
@@ -99,6 +123,18 @@ public sealed class OwnerFeedbackService
         }
 
         var chat = await ResolveTargetAsync(platform, ownerId, ct).ConfigureAwait(false);
+
+        // B4：反馈是**主动消息**（与"刚刚有人在当前会话说话"无关）。官方平台开关关着时
+        // 先拦下并说清原因 —— 这条失败也要进降级链（否则主人以为"没人通知我"）。
+        var gate = await CheckProactiveAsync(chat, ct).ConfigureAwait(false);
+        if (!gate.Allowed)
+        {
+            _logger.Warning("主人反馈未发送（主动消息被拦）：{Type} → {Reason}", notice.Type, gate.Reason);
+            await RaiseFeedbackAlertAsync(
+                    platform, $"⚠️ 主人反馈没有发出（{notice.Type}）：{gate.Reason}", ct)
+                .ConfigureAwait(false);
+            return;
+        }
 
         StoredMessage? original = null;
         if (notice.Type == NoticeType.MessageRecalled &&
@@ -135,14 +171,10 @@ public sealed class OwnerFeedbackService
             _logger.Warning(ex, "主人反馈发送失败：{Type} → {Session}", notice.Type, chat.SessionId);
 
             // 反馈没送到 = 主人该知道的事没送到；交给降级链再试一次（D-5）
-            if (_alerts is not null)
-            {
-                await _alerts.RaiseAsync(new AlertMessage(
-                    AlertKind.OwnerFeedbackFailed,
-                    platform,
-                    $"⚠️ 主人反馈发送失败（{notice.Type} → {chat.SessionId}）：{ex.Message}",
-                    BeijingTime.Now), ct).ConfigureAwait(false);
-            }
+            await RaiseFeedbackAlertAsync(
+                platform,
+                $"⚠️ 主人反馈发送失败（{notice.Type} → {chat.SessionId}）：{ProactiveFailureText.Explain(ex)}",
+                ct).ConfigureAwait(false);
         }
     }
 
@@ -173,6 +205,14 @@ public sealed class OwnerFeedbackService
         }
 
         var target = await ResolveTargetAsync(platform, ownerId, ct).ConfigureAwait(false);
+
+        var gate = await CheckProactiveAsync(target, ct).ConfigureAwait(false);
+        if (!gate.Allowed)
+        {
+            _logger.Warning("主人反馈未发送（主动消息被拦）：ExternalMessage → {Reason}", gate.Reason);
+            return;
+        }
+
         try
         {
             await _channel.SendAsync(new OutgoingMessage
@@ -187,6 +227,32 @@ public sealed class OwnerFeedbackService
         {
             _logger.Warning(ex, "主人反馈发送失败：ExternalMessage");
         }
+    }
+
+    /// <summary>主动消息预检（B4）；没有守卫时一律放行（<c>qq</c> / <c>douyin</c> 与单测）。</summary>
+    private async Task<ProactiveSendCheck> CheckProactiveAsync(ChatRef target, CancellationToken ct)
+    {
+        if (_proactive is null)
+        {
+            return ProactiveSendCheck.Ok;
+        }
+
+        return await _proactive
+            .CheckAsync(target, SendSemantics.Proactive, ct)
+            .ConfigureAwait(false);
+    }
+
+    /// <summary>反馈相关的告警统一从这里出（失败也走降级链，D-5）。</summary>
+    private async Task RaiseFeedbackAlertAsync(string platform, string text, CancellationToken ct)
+    {
+        if (_alerts is null)
+        {
+            return;
+        }
+
+        await _alerts.RaiseAsync(
+            new AlertMessage(AlertKind.OwnerFeedbackFailed, platform, text, BeijingTime.Now), ct)
+            .ConfigureAwait(false);
     }
 
     public async Task<bool> IsEnabledAsync(string platform, CancellationToken ct = default)

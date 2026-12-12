@@ -108,7 +108,10 @@ public static partial class ServiceRegistration
             sp.GetRequiredService<MailOptionsService>(),
             // 汇总先交给人格 agent 去说（用户要求），失败才回落直发
             sp.GetRequiredService<IChatAgentPool>(),
-            sp.GetRequiredService<ILogger>()));
+            sp.GetRequiredService<ILogger>(),
+            // B4：转发平台按 qq.driver 推导（official → qqbot / napcat → qq），不写死默认值
+            options,
+            sp.GetRequiredService<Channels.IProactiveSendGuard>()));
         services.AddHostedService<MailPipeline>();
 
         // ── 邮件双通道（B3）：渲染画面 / 原文直读的模型工具 ──

@@ -25,6 +25,15 @@ public enum ScheduleExecutionOutcome
 
     /// <summary>目标通道熔断中，本轮直接跳过（不算失败、不触发提醒）。</summary>
     ChannelDownSkipped = 4,
+
+    /// <summary>
+    /// 主动消息被平台拒（无权限 / 超配额）——**直接失败，不重试**（Q-4 已定）。
+    /// </summary>
+    /// <remarks>
+    /// 与 <see cref="Failed"/> 的区别就是"要不要重试"：无权限重试一百次还是没权限，
+    /// 超频控延后重试只会变成"过一会儿莫名冒一句"。<see cref="Detail"/> 带可读原因。
+    /// </remarks>
+    ProactiveBlocked = 5,
 }
 
 public sealed record ScheduleExecutionResult(ScheduleExecutionOutcome Outcome, string? Detail);
@@ -55,13 +64,15 @@ public sealed class ScheduleAgentExecutor : IScheduleExecutor
     private readonly IScheduleExecutionStore _executions;
     private readonly ILogger _logger;
     private readonly ZipperAIQQ.Server.Channels.ChannelHealthRegistry? _health;
+    private readonly ZipperAIQQ.Server.Channels.IProactiveSendGuard? _proactive;
 
     public ScheduleAgentExecutor(
         IChatAgentPool agents,
         IMessageChannel channel,
         IScheduleExecutionStore executions,
         ILogger logger,
-        ZipperAIQQ.Server.Channels.ChannelHealthRegistry? health = null)
+        ZipperAIQQ.Server.Channels.ChannelHealthRegistry? health = null,
+        ZipperAIQQ.Server.Channels.IProactiveSendGuard? proactive = null)
     {
         ArgumentNullException.ThrowIfNull(agents);
         ArgumentNullException.ThrowIfNull(channel);
@@ -73,6 +84,7 @@ public sealed class ScheduleAgentExecutor : IScheduleExecutor
         _executions = executions;
         _logger = logger;
         _health = health;
+        _proactive = proactive;
     }
 
     /// <summary>等 Agent 决策的上限。</summary>
@@ -93,6 +105,22 @@ public sealed class ScheduleAgentExecutor : IScheduleExecutor
                 task,
                 ScheduleExecutionOutcome.ChannelDownSkipped,
                 $"通道 {task.Chat.Platform} 熔断中，本轮跳过",
+                ct).ConfigureAwait(false);
+        }
+
+        // B4：定时任务到点发的是**主动消息**（没有 msg_id），官方平台要先查开关。
+        // 放在投 Agent **之前**：开关关着时白叫一次模型，钱和时间都白花。
+        var gate = await CheckProactiveAsync(task, ct).ConfigureAwait(false);
+        if (!gate.Allowed)
+        {
+            _logger.Warning(
+                "定时任务 #{Id} 的主动消息被拦下（不重试）：{Reason}",
+                task.Id, gate.Reason);
+
+            return await RecordAsync(
+                task,
+                ScheduleExecutionOutcome.ProactiveBlocked,
+                gate.Reason,
                 ct).ConfigureAwait(false);
         }
 
@@ -168,6 +196,25 @@ public sealed class ScheduleAgentExecutor : IScheduleExecutor
             .ConfigureAwait(false);
 
         return new ScheduleExecutionResult(outcome, detail);
+    }
+
+    /// <summary>
+    /// 主动消息预检（B4 / Q-4）。
+    /// </summary>
+    /// <remarks>
+    /// 没有守卫就放行：<c>qq</c> / <c>douyin</c> 与不走容器的单测都是这条路（要求 5：既有行为不能变）。
+    /// </remarks>
+    private async Task<ZipperAIQQ.Server.Channels.ProactiveSendCheck> CheckProactiveAsync(
+        ScheduledTask task, CancellationToken ct)
+    {
+        if (_proactive is null)
+        {
+            return ZipperAIQQ.Server.Channels.ProactiveSendCheck.Ok;
+        }
+
+        return await _proactive
+            .CheckAsync(task.Chat, ZipperAIQQ.Server.Channels.SendSemantics.Proactive, ct)
+            .ConfigureAwait(false);
     }
 
     private static IReadOnlyList<MessageSegment> BuildSegments(ScheduledTask task)

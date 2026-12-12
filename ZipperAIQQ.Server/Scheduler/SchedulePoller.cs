@@ -3,6 +3,7 @@ using Microsoft.Extensions.Hosting;
 using Serilog;
 using ZipperAIQQ.Core.Time;
 using ZipperAIQQ.Server.Alerts;
+using ZipperAIQQ.Server.Channels;
 using ZipperAIQQ.Agent;
 using ZipperAIQQ.Channel;
 using ZipperAIQQ.Channel.Models;
@@ -122,9 +123,24 @@ public sealed class SchedulePoller : BackgroundService
                 _retry.TryRemove(task.Id, out _);
                 return;
             }
+
+            if (result.Outcome == ScheduleExecutionOutcome.ProactiveBlocked)
+            {
+                // Q-4：主动消息被拒（无权限 / 超配额）→ 直接失败 + 可读原因，**不延后重试**
+                await StopAsync(task, result.Detail, ct).ConfigureAwait(false);
+                return;
+            }
         }
         catch (Exception ex)
         {
+            // Q-4 的第二道口子：预检放过、真正发的时候被平台拒（开关被临时关掉这类竞态）。
+            // 这一档**先于**重试计数判断 —— 否则会走满 10 次退避再停，正是"过一会儿莫名冒一句"。
+            if (ProactiveFailureText.IsUnretryable(ex))
+            {
+                await StopAsync(task, ProactiveFailureText.Explain(ex), ct).ConfigureAwait(false);
+                return;
+            }
+
             var attempts = _retry.TryGetValue(task.Id, out var previous) ? previous.Attempts + 1 : 1;
 
             if (attempts >= ScheduleRetryPolicy.MaxAttempts)
@@ -141,7 +157,7 @@ public sealed class SchedulePoller : BackgroundService
                         AlertKind.ScheduleFailBurst,
                         task.Chat.Platform,
                         $"⛔ 定时任务 #{task.Id} 连续失败 {attempts} 次，已停止重试"
-                        + $"（会话 {task.Chat.SessionId}）：{ex.Message}",
+                        + $"（会话 {task.Chat.SessionId}）：{ProactiveFailureText.Explain(ex)}",
                         BeijingTime.Now), ct).ConfigureAwait(false);
                 }
 
@@ -173,6 +189,34 @@ public sealed class SchedulePoller : BackgroundService
             await _store.MarkDoneAsync(task.Id, ct).ConfigureAwait(false);
             _logger.Information("定时任务 #{Id} 已发送（一次性，会话 {SessionId}）", task.Id, task.Chat.SessionId);
         }
+    }
+
+    /// <summary>
+    /// 主动消息被拒 → **停用任务 + 告警**，不再重试（Q-4 已定）。
+    /// </summary>
+    /// <remarks>
+    /// 为什么是停用而不是"等开关开了再发"：无权限重试一百次还是没权限，超频控延后重试
+    /// 只会变成"过一会儿莫名冒一句"。停用 + 一条带原因的告警，主人一看就知道该去开哪个开关。
+    /// </remarks>
+    private async Task StopAsync(ScheduledTask task, string? reason, CancellationToken ct)
+    {
+        _retry.TryRemove(task.Id, out _);
+        await _store.MarkFailedAsync(task.Id, ct).ConfigureAwait(false);
+
+        _logger.Error(
+            "定时任务 #{Id} 的主动消息被拒，已停用（不重试）：{Reason}（会话 {SessionId}）",
+            task.Id, reason, task.Chat.SessionId);
+
+        if (_alerts is null)
+        {
+            return;
+        }
+
+        await _alerts.RaiseAsync(new AlertMessage(
+            AlertKind.ScheduleFailBurst,
+            task.Chat.Platform,
+            $"⛔ 定时任务 #{task.Id} 无法发出主动消息，已停止重试（会话 {task.Chat.SessionId}）：{reason}",
+            BeijingTime.Now), ct).ConfigureAwait(false);
     }
 
     private static string NextRunText(DateTimeOffset now, int minutes) =>

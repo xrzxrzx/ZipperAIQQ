@@ -33,6 +33,7 @@ public sealed class OwnerAlertService : IAlertSink
     private readonly AlertOptions _options;
     private readonly ILogger _logger;
     private readonly EventBroadcaster? _events;
+    private readonly IProactiveSendGuard? _proactive;
 
     private int _migrated;
 
@@ -44,7 +45,8 @@ public sealed class OwnerAlertService : IAlertSink
         IRuntimeSettingsStore settings,
         AlertOptions options,
         ILogger logger,
-        EventBroadcaster? events = null)
+        EventBroadcaster? events = null,
+        IProactiveSendGuard? proactive = null)
     {
         ArgumentNullException.ThrowIfNull(alerts);
         ArgumentNullException.ThrowIfNull(owners);
@@ -62,6 +64,7 @@ public sealed class OwnerAlertService : IAlertSink
         _options = options;
         _logger = logger;
         _events = events;
+        _proactive = proactive;
     }
 
     /// <summary>
@@ -102,6 +105,19 @@ public sealed class OwnerAlertService : IAlertSink
                 continue;
             }
 
+            // B4：告警走的是**主动消息**（没有 msg_id）。官方平台的主动消息开关关着时，
+            // 这一跳必然失败 —— 先在本地判断掉，然后照旧往下一个平台降级（A-17 的三跳链不破）。
+            var gate = await CheckProactiveAsync(chat, ct).ConfigureAwait(false);
+            if (!gate.Allowed)
+            {
+                await RecordAsync(alert, target, false, gate.Reason, ct).ConfigureAwait(false);
+                _logger.Warning(
+                    "告警这一跳被主动消息开关拦下：{Kind} → {Platform}（{Reason}），降级到下一个平台",
+                    alert.Kind, target.Platform, gate.Reason);
+
+                continue;
+            }
+
             try
             {
                 await _channel.SendAsync(
@@ -116,7 +132,9 @@ public sealed class OwnerAlertService : IAlertSink
             }
             catch (Exception ex)
             {
-                await RecordAsync(alert, target, false, ex.Message, ct).ConfigureAwait(false);
+                // 码值留在日志里（ex 原样打），给主人看的是人话（要求 2）
+                await RecordAsync(alert, target, false, ProactiveFailureText.Explain(ex), ct)
+                    .ConfigureAwait(false);
                 _logger.Warning(ex, "告警投递失败：{Kind} → {Platform}", alert.Kind, target.Platform);
             }
         }
@@ -137,6 +155,19 @@ public sealed class OwnerAlertService : IAlertSink
         });
 
         return anyOk;
+    }
+
+    /// <summary>主动消息预检（B4）；没有守卫时一律放行（<c>qq</c> / <c>douyin</c> 与单测）。</summary>
+    private async Task<ProactiveSendCheck> CheckProactiveAsync(ChatRef chat, CancellationToken ct)
+    {
+        if (_proactive is null)
+        {
+            return ProactiveSendCheck.Ok;
+        }
+
+        return await _proactive
+            .CheckAsync(chat, SendSemantics.Proactive, ct)
+            .ConfigureAwait(false);
     }
 
     private async Task<bool> IsSuppressedAsync(AlertMessage alert, CancellationToken ct)

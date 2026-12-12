@@ -129,6 +129,13 @@ public static partial class ServiceRegistration
         services.AddSingleton(sp => sp.GetRequiredService<Configuration.ServerOptions>().Alerts);
         services.AddSingleton<ChannelHealthRegistry>();
 
+        // B4：主动消息"先查后发"的预检（定时任务 / 告警 / 邮件汇总 / 外部代发 / 主人反馈共用同一份）。
+        // 官方通道没注册（qq.driver=napcat）时传 null —— 守卫对非 qqbot 平台一律放行，
+        // 所以这里可以**无条件注册**，不必再加一层"驱动判断"（少一个会漂的分支）。
+        services.AddSingleton<Channels.IProactiveSendGuard>(sp => new Channels.QqBotProactiveSendGuard(
+            sp.GetService<QqBotChannel>(),
+            sp.GetRequiredService<ILogger>()));
+
         // 告警：投递记录 + 主人跨平台账号镜像 + 投递服务（D 批）
         services.AddSingleton<Storage.Alerts.IAlertStore, Storage.Alerts.SqliteAlertStore>();
         services.AddSingleton<Storage.Owners.IOwnerAccountStore, Storage.Owners.SqliteOwnerAccountStore>();
@@ -319,4 +326,3 @@ public static partial class ServiceRegistration
         });
     }
 }
-
