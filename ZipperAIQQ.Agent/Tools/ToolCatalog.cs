@@ -1,5 +1,6 @@
 using ZipperAIQQ.Agent.Faces;
 using ZipperAIQQ.Agent.Security;
+using ZipperAIQQ.Channel;
 
 namespace ZipperAIQQ.Agent.Tools;
 
@@ -129,6 +130,53 @@ public static class ToolCatalog
     /// </remarks>
     public static bool IsAvailableOn(string toolName, string? platform) =>
         ToolPlatforms.IsAvailable(PlatformsOf(toolName), platform);
+
+    /// <summary>
+    /// 该工具**要求通道具备**的能力位（没有要求返回 <see cref="ChannelCapabilities.None"/>）。
+    /// </summary>
+    /// <remarks>
+    /// <para>
+    /// A-8 的落地：平台归属（<c>qq</c> / <c>qqbot</c> / <c>douyin</c>）只能表达"这个工具属于哪个平台"，
+    /// 表达不了"这个平台上到底做不做得到"。<c>list_faces</c> 是典型：它不走平台专属 API，
+    /// 走的是统一抽象，所以平台位怎么标都不对 —— 它真正需要的是「表情表」这件事本身。
+    /// </para>
+    /// <para>
+    /// 只有**确实需要**某能力位的工具才登记（今天只有 <c>list_faces</c> 要求
+    /// <see cref="ChannelCapabilities.Face"/>）；未登记的工具在任何通道上都可见，
+    /// 与 <see cref="PlatformsOf"/> 的"未登记默认 All"同一个取向：宁可多给一个选项，
+    /// 也不要在所有平台上把工具静默关掉。
+    /// </para>
+    /// </remarks>
+    public static ChannelCapabilities RequiredCapabilitiesOf(string toolName) => toolName switch
+    {
+        ListFacesTool.ToolName => ChannelCapabilities.Face,
+        _ => ChannelCapabilities.None,
+    };
+
+    /// <summary>
+    /// 该工具在「指定平台 + 该平台通道的实际能力」下是否可用。
+    /// </summary>
+    /// <param name="toolName">工具名。</param>
+    /// <param name="platform">会话平台（<see cref="ZipperAIQQ.Channel.Models.ChatRef.Platform"/>）。</param>
+    /// <param name="capabilities">**该平台那条通道**的能力（不是复合通道的并集）。</param>
+    /// <remarks>
+    /// ⚠️ <paramref name="capabilities"/> 必须按平台取：复合通道的 <c>Capabilities</c> 是各子通道
+    /// 的**并集**，拿并集来过滤等于"QQ 有表情表 → 官方 QQ 也能查表情"，A-8 就白修了。
+    /// 单平台通道直接传 <c>channel.Capabilities</c> 即可。
+    /// </remarks>
+    public static bool IsAvailableOn(
+        string toolName,
+        string? platform,
+        ChannelCapabilities capabilities)
+    {
+        if (!IsAvailableOn(toolName, platform))
+        {
+            return false;
+        }
+
+        var required = RequiredCapabilitiesOf(toolName);
+        return (capabilities & required) == required;
+    }
 
     /// <summary>按工具名查能力等级（没有声明的返回 <c>null</c>）。</summary>
     public static ToolCapability? CapabilityOf(string toolName) => toolName switch

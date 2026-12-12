@@ -131,6 +131,19 @@ public sealed class CompositeMessageChannel : IMessageChannel, IContactDirectory
         }
     }
 
+    /// <summary>
+    /// **按平台**取能力（独立审查 P1-7：并集不能用来判断"这个平台能不能"）。
+    /// </summary>
+    /// <remarks>
+    /// 并集是"整条复合通道能做什么"，用来**过滤工具**就错了：同时接了 NapCat（有表情）
+    /// 与官方平台（没有表情）时，并集里有 <c>Face</c>，官方会话里照样看得见表情工具。
+    /// 找不到该平台时返回 <see cref="ChannelCapabilities.None"/>（宁可少给，也不要给错）。
+    /// </remarks>
+    public ChannelCapabilities CapabilitiesFor(string platform) =>
+        _byPlatform.TryGetValue(platform, out var channel)
+            ? channel.CapabilitiesFor(platform)
+            : ChannelCapabilities.None;
+
     /// <summary>并行启动所有子通道；单个失败只记日志（不拖垮其他平台）。</summary>
     public async Task StartAsync(CancellationToken ct = default)
     {

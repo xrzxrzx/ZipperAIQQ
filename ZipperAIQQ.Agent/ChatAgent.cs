@@ -448,6 +448,13 @@ public sealed class ChatAgent : IChatAgent
             // B6：档位联动（只放大不缩小）—— 不联动的话，规则段放开了也会被预算当场掐回去
             lengthBudget = ReplyLengthPolicy.ApplyExpress(lengthBudget, expressLevel);
 
+            // A-23 硬上限（独立审查 P1-6）：**单聊 + 官方 qqbot** 夹回 4 条以内。
+            // 表达档位会把条数放大到 6/10，而官方单聊的被动回复上限是 4 次 ——
+            // 放大的部分在官方单聊上必须还回去，否则"话说到一半被平台拒"。
+            // 判据留在策略层，这里只传平台与会话类型，免得别的调用点忘了夹。
+            lengthBudget = ReplyLengthPolicy.ApplyPrivateChatCap(
+                lengthBudget, request.Chat.Platform, request.Chat.Type, _replyLength?.Current);
+
             reinject.AppendLine().AppendLine(
                 $"【本轮长度预算】约 {lengthBudget.MaxChars} 字以内、最多 {lengthBudget.MaxMessages} 条。" +
                 "超出的内容会被压缩甚至裁掉，所以先想把什么说清楚，别铺陈。");
@@ -893,7 +900,15 @@ public sealed class ChatAgent : IChatAgent
             // 为什么必须在**可见性**这层拦：抖音会话下复合通道的 IContactDirectory 是转发
             // QQ 主平台的，工具会被原样塞进列表 —— 模型于是以为"抖音也能戳一戳"，
             // 调用失败了它还会把失败当成功回给用户（幻觉成功）。连 schema 都不给，就没有这个念头。
-            if (!ToolCatalog.IsAvailableOn(tool.Name, request.Chat.Platform))
+            // 平台 + 能力**两道**判据（独立审查 P1-7 / A-8）：
+            // 平台位回答"这类工具属不属于这个平台"；能力位回答"这条通道真的做不做得到"。
+            // ⚠️ 必须用 CapabilitiesFor(platform) 而不是 Capabilities —— 后者是复合通道的
+            //    **并集**：同时接 NapCat（有表情）与官方平台（没有表情）时并集里就有 Face，
+            //    官方会话里照样漏出表情工具，模型调了才发现发不出去（A-8 等于没做）。
+            if (!ToolCatalog.IsAvailableOn(
+                    tool.Name,
+                    request.Chat.Platform,
+                    _channel.CapabilitiesFor(request.Chat.Platform)))
             {
                 continue;
             }

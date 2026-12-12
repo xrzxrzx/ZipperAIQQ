@@ -46,6 +46,22 @@ public enum ChannelCapabilities
     /// </remarks>
     Markdown = 1 << 4,
 
+    /// <summary>
+    /// 表情 / 表情包（<c>[表情:名字]</c> 段，A-8）。
+    /// </summary>
+    /// <remarks>
+    /// <para>
+    /// NapCat（OneBot 11）有 <c>face</c> 段与表情表，所以 <c>NapCatChannel</c> 声明这一位；
+    /// QQ 官方（<c>qqbot</c>）的 <c>msg_type=2</c> markdown 里只有 <c>&lt;qqbot-face&gt;</c> 的
+    /// 有限表情语法，**没有可检索的表情表**，所以官方通道**不声明**这一位。
+    /// </para>
+    /// <para>
+    /// ⚠️ 这一位是**工具可见性的判据**：<c>list_faces</c> 要求它（见 <c>ToolCatalog.RequiredCapabilitiesOf</c>）。
+    /// 声明错了不是"少显示一个工具"，而是模型在官方会话里查表情、查完发不出去。
+    /// </para>
+    /// </remarks>
+    Face = 1 << 5,
+
     /// <summary>常见组合：文本 + 图片 + @ + 引用（QQ 通道即此）。</summary>
     Standard = Text | Image | Mention | Reply,
 }

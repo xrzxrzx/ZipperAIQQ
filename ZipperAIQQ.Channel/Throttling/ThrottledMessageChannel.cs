@@ -1,3 +1,4 @@
+using System.Collections.Concurrent;
 using ZipperAIQQ.Channel.Failures;
 using ZipperAIQQ.Channel.Models;
 
@@ -31,6 +32,13 @@ namespace ZipperAIQQ.Channel.Throttling;
 /// **顺序是硬约束**（B5 要点 1）：先判每日额度（用尽直接失败、不占全局时间轴），
 /// 再排全局间隔，最后排本目标桶 —— 反过来一个额度用尽的群会占住全局锁，别处全卡。
 /// </para>
+/// <para>
+/// **预约时刻递增 ≠ 真的串行**（B5 修订）：预约只决定"谁先开始等"，一旦等待结束，
+/// 两条消息就能同时在 <c>_inner.SendAsync</c> 里飞 —— QQ 单条 205~512ms、发图约 1.2 秒，
+/// 和全局间隔同一个量级，于是同一会话的两条会重叠，而官方 <c>msg_seq</c> 是按**调用时刻**
+/// 分配的，结果就是一条 3 段的回复乱序到达。所以本类另有一把**只覆盖
+/// <c>_inner.SendAsync</c>** 的 per-target 串行锁（跨目标仍并行、排队与等待仍在锁外）。
+/// </para>
 /// </remarks>
 public sealed class ThrottledMessageChannel : IMessageChannel, IContactDirectory, ISendNoticeSink
 {
@@ -39,6 +47,23 @@ public sealed class ThrottledMessageChannel : IMessageChannel, IContactDirectory
     private readonly ISendRateOptionsSource? _optionsSource;
     private readonly SendRateOptions _fallbackOptions;
     private readonly ISendClock _clock;
+
+    /// <summary>
+    /// per-target 的发送锁：**只覆盖内层 <see cref="IMessageChannel.SendAsync"/>**。
+    /// </summary>
+    /// <remarks>
+    /// <para>
+    /// 键与 <see cref="SendRateLimiter"/> 同口径（<see cref="ChatRef.SessionId"/>），
+    /// 于是"同一个群的主动推送与被动回复"共用一把锁 —— 它们本来就是同一本账。
+    /// </para>
+    /// <para>
+    /// ⚠️ **刻意不做清理**：条目数等于真实会话数（与 <see cref="SendRateLimiter"/> 的 512 量级同阶），
+    /// 一个 <see cref="SemaphoreSlim"/> 只有几十字节；而"顺手删掉空闲条目"会造出一个并发窗口 ——
+    /// 拿着旧引用的一方还没 <c>WaitAsync</c>，别人已经新建了一把新锁，串行当场失效。
+    /// 宁可多留几百字节，也不要一个只在低概率下翻车的锁。
+    /// </para>
+    /// </remarks>
+    private readonly ConcurrentDictionary<string, SemaphoreSlim> _sendGates = new(StringComparer.Ordinal);
 
     /// <summary>
     /// 兼容构造：只给老三键（间隔 / 连发 / 冷却）。
@@ -96,6 +121,9 @@ public sealed class ThrottledMessageChannel : IMessageChannel, IContactDirectory
 
     public ChannelCapabilities Capabilities => _inner.Capabilities;
 
+    /// <inheritdoc />
+    public ChannelCapabilities CapabilitiesFor(string platform) => _inner.CapabilitiesFor(platform);
+
     public Task StartAsync(CancellationToken ct = default) => _inner.StartAsync(ct);
 
     /// <inheritdoc />
@@ -144,7 +172,19 @@ public sealed class ThrottledMessageChannel : IMessageChannel, IContactDirectory
             await _clock.DelayAsync(reservation.Wait, ct).ConfigureAwait(false);
         }
 
-        await _inner.SendAsync(message, ct).ConfigureAwait(false);
+        // ⚠️ 到这里"排队"结束了，但**发送还没互斥**：预约时刻只保证谁先开始，
+        //    不保证同一目标的两条不重叠（见类型注释最后一段）。锁只圈住内层发送本身：
+        //    等待在锁外、跨目标并行，同一目标严格串行 —— 顺序与 msg_seq 才对得上。
+        var gate = _sendGates.GetOrAdd(message.Chat.SessionId, static _ => new SemaphoreSlim(1, 1));
+        await gate.WaitAsync(ct).ConfigureAwait(false);
+        try
+        {
+            await _inner.SendAsync(message, ct).ConfigureAwait(false);
+        }
+        finally
+        {
+            gate.Release();
+        }
     }
 
     /// <summary>取当前参数；读失败退回上一份（发送不该因为配置读不出来就失败）。</summary>

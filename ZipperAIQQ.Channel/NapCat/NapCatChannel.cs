@@ -362,8 +362,15 @@ public sealed class NapCatChannel : IMessageChannel, IContactDirectory, ISpeechT
 
     public string Platform => "qq";
 
+    /// <summary>
+    /// NapCat（OneBot 11）的能力：标准四样 + <see cref="ChannelCapabilities.Face"/>。
+    /// </summary>
+    /// <remarks>
+    /// <see cref="ChannelCapabilities.Face"/> 是 A-8 的判据：<c>list_faces</c> 只有在这里声明了
+    /// Face 的通道上才可见（官方 <c>qqbot</c> 没有表情表，所以那侧不声明）。
+    /// </remarks>
     public ChannelCapabilities Capabilities =>
-        ChannelCapabilities.Text | ChannelCapabilities.Image | ChannelCapabilities.Mention | ChannelCapabilities.Reply;
+        ChannelCapabilities.Standard | ChannelCapabilities.Face;
 
     /// <summary>机器人自身账号；未知时为 null。</summary>
     public string? SelfId

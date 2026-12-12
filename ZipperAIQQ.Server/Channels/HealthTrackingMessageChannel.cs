@@ -63,6 +63,9 @@ public sealed class HealthTrackingMessageChannel : IMessageChannel, ISendNoticeS
 
     public ChannelCapabilities Capabilities => _inner.Capabilities;
 
+    /// <inheritdoc />
+    public ChannelCapabilities CapabilitiesFor(string platform) => _inner.CapabilitiesFor(platform);
+
     public Task StartAsync(CancellationToken ct = default) => _inner.StartAsync(ct);
 
     public IAsyncEnumerable<InboundEvent> ReceiveAsync(CancellationToken ct) => _inner.ReceiveAsync(ct);

@@ -1,4 +1,5 @@
 using ZipperAIQQ.Agent.Express;
+using ZipperAIQQ.Agent.Security;
 using ZipperAIQQ.Channel.Models;
 using ZipperAIQQ.Storage.Settings;
 
@@ -54,6 +55,18 @@ public sealed record ReplyLengthConfig
     /// <summary>Long 场景默认条数。</summary>
     public const int DefaultLongMessages = 5;
 
+    /// <summary>
+    /// 单聊一轮的**条数硬上限**（A-23）：官方单聊被动回复上限 4 次，超过就是发不出去。
+    /// </summary>
+    /// <remarks>
+    /// 为什么必须有这一条：<see cref="ReplyLengthPolicy.ApplyExpress"/> 是**按倍数放大**的，
+    /// 亲近档 ×1.5、露骨档 ×2.0 —— <c>Normal 3 → 6</c>、<c>Long 5 → 10</c>，
+    /// 直接把 A-23 的「单聊一轮最多 3 条、Long 也不超过 5 条」打破，
+    /// 正好命中方案 §8 R-4（单聊多次分条直接失败）。
+    /// 档位该放的放开（字数额度照放），但**条数**在单聊 + 官方平台上必须夹回来。
+    /// </remarks>
+    public const int DefaultPrivateChatMaxMessages = 4;
+
     /// <summary>总开关（关掉 = 只留软提示，回退到 R-11 之前的行为）。</summary>
     public bool Enabled { get; init; } = true;
 
@@ -66,12 +79,22 @@ public sealed record ReplyLengthConfig
     /// <summary>对方要求「详细说说」。</summary>
     public ReplyLengthBudget Long { get; init; } = new(DefaultLongChars, DefaultLongMessages);
 
+    /// <summary>
+    /// 单聊（且平台为官方 <c>qqbot</c>）一轮的条数硬上限，默认 <see cref="DefaultPrivateChatMaxMessages"/>。
+    /// </summary>
+    /// <remarks>
+    /// 只在「单聊 + qqbot」生效（见 <see cref="ReplyLengthPolicy.ApplyPrivateChatCap"/>）：
+    /// 群聊没有这个次数限制，别的平台（NapCat / 抖音）也没有 —— 那两处该放的仍然放。
+    /// </remarks>
+    public int PrivateChatMaxMessages { get; init; } = DefaultPrivateChatMaxMessages;
+
     /// <summary>归一化：字数与条数都至少 1（0 条预算会让模型永远发不出话）。</summary>
     public ReplyLengthConfig Normalize() => this with
     {
         Short = Sanitize(Short),
         Normal = Sanitize(Normal),
         Long = Sanitize(Long),
+        PrivateChatMaxMessages = Math.Max(1, PrivateChatMaxMessages),
     };
 
     private static ReplyLengthBudget Sanitize(ReplyLengthBudget budget) =>
@@ -314,6 +337,49 @@ public static class ReplyLengthPolicy
         var messages = Math.Max(budget.MaxMessages + 1, (int)(budget.MaxMessages * factor));
 
         return new ReplyLengthBudget(chars, messages);
+    }
+
+    /// <summary>
+    /// 通道侧条数硬上限（A-23）：**只在「单聊 + 官方 <c>qqbot</c>」**把条数夹到下界。
+    /// </summary>
+    /// <param name="budget">已经过 <see cref="ApplyExpress"/> 的最终预算。</param>
+    /// <param name="platform">会话平台（<see cref="ChatRef.Platform"/>）。</param>
+    /// <param name="chatType">单聊 / 群聊（<see cref="ChatRef.Type"/>）。</param>
+    /// <param name="config">当前条数配置；<c>null</c> 时用默认上限（4）。</param>
+    /// <remarks>
+    /// <para>
+    /// 作用点是**产出最终预算的地方**（<c>ApplyExpress</c> 之后夹一次）：先放再夹，
+    /// 顺序反了（先夹再放）等于没夹 —— 倍数会把它放大回来。
+    /// </para>
+    /// <para>
+    /// 为什么这一层拿不到平台就要让调用方传：<see cref="ReplyLengthPolicy"/> 是纯函数集合，
+    /// 平台与单聊/群聊只有 <c>ChatAgent</c> 知道（<c>request.Chat</c>）。
+    /// 但**判据不留到调用方**：调用方只负责把两个值传进来，夹不夹、夹多少仍由这里决定 ——
+    /// 否则又会出现"某个调用点忘了夹"的漂移。
+    /// </para>
+    /// <para>
+    /// 只夹**条数**，不碰字数：条数是平台硬限制（多一条直接发失败），
+    /// 字数额度是表达自由度，露骨档该长还是长。
+    /// </para>
+    /// </remarks>
+    public static ReplyLengthBudget ApplyPrivateChatCap(
+        ReplyLengthBudget budget,
+        string? platform,
+        ChatType chatType,
+        ReplyLengthConfig? config = null)
+    {
+        ArgumentNullException.ThrowIfNull(budget);
+
+        // 群聊没有次数上限；非官方平台（NapCat / 抖音）也没有 —— 这两处必须原样放行，
+        // 否则「表达档位放开」会被一条不相干的平台规则悄悄抵消
+        if (chatType != ChatType.Private ||
+            !string.Equals(platform, ToolPlatforms.QqBotId, StringComparison.OrdinalIgnoreCase))
+        {
+            return budget;
+        }
+
+        var cap = Math.Max(1, (config ?? new ReplyLengthConfig()).PrivateChatMaxMessages);
+        return budget.MaxMessages <= cap ? budget : budget with { MaxMessages = cap };
     }
 
     /// <summary>

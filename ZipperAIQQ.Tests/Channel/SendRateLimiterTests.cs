@@ -145,11 +145,16 @@ public sealed class SendRateLimiterTests
 
     // ── ④ 突发容量 ──
 
+    /// <remarks>
+    /// 期望值是 <c>burst</c> 决定的**条数**（前 burst 条立刻走、第 burst+1 条开始排队），
+    /// 不是"每条都等 0"——原来三组 <c>[InlineData(n, 0)]</c> 的期望值全 0，
+    /// 等于同一个用例跑三遍，突发容量这个旋钮其实没被验到。
+    /// </remarks>
     [Theory]
-    [InlineData(1, 0)]   // 突发 1：第二发就要等一个间隔
-    [InlineData(2, 0)]
-    [InlineData(3, 0)]
-    public void Burst_capacity_controls_how_many_go_immediately(int burst, double expectedFirstWaitMs)
+    [InlineData(1)]   // 突发 1：第二发就要等一个间隔
+    [InlineData(2)]
+    [InlineData(3)]
+    public void Burst_capacity_controls_how_many_go_immediately(int burst)
     {
         var clock = new VirtualSendClock();
         var limiter = new SendRateLimiter(clock);
@@ -163,7 +168,8 @@ public sealed class SendRateLimiterTests
 
         for (var i = 0; i < burst; i++)
         {
-            Assert.Equal(expectedFirstWaitMs, limiter.Reserve(options, GroupA).Wait.TotalMilliseconds, precision: 3);
+            // 前 burst 条都在"提前量"以内 → 一条都不用等
+            Assert.Equal(0, limiter.Reserve(options, GroupA).Wait.TotalMilliseconds, precision: 3);
         }
 
         // 第 burst+1 条开始必须排队

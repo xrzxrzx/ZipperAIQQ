@@ -17,12 +17,19 @@ internal static class PlatformCatalog
     /// <summary>缺省平台：契约里省略 <c>platform</c> 时服务端按 <c>qq</c> 处理。</summary>
     internal const string DefaultPlatform = "qq";
 
-    /// <summary>已知平台的展示顺序（未知平台排在后面）。</summary>
-    internal static readonly string[] KnownOrder = ["qq", "douyin"];
+    /// <summary>
+    /// 已知平台的展示顺序（未知平台排在后面）。
+    /// </summary>
+    /// <remarks>
+    /// <c>qqbot</c> 紧跟 <c>qq</c>：两个都是 QQ（NapCat 走 <c>qq</c>、官方机器人在 <c>qqbot</c>），
+    /// 隔开放会让下拉里"QQ / 抖音 / QQ（官方）"这种顺序看着像三个不相干的东西。
+    /// </remarks>
+    internal static readonly string[] KnownOrder = ["qq", "qqbot", "douyin"];
 
     private static readonly Dictionary<string, string> Labels = new(StringComparer.OrdinalIgnoreCase)
     {
         ["qq"] = "QQ",
+        ["qqbot"] = "QQ（官方）",
         ["douyin"] = "抖音",
     };
 
