@@ -17,6 +17,7 @@ using ZipperAIQQ.Server.Ai;
 using ZipperAIQQ.Channel.Audio;
 using ZipperAIQQ.Channel.Filtering;
 using ZipperAIQQ.Channel.NapCat;
+using ZipperAIQQ.Channel.QqBot;
 using ZipperAIQQ.Channel.Throttling;
 using ZipperAIQQ.Core.Events;
 using ZipperAIQQ.Mail;
@@ -152,6 +153,38 @@ public static partial class ServiceRegistration
         services.AddSingleton<ZipperAIQQ.Agent.IChannelHealthLookup, ChannelHealthLookup>();
         services.AddHostedService<ChannelSupervisor>();
 
+        // ── QQ 官方通道底座（B1：鉴权 + 网关 + 事件映射 + 文本/图片出站）──
+        // 只有 qq.driver=official 时才注册：默认 napcat 期间它连一条连接都不该建立
+        // （迁移方案 G-8 / A-6：切回 NapCat 是唯一需要的回滚动作）。
+        var useOfficialQq = options.UseOfficialQq;
+        services.AddHttpClient("qqbot");
+
+        if (useOfficialQq)
+        {
+            services.AddSingleton(sp =>
+            {
+                var logger = sp.GetRequiredService<ILogger>();
+                var http = sp.GetRequiredService<IHttpClientFactory>().CreateClient("qqbot");
+                var qqbot = sp.GetRequiredService<Configuration.ServerOptions>().QqBot;
+
+                // ⚠️ 必须用**自己的** ClientTransport：
+                //    上面那个 IClientTransport 单例归 NapCat 用，两个通道共用一个实例会互相覆盖
+                //    EventHandler —— 入站帧会全进错通道（且表现为"某一侧永远收不到消息"）。
+                var transport = new ClientTransport(logger);
+
+                var auth = new QqBotAuth(
+                    new QqBotTokenEndpoint(http, qqbot, logger),
+                    TimeSpan.FromSeconds(qqbot.TokenRefreshLeadSeconds));
+
+                var api = new QqBotApiClient(http, qqbot, auth, logger);
+                var uploader = new QqBotMediaUploader(api, TimeProvider.System, logger);
+
+                return new QqBotChannel(qqbot, transport, auth, api, uploader, logger);
+            });
+
+            services.AddSingleton<IRecoverableChannel>(sp => sp.GetRequiredService<QqBotChannel>());
+        }
+
         // sidecar 卡死看护（进程活着但 /ws/channel 迟迟连不回来）
         services.AddHostedService<SidecarHealthMonitor>();
 
@@ -219,6 +252,12 @@ public static partial class ServiceRegistration
                 [Channels.DouyinChannel.PlatformName] = sp.GetRequiredService<Channels.DouyinChannel>(),
             };
 
+            // QQ 官方通道走 openid 语义，与 NapCat 的 qq 完全不同的目录能力（只有单群信息）
+            if (useOfficialQq)
+            {
+                map[QqBotChannel.PlatformName] = sp.GetRequiredService<QqBotChannel>();
+            }
+
             return new ContactDirectoryRegistry(map);
         });
 
@@ -254,6 +293,13 @@ public static partial class ServiceRegistration
                 // 这样客户端改开关是**立即生效**的，不必重启服务。
                 sp.GetRequiredService<Channels.DouyinChannel>(),
             };
+
+            // QQ 官方通道（B1）：只有 qq.driver=official 才进复合通道。
+            // 与 NapCat 的平台标识不同（qqbot vs qq），所以不会撞"同平台两个实现"的校验。
+            if (useOfficialQq)
+            {
+                channels.Add(sp.GetRequiredService<QqBotChannel>());
+            }
 
             var composite = new Channels.CompositeMessageChannel(
                 channels, sp.GetRequiredService<ILogger>());

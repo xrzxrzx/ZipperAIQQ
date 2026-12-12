@@ -30,6 +30,22 @@ public enum ChannelCapabilities
     /// <summary>引用回复。</summary>
     Reply = 1 << 3,
 
+    /// <summary>
+    /// Markdown 富文本（G8）。
+    /// </summary>
+    /// <remarks>
+    /// <para>
+    /// 2026-12-12 实测：QQ 官方 <c>msg_type=2</c> 可用，标题 / 加粗 / 列表 / 链接渲染正常。
+    /// NapCat（OneBot 11）协议里**没有** markdown 段，所以这个位只在官方通道上是 true。
+    /// </para>
+    /// <para>
+    /// ⚠️ <see cref="Mention"/> **依赖**这一位：官方 @ 单个成员只写在 markdown 里
+    /// （<c>&lt;qqbot-at-user id="…" /&gt;</c>），纯文本里不解析。
+    /// 因此"没有 Markdown 能力但有 Mention"的组合在官方通道上不成立。
+    /// </para>
+    /// </remarks>
+    Markdown = 1 << 4,
+
     /// <summary>常见组合：文本 + 图片 + @ + 引用（QQ 通道即此）。</summary>
     Standard = Text | Image | Mention | Reply,
 }

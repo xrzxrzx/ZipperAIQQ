@@ -199,6 +199,35 @@ public sealed record ServerOptions
     /// <summary>通道可靠性参数（<c>channel</c> 配置节）：巡检 / 退避 / 熔断阈值。</summary>
     public ChannelReliabilityOptions ChannelReliability { get; init; } = new();
 
+    // ── QQ 平台驱动（B1：官方通道底座）──
+
+    /// <summary>
+    /// 谁接管 QQ 收发：<c>napcat</c>（默认）| <c>official</c>。
+    /// </summary>
+    /// <remarks>
+    /// <para>
+    /// B1 交付的是官方通道**底座**，默认仍由 NapCat 跑真实流量（迁移方案 G-8 / A-6）：
+    /// 切回 NapCat 是唯一需要的回滚动作，所以这个键必须存在且默认 <c>napcat</c>。
+    /// </para>
+    /// <para>
+    /// 取值不合法（拼错 / 空）一律按 <c>napcat</c> 处理，**不拒绝启动** ——
+    /// 一个拼写错误不该让整个服务起不来（与 <c>douyin.driver</c> 的口径一致）。
+    /// </para>
+    /// </remarks>
+    public string QqDriver { get; init; } = ZipperAIQQ.Channel.QqBot.QqDriver.NapCat;
+
+    /// <summary>
+    /// QQ 官方机器人参数（<c>qqbot</c> 节）。
+    /// </summary>
+    /// <remarks>
+    /// ⚠️ 凭据只从环境变量 / 进程配置读（B1）；AppSecret 加密落库是后续批次的事，
+    /// 因此这里**不提供任何把 secret 写回文件的入口**。
+    /// </remarks>
+    public ZipperAIQQ.Channel.QqBot.QqBotOptions QqBot { get; init; } = new();
+
+    /// <summary>是否走 QQ 官方通道（规范化后的判断，别再各自写字符串比较）。</summary>
+    public bool UseOfficialQq => ZipperAIQQ.Channel.QqBot.QqDriver.IsOfficial(QqDriver);
+
     // ── 发送限速 ──
     /// <summary>全局最短发送间隔（毫秒）。</summary>
     public int SendIntervalMs { get; init; } = 300;
@@ -292,6 +321,17 @@ public sealed record ServerOptions
             },
 
             OtelConsole = Optional("ZIPPER_OTEL_CONSOLE") == "1",
+
+            // ── QQ 平台驱动 + 官方机器人（B1）──
+            // 凭据只走环境变量：B1 不落盘、不回显、不进 YAML（加密落库是后续批次）
+            QqDriver = ZipperAIQQ.Channel.QqBot.QqDriver.Normalize(Optional("ZIPPER_QQ_DRIVER")),
+            QqBot = new ZipperAIQQ.Channel.QqBot.QqBotOptions
+            {
+                AppId = Optional("ZIPPER_QQBOT_APPID") ?? string.Empty,
+                AppSecret = Optional("ZIPPER_QQBOT_SECRET") ?? string.Empty,
+                ApiBase = Optional("ZIPPER_QQBOT_API_BASE") ?? "https://api.bot.qq.com",
+                WebSocketUrl = Optional("ZIPPER_QQBOT_WS_URL") ?? string.Empty,
+            },
         };
     }
 
@@ -303,9 +343,17 @@ public sealed record ServerOptions
     {
         var missing = new List<string>();
 
-        if (string.IsNullOrWhiteSpace(NapCatWebSocketUrl))
+        // NapCat 的 WS 地址只在「NapCat 接管 QQ」时是必需的：
+        // 切到官方通道后它没有意义，不该因为没配它而拒绝启动。
+        if (!UseOfficialQq && string.IsNullOrWhiteSpace(NapCatWebSocketUrl))
         {
             missing.Add("ZIPPER_NAPCAT_WS（或 napcat.wsUrl）");
+        }
+
+        // 反过来：走官方通道时必须配好 AppID / AppSecret
+        if (UseOfficialQq && !QqBot.IsConfigured)
+        {
+            missing.Add("ZIPPER_QQBOT_APPID / ZIPPER_QQBOT_SECRET（qq.driver=official 时必需）");
         }
 
         if (string.IsNullOrWhiteSpace(LlmApiKey))
