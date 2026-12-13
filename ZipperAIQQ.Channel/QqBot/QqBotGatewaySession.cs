@@ -15,6 +15,13 @@ namespace ZipperAIQQ.Channel.QqBot;
 /// 退避循环重新调 <see cref="ConnectAsync"/>。这样"退避策略"只有一份（<c>ReconnectPolicy</c>）。
 /// </para>
 /// <para>
+/// ⚠️ <b>会话是跨连接的</b>：平台每隔 32~119 分钟主动发 <c>op=7</c> 要求重连（实测 2026-12-13 生产日志
+/// 19 次，与业务流量无关，是平台侧的会话轮换）。旧实现每次都当"新会话"重新 Identify（<c>op=2</c>），
+/// 于是轮换那 2 秒里平台推的事件**不补发**、客户端 <c>connected</c> 也跟着翻一次 false/true。
+/// 现在记住 READY 的 <c>session_id</c> 与最后一条 <c>s</c>，重连时优先 <c>op=6</c> Resume —— 补齐断档、
+/// 连接语义上不断，只有 Resume 被拒（会话过期）才退回 Identify。
+/// </para>
+/// <para>
 /// ⚠️ <b>一条连接上只允许一个未完成的 <c>ReceiveAsync</c></b>。
 /// 这里用的是 <see cref="IClientTransport"/> 的**推送式接收循环**（连上后由它自己循环读、逐帧回调），
 /// 所以不存在"我又发了一个 Receive"这种自伤写法 —— 第一版探针就是栽在"带超时的轮询"上：
@@ -30,6 +37,7 @@ internal sealed class QqBotGatewaySession
     private const int OpDispatch = 0;
     private const int OpHeartbeat = 1;
     private const int OpIdentify = 2;
+    private const int OpResume = 6;
     private const int OpReconnect = 7;
     private const int OpInvalidSession = 9;
     private const int OpHello = 10;
@@ -37,6 +45,11 @@ internal sealed class QqBotGatewaySession
 
     /// <summary>Hello 里没有 <c>heartbeat_interval</c> 时的兜底（实测值）。</summary>
     private const int FallbackHeartbeatMs = 41_250;
+
+    /// <summary>
+    /// 等 Resume 结果的上限（秒）：既没有 <c>RESUMED</c> 也没有 <c>op=9</c> 就不再干等，交给上层退避重连。
+    /// </summary>
+    private const int ResumeTimeoutSeconds = 10;
 
     private readonly IClientTransport _transport;
     private readonly IQqBotTokenSource _auth;
@@ -51,6 +64,29 @@ internal sealed class QqBotGatewaySession
     private int _missedAcks;
     private long _lastSeq;
     private bool _hasSeq;
+
+    /// <summary>
+    /// READY 帧里的会话凭据（<c>d.session_id</c>）—— **跨连接保留**，它是 Resume 的唯一凭据。
+    /// </summary>
+    /// <remarks>
+    /// 为什么不在 <see cref="ConnectAsync"/> 里清空：一条连接结束不等于会话结束（平台 op=7 只换连接）。
+    /// 清空的时机只有"平台判定会话无效（op=9）"与"Resume 被拒"，两者都会立刻重新 Identify 换新的。
+    /// </remarks>
+    private volatile string? _sessionId;
+
+    /// <summary>正在等结果的 Resume（<c>true</c> = 已恢复，<c>false</c> = 被拒）。</summary>
+    private volatile TaskCompletionSource<bool>? _resume;
+
+    /// <summary>
+    /// 上一条连接被收摊的时刻：Resume 成功后用它算"断了多久"。
+    /// </summary>
+    /// <remarks>
+    /// ⚠️ 不能用"最近一帧的时间"：新连接的 Hello 会先到，那样算出来的永远是 0 秒。
+    /// 日志要报的是**用户实际感知的断档**（含退避等待），所以锚点只能是旧连接结束的时刻。
+    /// </remarks>
+    private DateTimeOffset _disconnectedAt;
+
+    private volatile bool _wasReconnectRequested;
 
     /// <summary>READY：机器人全局账号（<c>user.id</c>）。</summary>
     public event Action<string>? Ready;
@@ -80,21 +116,50 @@ internal sealed class QqBotGatewaySession
     /// <summary>当前连接是否已建立（WS 层）。</summary>
     public bool IsConnected => _transport.IsConnected;
 
+    /// <summary>平台会话 id（READY 的 <c>session_id</c>）；没有则 <c>null</c>（从没连成功过）。</summary>
+    /// <remarks>上层用它判断"这一次重连值不值得先试 Resume"。</remarks>
+    public string? SessionId => _sessionId;
+
+    /// <summary>
+    /// 最近一次连接是不是被**平台主动要求重连**（<c>op=7</c>）结束的。
+    /// </summary>
+    /// <remarks>上层据此选日志级别：平台轮换是正常事（Information），异常断开才该是 Warning。</remarks>
+    public bool WasReconnectRequested => _wasReconnectRequested;
+
     /// <summary>建立连接并完成握手；失败抛异常（由上层退避重试）。</summary>
-    public async Task ConnectAsync(Uri uri, CancellationToken ct)
+    /// <param name="uri">网关地址。</param>
+    /// <param name="ct">取消令牌。</param>
+    /// <param name="preferResume">
+    /// 有可恢复的会话（<see cref="SessionId"/> + 最后一条 <c>s</c>）时是否优先发 <c>op=6</c> Resume。
+    /// 上层只在"上一次连接真的成功过"时传 <c>true</c>。
+    /// </param>
+    public async Task ConnectAsync(Uri uri, CancellationToken ct, bool preferResume = false)
     {
         ArgumentNullException.ThrowIfNull(uri);
 
         _hello = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
         _heartbeatIntervalMs = 0;
         _missedAcks = 0;
-        _hasSeq = false;
+        _wasReconnectRequested = false;
 
         _transport.EventHandler = OnFrameAsync;
         await _transport.ConnectAsync(uri, null, ct).ConfigureAwait(false);
 
         await WaitHelloAsync(ct).ConfigureAwait(false);
-        await IdentifyAsync(ct).ConfigureAwait(false);
+
+        // ⚠️ 顺序有意义：`_hasSeq` / `_lastSeq` 是**上一个连接**留下的恢复位置，
+        //    必须先读出来再决定走哪条路；走 Identify（新会话）才重置它们。
+        var sessionId = _sessionId;
+        if (preferResume && !string.IsNullOrWhiteSpace(sessionId) && _hasSeq)
+        {
+            await ResumeAsync(sessionId!, _lastSeq, ct).ConfigureAwait(false);
+        }
+        else
+        {
+            _hasSeq = false;
+            await IdentifyAsync(ct).ConfigureAwait(false);
+        }
+
         StartHeartbeat();
 
         _logger.Information(
@@ -110,6 +175,9 @@ internal sealed class QqBotGatewaySession
     /// </remarks>
     public async Task StopAsync()
     {
+        // 断档计时的锚点：Resume 成功后要报"用户实际断了几秒"（含退避等待）
+        _disconnectedAt = DateTimeOffset.UtcNow;
+
         var heartbeatCts = Interlocked.Exchange(ref _heartbeatCts, null);
 
         try
@@ -186,14 +254,14 @@ internal sealed class QqBotGatewaySession
 
     private async Task IdentifyAsync(CancellationToken ct)
     {
-        var token = await _auth.GetTokenAsync(ct).ConfigureAwait(false);
+        var token = await GetAuthorizationAsync(ct).ConfigureAwait(false);
 
         var payload = new JsonObject
         {
             ["op"] = OpIdentify,
             ["d"] = new JsonObject
             {
-                ["token"] = $"QQBot {token}",
+                ["token"] = token,
 
                 // ⚠️ intents 必须精确：全订阅会被回 op=9 + close 4014 disallowed intents（实测）
                 ["intents"] = _options.Intents,
@@ -212,6 +280,123 @@ internal sealed class QqBotGatewaySession
 
         await _transport.SendAsync(payload).ConfigureAwait(false);
         _logger.Debug("已发送 Identify（intents={Intents}）", _options.Intents);
+    }
+
+    /// <summary>
+    /// 发 <c>op=6</c> Resume 并等结果；**被拒就在同一条连接上补发 Identify**。
+    /// </summary>
+    /// <param name="sessionId">上一个会话的 id。</param>
+    /// <param name="seq">上一个会话收到的最后一条 <c>s</c>（平台据此补发断档事件）。</param>
+    /// <param name="ct">取消令牌。</param>
+    /// <remarks>
+    /// 失败三种走法，别混：
+    /// <list type="number">
+    ///   <item>回 <c>RESUMED</c> → 恢复成功（<c>_missedAcks</c> 归零、心跳由调用方起、seq 接上）；</item>
+    ///   <item>回 <c>op=9</c>（或 <c>RESUMED</c> 里明确 <c>resume=false</c>）→ 会话已过期 → 同一条连接补发 Identify；</item>
+    ///   <item>限时内什么都没有 → 抛 <see cref="ChannelUnavailableException"/>，由上层退避重连（让它换一条连接试）。</item>
+    /// </list>
+    /// </remarks>
+    private async Task ResumeAsync(string sessionId, long seq, CancellationToken ct)
+    {
+        var pending = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+        _resume = pending;
+
+        try
+        {
+            var token = await GetAuthorizationAsync(ct).ConfigureAwait(false);
+
+            var payload = new JsonObject
+            {
+                ["op"] = OpResume,
+                ["d"] = new JsonObject
+                {
+                    ["token"] = token,
+                    ["session_id"] = sessionId,
+                    ["seq"] = seq,
+                },
+            };
+
+            await _transport.SendAsync(payload).ConfigureAwait(false);
+            _logger.Debug("已发送 Resume（session={SessionId}，seq={Seq}）", sessionId, seq);
+
+            if (!await WaitResumeResultAsync(pending.Task, ct).ConfigureAwait(false))
+            {
+                // 会话过期：凭据与 seq 都属于旧会话。凭据清掉（别再拿它撞），
+                // seq 由新 READY 重新给 —— Identify 起的新会话要从头算。
+                _sessionId = null;
+                _hasSeq = false;
+                _logger.Information("Resume 被拒（会话已过期），已改走 Identify");
+                await IdentifyAsync(ct).ConfigureAwait(false);
+                return;
+            }
+
+            // 恢复成功：心跳带的是上一个连接最后那条 s，平台从 seq+1 开始补发
+            _lastSeq = seq;
+            _hasSeq = true;
+            Interlocked.Exchange(ref _missedAcks, 0);
+
+            _logger.Information(
+                "QQ 官方网关已恢复会话（Resume），间隔 {Seconds} 秒",
+                DisconnectGapSeconds());
+        }
+        finally
+        {
+            _resume = null;
+        }
+    }
+
+    /// <summary>等 Resume 结果：<c>true</c> = 恢复成功，<c>false</c> = 被拒（op=9）。</summary>
+    private async Task<bool> WaitResumeResultAsync(Task<bool> pending, CancellationToken ct)
+    {
+        ct.ThrowIfCancellationRequested();
+
+        // 上限不能超过上层给的握手预算（ConnectOnceAsync 的 15 s 超时会把整段包住），
+        // 否则"Resume 超时"永远先被外层取消掉，抛出来的就不是 ChannelUnavailableException 了。
+        var budget = Math.Max(1, Math.Min(ResumeTimeoutSeconds, _options.ConnectTimeoutSeconds));
+
+        using var race = CancellationTokenSource.CreateLinkedTokenSource(ct);
+        race.CancelAfter(TimeSpan.FromSeconds(budget));
+
+        Task first;
+        try
+        {
+            var timeout = Task.Delay(Timeout.InfiniteTimeSpan, race.Token);
+            first = await Task.WhenAny(pending, timeout).ConfigureAwait(false);
+        }
+        finally
+        {
+            // 与 WaitHelloAsync 同一口径：谁赢了都在这里收掉定时器
+            race.Cancel();
+        }
+
+        if (first == pending)
+        {
+            return await pending.ConfigureAwait(false);
+        }
+
+        ct.ThrowIfCancellationRequested();
+        throw new ChannelUnavailableException(
+            _platform,
+            $"Resume 在 {budget} s 内没有任何结果（既没有 RESUMED 也没有 op=9）。");
+    }
+
+    /// <summary>协议要求的鉴权串（<c>QQBot {token}</c>）—— Identify 与 Resume **共用这一份**。</summary>
+    private async Task<string> GetAuthorizationAsync(CancellationToken ct)
+    {
+        var token = await _auth.GetTokenAsync(ct).ConfigureAwait(false);
+        return $"QQBot {token}";
+    }
+
+    /// <summary>上一条连接结束到现在过去了多少秒（Resume 日志用；还没断过就是 0）。</summary>
+    private int DisconnectGapSeconds()
+    {
+        if (_disconnectedAt == default)
+        {
+            return 0;
+        }
+
+        var gap = (DateTimeOffset.UtcNow - _disconnectedAt).TotalSeconds;
+        return gap <= 0 ? 0 : (int)Math.Round(gap);
     }
 
     private void StartHeartbeat()
@@ -295,11 +480,22 @@ internal sealed class QqBotGatewaySession
                 break;
 
             case OpReconnect:
-                _logger.Warning("网关要求重连（op=7）");
+                // 平台侧的会话轮换（实测 32~119 分钟一次、与业务流量无关）：不是故障，
+                // 以前这条打 Warning，用户日志里看到的"老是断开"就是它。
+                _wasReconnectRequested = true;
+                _logger.Information("平台要求重连（op=7，正常轮换），准备恢复会话");
                 _ = AbortAsync();
                 break;
 
             case OpInvalidSession:
+                if (_resume is { } resume)
+                {
+                    // Resume 正在等结果：op=9 = 会话已失效。交给 ResumeAsync 在**同一条连接**上补发 Identify，
+                    // 这里不能再走 ReIdentifyAsync（两条路同时补发 Identify 会被平台判重复）。
+                    resume.TrySetResult(false);
+                    break;
+                }
+
                 _logger.Warning("网关判定会话无效（op=9），重新 Identify");
                 _ = ReIdentifyAsync();
                 break;
@@ -333,8 +529,23 @@ internal sealed class QqBotGatewaySession
 
         try
         {
+            // RESUMED 不是业务事件：只对正在等结果的 Resume 有意义，绝不往上游漏（漏下去会变成一条
+            // NoticeType.Unknown 通知，把"连接恢复"当成人际事件推给编排层）。
+            if (string.Equals(type, QqBotEventMapper.ResumedType, StringComparison.Ordinal))
+            {
+                HandleResumed(data);
+                return;
+            }
+
             if (string.Equals(type, QqBotEventMapper.ReadyType, StringComparison.Ordinal))
             {
+                // 会话凭据：跨连接保留，重连时 Resume 用它换回同一个会话（断档事件会被补发）
+                var sessionId = QqBotJson.ReadOptional(data, "session_id");
+                if (!string.IsNullOrWhiteSpace(sessionId))
+                {
+                    _sessionId = sessionId;
+                }
+
                 var selfId = QqBotJson.ReadOptional(data["user"] as JsonObject, "id");
                 if (!string.IsNullOrWhiteSpace(selfId))
                 {
@@ -351,6 +562,31 @@ internal sealed class QqBotGatewaySession
             // 一条事件处理失败不该把整条连接搞崩
             _logger.Error(ex, "处理 {Type} 事件时出错", type);
         }
+    }
+
+    /// <summary>
+    /// <c>RESUMED</c>：只有<b>明确</b>写 <c>resume=false</c> 才算被拒（平台正常成功时 <c>d</c> 就是空对象，
+    /// 把它当失败会让每次 op=7 都退回 Identify —— 正是本次要修的病）。
+    /// </summary>
+    private void HandleResumed(JsonObject data)
+    {
+        var resume = _resume;
+        if (resume is null)
+        {
+            // 恢复完成后平台可能再补一帧（或不请自来）：不需要处理，但留痕便于对日志
+            _logger.Debug("收到非等待期的 RESUMED 帧（忽略）");
+            return;
+        }
+
+        if (data["resume"] is JsonValue flag
+            && flag.TryGetValue<bool>(out var accepted)
+            && !accepted)
+        {
+            resume.TrySetResult(false);
+            return;
+        }
+
+        resume.TrySetResult(true);
     }
 
     private async Task ReIdentifyAsync()
