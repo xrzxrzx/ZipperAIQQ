@@ -15,7 +15,7 @@ public static class WebSearchTool
         ArgumentNullException.ThrowIfNull(provider);
 
         yield return AIFunctionFactory.Create(
-            async (string query, int? topK, CancellationToken ct) =>
+            async (string query, int? topK = null, CancellationToken ct = default) =>
             {
                 if (string.IsNullOrWhiteSpace(query))
                 {

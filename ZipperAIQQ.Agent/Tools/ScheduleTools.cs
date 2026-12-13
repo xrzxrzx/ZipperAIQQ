@@ -63,7 +63,7 @@ public static class ScheduleTools
     private static AIFunction CreateCreate(ToolCallContext context, IPermissionGate gate, IScheduleStore store)
     {
         return AIFunctionFactory.Create(
-            async (string when, string content, string? mentionUser, int? repeatMinutes, string? target, bool? allowDuplicate) =>
+            async (string when, string content, string? mentionUser = null, int? repeatMinutes = null, string? target = null, bool? allowDuplicate = null) =>
             {
                 if (Deny(gate, context) is { } denied)
                 {

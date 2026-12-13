@@ -63,7 +63,7 @@ public static class MessageTools
         var cap = Math.Clamp(maxResults, 1, 50);
 
         yield return AIFunctionFactory.Create(
-            async (string keyword, int? limit, string? from, string? to, CancellationToken ct) =>
+            async (string keyword, int? limit = null, string? from = null, string? to = null, CancellationToken ct = default) =>
             {
                 if (string.IsNullOrWhiteSpace(keyword))
                 {
@@ -122,7 +122,7 @@ public static class MessageTools
                 "参数：from、to，格式 `yyyy-MM-dd HH:mm`（本地时间）。");
 
         yield return AIFunctionFactory.Create(
-            async (int? count, CancellationToken ct) =>
+            async (int? count = null, CancellationToken ct = default) =>
             {
                 var take = Math.Clamp(count ?? 20, 1, cap);
                 var rows = await store.GetRecentAsync(chat.SessionId, take, ct).ConfigureAwait(false);
@@ -143,7 +143,7 @@ public static class MessageTools
         if (allowCrossSession)
         {
             yield return AIFunctionFactory.Create(
-                async (string keyword, string? platform, int? limit, CancellationToken ct) =>
+                async (string keyword, string? platform = null, int? limit = null, CancellationToken ct = default) =>
                 {
                     if (string.IsNullOrWhiteSpace(keyword))
                     {
