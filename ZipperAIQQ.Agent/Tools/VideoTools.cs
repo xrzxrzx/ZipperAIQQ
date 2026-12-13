@@ -92,7 +92,8 @@ public static class VideoTools
                     [
                         new TextContent(
                             "看不出要处理哪条视频：请给出作品 id（19 位数字）、视频链接，"
-                            + "或直接抄我上一条消息里 `[视频 id=…]` 那一段。")
+                            + "或直接抄我上一条消息里的占位符：`[视频 id=…]`、`[分享:标题（id=…）]`、"
+                            + "`[分享卡片（id=…）]` —— 括号里的 id 就是要的参数。")
                     ];
                 }
 
@@ -145,11 +146,13 @@ public static class VideoTools
             name: VideoToolName,
             description:
                 "看抖音视频的画面：按时间点抽帧并把图片给你（首帧 / 等分 N 张 / 指定区间 N 张）。\n" +
-                "参数：reference（作品 id、视频链接，或消息里的 `[视频 id=…]`）、" +
+                "参数：reference（作品 id、视频链接，或消息里的占位符 " +
+                "`[视频 id=…]` / `[分享:标题（id=…）]` / `[分享卡片（id=…）]` —— 抄括号里的 id）、" +
                 "mode（first 只截首帧 / even 等分（默认）/ range 区间内等分）、" +
                 $"count（张数，默认 {DefaultFrameCount}，最多 {HardMaxFrameCount}）、" +
                 "start / end（秒，仅 mode=range 用）。\n" +
-                "抽的是这条视频本身的画面；每张会标明真实时间点（mm:ss），回答时按那个时间说。");
+                "抽的是这条视频本身的画面；每张会标明真实时间点（mm:ss），回答时按那个时间说。\n" +
+                "别人分享给你的视频会以 `[分享:…（id=…）]` 出现在消息里 —— 那个 id 可以直接传进来。");
     }
 
     // ───────────── 听人声 ─────────────
@@ -171,7 +174,8 @@ public static class VideoTools
                 if (!VideoReference.TryParseItemId(reference, out var itemId))
                 {
                     return "看不出要转写哪条视频：请给出作品 id（19 位数字）、视频链接，"
-                           + "或直接抄我上一条消息里 `[视频 id=…]` 那一段。";
+                           + "或直接抄我上一条消息里的占位符：`[视频 id=…]`、`[分享:标题（id=…）]`、"
+                           + "`[分享卡片（id=…）]` —— 括号里的 id 就是要的参数。";
                 }
 
                 if (start < 0 || end < 0 || (end > 0 && end <= start))
@@ -194,7 +198,8 @@ public static class VideoTools
             name: TranscriptToolName,
             description:
                 "把抖音视频里的人声转成带时间戳的文字（只认人声：纯音乐段落会说「无人声」）。\n" +
-                "参数：reference（作品 id / 视频链接 / `[视频 id=…]`）、" +
+                "参数：reference（作品 id / 视频链接 / 占位符 `[视频 id=…]`、" +
+                "`[分享:标题（id=…）]`、`[分享卡片（id=…）]`）、" +
                 "start / end（秒，可只转一小段；都留 0 = 从头开始，长度受服务端上限约束）。\n" +
                 "转写走云端 ASR（会按时长计费），只在确实需要「他说了什么」时用；看画面请用 douyin_video。");
     }
