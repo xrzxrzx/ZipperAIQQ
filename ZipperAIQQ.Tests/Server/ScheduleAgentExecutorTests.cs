@@ -165,6 +165,23 @@ public sealed class ScheduleAgentExecutorTests
     }
 
     [Fact]
+    public async Task Agent_sent_only_the_sentinel_is_still_skipped()
+    {
+        // BUG-10：模型偶尔先调 send_message("SKIP") 再输出 SKIP。
+        // 那种"发出去的只有哨兵"的轮次不能记成 Sent —— 否则主人收到一条 SKIP，
+        // 执行记录还写着"已发送"，事后完全查不出问题。
+        var agent = new FakeAgent { Result = () => new AgentRunResult("SKIP", 1) };
+        var (executor, channel, executions) = Create(agent);
+
+        var result = await executor.ExecuteAsync(SampleTask, CancellationToken.None);
+
+        Assert.Equal(ScheduleExecutionOutcome.SkippedByAgent, result.Outcome);
+        Assert.Contains("SKIP", result.Detail);
+        Assert.Empty(channel.Sent);
+        Assert.Equal("SkippedByAgent", Assert.Single(executions.Rows).Outcome);
+    }
+
+    [Fact]
     public async Task Timeout_falls_back_to_sending_the_original_content()
     {
         var agent = new FakeAgent { WaitForever = true };

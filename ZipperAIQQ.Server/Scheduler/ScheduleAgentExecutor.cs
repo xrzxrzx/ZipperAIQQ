@@ -1,6 +1,7 @@
 using Serilog;
 using ZipperAIQQ.Agent;
 using ZipperAIQQ.Agent.Cost;
+using ZipperAIQQ.Agent.Reply;
 using ZipperAIQQ.Channel;
 using ZipperAIQQ.Channel.Models;
 using ZipperAIQQ.Core.Time;
@@ -25,6 +26,15 @@ public enum ScheduleExecutionOutcome
 
     /// <summary>目标通道熔断中，本轮直接跳过（不算失败、不触发提醒）。</summary>
     ChannelDownSkipped = 4,
+
+    /// <summary>
+    /// 主动消息被平台拒（无权限 / 超配额）——**直接失败，不重试**（Q-4 已定）。
+    /// </summary>
+    /// <remarks>
+    /// 与 <see cref="Failed"/> 的区别就是"要不要重试"：无权限重试一百次还是没权限，
+    /// 超频控延后重试只会变成"过一会儿莫名冒一句"。<see cref="Detail"/> 带可读原因。
+    /// </remarks>
+    ProactiveBlocked = 5,
 }
 
 public sealed record ScheduleExecutionResult(ScheduleExecutionOutcome Outcome, string? Detail);
@@ -55,13 +65,15 @@ public sealed class ScheduleAgentExecutor : IScheduleExecutor
     private readonly IScheduleExecutionStore _executions;
     private readonly ILogger _logger;
     private readonly ZipperAIQQ.Server.Channels.ChannelHealthRegistry? _health;
+    private readonly ZipperAIQQ.Server.Channels.IProactiveSendGuard? _proactive;
 
     public ScheduleAgentExecutor(
         IChatAgentPool agents,
         IMessageChannel channel,
         IScheduleExecutionStore executions,
         ILogger logger,
-        ZipperAIQQ.Server.Channels.ChannelHealthRegistry? health = null)
+        ZipperAIQQ.Server.Channels.ChannelHealthRegistry? health = null,
+        ZipperAIQQ.Server.Channels.IProactiveSendGuard? proactive = null)
     {
         ArgumentNullException.ThrowIfNull(agents);
         ArgumentNullException.ThrowIfNull(channel);
@@ -73,6 +85,7 @@ public sealed class ScheduleAgentExecutor : IScheduleExecutor
         _executions = executions;
         _logger = logger;
         _health = health;
+        _proactive = proactive;
     }
 
     /// <summary>等 Agent 决策的上限。</summary>
@@ -96,6 +109,22 @@ public sealed class ScheduleAgentExecutor : IScheduleExecutor
                 ct).ConfigureAwait(false);
         }
 
+        // B4：定时任务到点发的是**主动消息**（没有 msg_id），官方平台要先查开关。
+        // 放在投 Agent **之前**：开关关着时白叫一次模型，钱和时间都白花。
+        var gate = await CheckProactiveAsync(task, ct).ConfigureAwait(false);
+        if (!gate.Allowed)
+        {
+            _logger.Warning(
+                "定时任务 #{Id} 的主动消息被拦下（不重试）：{Reason}",
+                task.Id, gate.Reason);
+
+            return await RecordAsync(
+                task,
+                ScheduleExecutionOutcome.ProactiveBlocked,
+                gate.Reason,
+                ct).ConfigureAwait(false);
+        }
+
         using var scheduleScope = ScheduleExecutionScope.Begin();
         using var purposeScope = CallPurposeScope.Begin(CallPurpose.SchedulePolish);
 
@@ -103,7 +132,9 @@ public sealed class ScheduleAgentExecutor : IScheduleExecutor
             $"【定时任务 #{task.Id} 到点】这是你之前给自己/主人的提醒，原内容如下：\n" +
             $"「{task.Content}」\n" +
             "请结合当前对话与人设，决定要不要发、发什么、分几条发（用 send_message）。" +
-            "如果确实已经没有提醒的必要（例如对方刚刚已经做过），就只输出 SKIP，不要发消息。";
+            "如果确实已经没有提醒的必要（例如对方刚刚已经做过），就只输出 SKIP，不要发消息。" +
+            "注意：SKIP 是**给程序的沉默信号**，不是一句要给对方看的话 —— " +
+            "不要用 send_message 把它发出去，也不要把它写进任何消息正文。";
 
         using var timeoutCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
         timeoutCts.CancelAfter(DecisionTimeout);
@@ -123,6 +154,18 @@ public sealed class ScheduleAgentExecutor : IScheduleExecutor
                     },
                     timeoutCts.Token)
                 .ConfigureAwait(false);
+
+            // BUG-10：SKIP 是给程序的沉默信号。模型偶尔会先调 send_message("SKIP") 再输出 SKIP，
+            // 那种"发出去的只有哨兵"的轮次不能记成 Sent（否则主人收到一条 SKIP，执行记录还写着已发送）。
+            if (ReplySilence.IsSilence(result.FinalText))
+            {
+                var silentDetail = result.MessagesSent > 0
+                    ? $"Agent 判定无需提醒（沉默信号 SKIP：本轮发出的 {result.MessagesSent} 条只含哨兵，按未发送处理）"
+                    : "Agent 判定无需提醒（沉默信号 SKIP）";
+
+                return await RecordAsync(task, ScheduleExecutionOutcome.SkippedByAgent, silentDetail, ct)
+                    .ConfigureAwait(false);
+            }
 
             if (result.MessagesSent > 0)
             {
@@ -168,6 +211,25 @@ public sealed class ScheduleAgentExecutor : IScheduleExecutor
             .ConfigureAwait(false);
 
         return new ScheduleExecutionResult(outcome, detail);
+    }
+
+    /// <summary>
+    /// 主动消息预检（B4 / Q-4）。
+    /// </summary>
+    /// <remarks>
+    /// 没有守卫就放行：<c>qq</c> / <c>douyin</c> 与不走容器的单测都是这条路（要求 5：既有行为不能变）。
+    /// </remarks>
+    private async Task<ZipperAIQQ.Server.Channels.ProactiveSendCheck> CheckProactiveAsync(
+        ScheduledTask task, CancellationToken ct)
+    {
+        if (_proactive is null)
+        {
+            return ZipperAIQQ.Server.Channels.ProactiveSendCheck.Ok;
+        }
+
+        return await _proactive
+            .CheckAsync(task.Chat, ZipperAIQQ.Server.Channels.SendSemantics.Proactive, ct)
+            .ConfigureAwait(false);
     }
 
     private static IReadOnlyList<MessageSegment> BuildSegments(ScheduledTask task)

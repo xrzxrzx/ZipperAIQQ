@@ -26,6 +26,19 @@ public sealed class PermissionGate : IPermissionGate
             [ToolCapability.WriteProfile] = Role.Admin,
             [ToolCapability.SendPoke] = Role.Admin,
             [ToolCapability.SendToOtherSession] = Role.Admin,
+            // 媒体接口只读图 / 只写本地文件，不对外发内容 —— 硬底线就是 Normal
+            [ToolCapability.MediaRead] = Role.Normal,
+            [ToolCapability.MediaSpeak] = Role.Normal,
+            // 邮件双通道（B3）：读的是**私人信件**，两条都不能放宽到管理员以下
+            [ToolCapability.MailRead] = Role.Admin,
+            [ToolCapability.MailRaw] = Role.Admin,
+            // 视频理解（B4）：要下整条视频 + 调 ASR（按时长计费），不放宽到管理员以下
+            [ToolCapability.MediaVideo] = Role.Admin,
+            // 读评论（B5）：公开内容、无对外动作；但它会把共享浏览器导航离开私信页，
+            // 所以硬底线是白名单（能配给谁用，但不能配成"所有人都能翻评论区"）
+            [ToolCapability.CommentRead] = Role.Whitelist,
+            // 回评论（B5）：挂在主人账号下的对外发言，硬底线管理员 —— 不许放宽
+            [ToolCapability.CommentWrite] = Role.Admin,
         };
 
     /// <summary>默认最低角色（M1 的「预置默认允许集」，FR-6.7）。</summary>
@@ -44,6 +57,19 @@ public sealed class PermissionGate : IPermissionGate
             [ToolCapability.WriteProfile] = Role.Admin,
             [ToolCapability.SendPoke] = Role.Admin,
             [ToolCapability.SendToOtherSession] = Role.Admin,
+            // 媒体接口：方案 G6 定「默认 Normal」；代价是平台计费，靠工具页开关控制
+            [ToolCapability.MediaRead] = Role.Normal,
+            [ToolCapability.MediaSpeak] = Role.Normal,
+            // 邮件：画面默认给管理员；原文默认只给主人（"主人 + 管理员"里的最高那档才是默认）
+            [ToolCapability.MailRead] = Role.Admin,
+            [ToolCapability.MailRaw] = Role.Owner,
+            // 视频：方案 B4 没定档，按「成本面」默认只给管理员（群里任何人发视频都能触发一串下载+转写）
+            [ToolCapability.MediaVideo] = Role.Admin,
+            // 读评论：评论是公开内容，但读一次要让共享浏览器离开私信页（入站会短暂中断）
+            // ⇒ 默认只给管理员，按需在工具页放开（硬底线是白名单）
+            [ToolCapability.CommentRead] = Role.Admin,
+            // 回评论：**代替主人对外发言**，默认只给主人（管理员能执行但默认不给，要显式配）
+            [ToolCapability.CommentWrite] = Role.Owner,
         };
 
     private readonly IReadOnlyDictionary<ToolCapability, Role> _minRoles;
@@ -117,6 +143,12 @@ public sealed class PermissionGate : IPermissionGate
         ToolCapability.Schedule => "定时任务",
         ToolCapability.CrossSessionHistory => "跨会话检索",
         ToolCapability.QueryContacts => "跨平台通讯录",
+        ToolCapability.MediaRead => "识别图片文字",
+        ToolCapability.MediaSpeak => "文本转语音",
+        ToolCapability.MailRead => "查看邮件画面",
+        ToolCapability.MailRaw => "读取邮件原文",
+        ToolCapability.CommentRead => "读抖音评论区",
+        ToolCapability.CommentWrite => "回抖音评论",
         _ => capability.ToString(),
     };
 }

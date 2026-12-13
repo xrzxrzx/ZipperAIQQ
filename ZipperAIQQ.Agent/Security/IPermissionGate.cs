@@ -10,6 +10,19 @@ public sealed record ToolCallContext
     public required ChatRef Chat { get; init; }
     public required SenderInfo Sender { get; init; }
     public required Role Role { get; init; }
+
+    /// <summary>
+    /// 本轮合并进来的原始消息（含图片等段，按时间正序）。空表示这一轮没有入站消息（如定时任务）。
+    /// </summary>
+    /// <remarks>
+    /// 门禁判定的输入是 <see cref="Role"/>，这个字段不参与判定 ——
+    /// 它存在是因为有些工具要**处理对方刚发来的东西**（<c>gallery_save</c> 存"这条消息里的图"）。
+    /// 由平台注入，模型伪造不了。
+    /// </remarks>
+    public IReadOnlyList<IncomingMessage> Batch { get; init; } = [];
+
+    /// <summary>当前这条消息的段（与 <see cref="Batch"/> 最后一条同源，省得工具自己再取一次）。</summary>
+    public IReadOnlyList<MessageSegment> Segments { get; init; } = [];
 }
 
 /// <summary>权限判定结果。</summary>

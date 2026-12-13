@@ -3,6 +3,42 @@
 本项目遵循 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，
 版本号遵循 [语义化版本](https://semver.org/lang/zh-CN/)。
 
+## [0.7.0] - 2026-12-13
+
+完整的发布说明见 [`docs/发布/v0.7.0.md`](docs/发布/v0.7.0.md)。
+
+### Added
+- **QQ 官方机器人平台通道**（平台标识 `qqbot`）：v2 API + 官方网关（`intents=1<<25`）、markdown 出站、媒体上传、
+  主动消息预检；凭据在客户端配置并加密落库
+- **QQ 网关 Resume**：平台发 `op=7` 要求重连时续用原会话（补断档、不再每次重开新会话丢事件）
+- **抖音视频理解**：抽帧（首帧 / 等分 / 区间）与人声转写，`douyin_video` / `douyin_transcript`
+- **抖音评论区**：读评论、回评论（写闸门默认关）、评论 @ 通知帧与「记录 / 自动回」两个默认关的开关
+- **抖音语音**：sidecar 递出音频地址 → `RecordSegment` → ASR 转成文字（8 秒墙钟、不重试）
+- **图库**：`gallery_list` / `gallery_save` 与 `[图:名字]` 发图，替代原先的 QQ 系统表情表
+- **抖音通道看护四态**：WS 断开 / WS 在但静默超阈值 / 登录态异常 / 页面崩溃；阈值与重启命令可配，
+  部署侧另带每 5 分钟看门狗
+- **工具**：跨平台通讯录 `query_contacts`、邮件原文、视频 / 语音 / OCR / TTS、跨会话召回 `recall_related`
+- 客户端：第三方平台接入页（邮件 / 抖音）、额度闸门卡、主人改从私聊列表选
+
+### Changed
+- 抖音底座默认切到 `driver=web`；发送频率按 G5 参数下调并加 per-target 令牌桶
+- 轮次机制：插话（steer）注入后没落地的改为**退回队列、下一轮真正回复**；补 `turn.steer` / `turn.followup` 指标
+- 工具的可空参数一律带默认值（MEAI 按"有没有默认值"判必填，`search_history` 曾因此只要不传时间范围就必抛）
+- 人设：`config/persona.md` 不再出厂，缺失或为空时用服务端内置兜底文案
+
+### Removed
+- **NapCat / OneBot 11 通道**（破坏性）：`qq.driver=napcat` 现在**启动即失败**；留档在 tag
+  `archive/napcat-onebot-2026-12` / 分支 `archive/napcat`，取回步骤见 `docs/99-归档/NapCat-OneBot通道归档.md`
+- **QQ 系统表情表**（破坏性）：删除 `config/faces.qq.json`、`list_faces`、`paths.faces`；
+  发图改走图库 `[图:名字]`（`[表情:名字]` 保留为历史别名）
+
+### Fixed
+- 定时任务把沉默哨兵 `SKIP` 当成一条消息发给主人
+- 表情标记以字面量 `[表情:猫猫得意]` / `[表情]` 发出去
+- 连发合并只取最后一条的段，导致「先发图、再说话」时图片丢失
+- 客户端额度闸门开关被 500ms 心跳弹回
+- 抖音 sidecar 页面崩溃后进程退出、只能人工拉起
+- `search_history` 不传 `from` / `to` 必抛异常
 ## [0.6.0] - 2026-11-06
 
 完整的发布说明见 [`docs/发布/v0.6.0.md`](docs/发布/v0.6.0.md)。

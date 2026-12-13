@@ -34,7 +34,7 @@ namespace ZipperAIQQ.Server.Channels;
 /// 不实现的话那些工具会在调用时才炸。多平台下的按平台查询属于 S3-C（决策四）。
 /// </para>
 /// </remarks>
-public sealed class CompositeMessageChannel : IMessageChannel, IContactDirectory
+public sealed class CompositeMessageChannel : IMessageChannel, IContactDirectory, ISendNoticeSink
 {
     private readonly IReadOnlyList<IMessageChannel> _channels;
     private readonly Dictionary<string, IMessageChannel> _byPlatform;
@@ -131,6 +131,19 @@ public sealed class CompositeMessageChannel : IMessageChannel, IContactDirectory
         }
     }
 
+    /// <summary>
+    /// **按平台**取能力（独立审查 P1-7：并集不能用来判断"这个平台能不能"）。
+    /// </summary>
+    /// <remarks>
+    /// 并集是"整条复合通道能做什么"，用来**过滤工具**就错了：同时接了 NapCat（有表情）
+    /// 与官方平台（没有表情）时，并集里有 <c>Face</c>，官方会话里照样看得见表情工具。
+    /// 找不到该平台时返回 <see cref="ChannelCapabilities.None"/>（宁可少给，也不要给错）。
+    /// </remarks>
+    public ChannelCapabilities CapabilitiesFor(string platform) =>
+        _byPlatform.TryGetValue(platform, out var channel)
+            ? channel.CapabilitiesFor(platform)
+            : ChannelCapabilities.None;
+
     /// <summary>并行启动所有子通道；单个失败只记日志（不拖垮其他平台）。</summary>
     public async Task StartAsync(CancellationToken ct = default)
     {
@@ -196,6 +209,37 @@ public sealed class CompositeMessageChannel : IMessageChannel, IContactDirectory
         }
 
         return target.SendAsync(message, ct);
+    }
+
+    /// <inheritdoc />
+    /// <remarks>
+    /// 只有**真的实现了** <see cref="ISendNoticeSink"/> 的子通道才有降级可言
+    /// （QQ 没有这个概念，返回 <c>null</c> 而不是编一个）。
+    /// </remarks>
+    public string? TakeLastDegraded(string platform, string sessionId)
+    {
+        if (string.IsNullOrWhiteSpace(platform))
+        {
+            return null;
+        }
+
+        if (!_byPlatform.TryGetValue(platform, out var channel))
+        {
+            return null;
+        }
+
+        return channel is ISendNoticeSink sink ? sink.TakeLastDegraded(platform, sessionId) : null;
+    }
+
+    /// <inheritdoc />
+    public string? TakeLastDelivery(string platform, string sessionId)
+    {
+        if (string.IsNullOrWhiteSpace(platform) || !_byPlatform.TryGetValue(platform, out var channel))
+        {
+            return null;
+        }
+
+        return channel is ISendNoticeSink sink ? sink.TakeLastDelivery(platform, sessionId) : null;
     }
 
     /// <summary>把一条子通道的事件搬进合并流；该通道断了不影响其他通道。</summary>

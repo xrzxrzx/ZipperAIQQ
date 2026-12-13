@@ -120,6 +120,9 @@ public sealed class ServerOptionsTests
         var options = new ServerOptions
         {
             NapCatWebSocketUrl = "ws://127.0.0.1:3001",
+            // B6：official 是默认（也是唯一）驱动 ⇒ qqbot 凭据成了必需项；
+            // NapCat 的 wsUrl 反而不再参与校验（字段只为旧 yaml 保留）。
+            QqBot = new ZipperAIQQ.Channel.QqBot.QqBotOptions { AppId = "app", AppSecret = "secret" },
             LlmApiKey = "k",
             LlmBaseUrl = "https://example.test",
             LlmModel = "m",
@@ -139,9 +142,11 @@ public sealed class ServerOptionsTests
             LlmModel = string.Empty,
         };
 
-        var ex = Assert.Throws<InvalidOperationException>(options.ValidateRequired);
+        var ex = Assert.Throws<InvalidOperationException>(() => options.ValidateRequired());
 
-        Assert.Contains("ZIPPER_NAPCAT_WS", ex.Message);
+        // NapCat 的 wsUrl 不再是必需项（B6），报的是官方通道的凭据
+        Assert.DoesNotContain("ZIPPER_NAPCAT_WS", ex.Message);
+        Assert.Contains("ZIPPER_QQBOT_APPID", ex.Message);
         Assert.Contains("ZIPPER_LLM_APIKEY", ex.Message);
         Assert.Contains("ZIPPER_LLM_BASEURL", ex.Message);
         Assert.Contains("ZIPPER_LLM_MODEL", ex.Message);
@@ -156,6 +161,8 @@ public sealed class ServerOptionsTests
         File.WriteAllText(path, """
             napcat:
               wsUrl: "ws://127.0.0.1:3999"
+            qqbot:
+              appId: "1000000001"
             llm:
               apiKey: "yaml-key"
               baseUrl: "https://yaml.test"
@@ -164,12 +171,15 @@ public sealed class ServerOptionsTests
 
         try
         {
+            // appSecret 只从环境变量来（刻意的：明文不落 yaml），所以这里借一个临时值
+            using var secret = QqBotTestEnv.WithAppSecret();
             var options = ServerConfigLoader.Load(path);
 
             Assert.Equal("ws://127.0.0.1:3999", options.NapCatWebSocketUrl);
             Assert.Equal("yaml-key", options.LlmApiKey);
             Assert.Equal("https://yaml.test", options.LlmBaseUrl);
             Assert.Equal("yaml-model", options.LlmModel);
+            Assert.Equal("official", options.QqDriver);
         }
         finally
         {

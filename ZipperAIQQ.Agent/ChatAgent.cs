@@ -2,9 +2,10 @@ using System.Diagnostics;
 using Microsoft.Extensions.AI;
 using Serilog;
 using ZipperAIQQ.Agent.Events;
-using ZipperAIQQ.Agent.Faces;
+using ZipperAIQQ.Agent.Gallery;
 using ZipperAIQQ.Agent.Llm;
 using ZipperAIQQ.Agent.Cost;
+using ZipperAIQQ.Agent.Express;
 using ZipperAIQQ.Agent.Length;
 using ZipperAIQQ.Agent.Steering;
 using ZipperAIQQ.Agent.Memory;
@@ -41,7 +42,7 @@ public sealed class ChatAgent : IChatAgent
     private readonly IChatClientProvider _clients;
     private readonly IMessageChannel _channel;
     private readonly IMessageStore _store;
-    private readonly FaceCatalog _faces;
+    private readonly ImageGallery _gallery;
 
     /// <summary>会话级发送节流：保证两次真正发出去之间至少隔 MinSendIntervalMs。</summary>
     private readonly SendThrottle _sendThrottle = new();
@@ -56,12 +57,20 @@ public sealed class ChatAgent : IChatAgent
     private readonly Search.IWebSearchProvider? _webSearch;
     private readonly Media.IImageFetcher? _imageFetcher;
     private readonly Media.IImageConverter? _imageConverter;
+    private readonly Media.IDeepSeekMediaClient? _media;
+    private readonly int _mediaUploadMaxBytes;
+    private readonly Tools.IToolUsageSink? _toolUsage;
+    private readonly Mail.IMailReader? _mailReader;
+    private readonly Media.IVideoReader? _videoReader;
+    private readonly Comments.ICommentReader? _commentReader;
+    private readonly Comments.ICommentReplier? _commentReplier;
     private readonly Storage.Config.IConfigStore _configs;
     private readonly Storage.Settings.IRuntimeSettingsStore _settings;
     private readonly IRoleResolver _roles;
     private readonly IChannelHealthLookup? _channelHealth;
     private readonly ReplyLengthOptions? _replyLength;
     private readonly IReplyModeDecider? _replyModes;
+    private readonly IExpressSettingsSource? _express;
     private readonly Func<string, SteerQueue>? _steerQueues;
 
     /// <summary>按平台查主人（Server 用 AccessSettings 实现）；不传时退回旧键逻辑。</summary>
@@ -98,7 +107,7 @@ public sealed class ChatAgent : IChatAgent
         _clients = deps.Client;
         _channel = deps.Channel;
         _store = deps.Store;
-        _faces = deps.Faces;
+        _gallery = deps.Gallery;
         _retriever = deps.Retriever;
         _summaries = deps.Summaries;
         _summaryStore = deps.SummaryStore;
@@ -110,12 +119,23 @@ public sealed class ChatAgent : IChatAgent
         _webSearch = deps.WebSearch;
         _imageFetcher = deps.ImageFetcher;
         _imageConverter = deps.ImageConverter;
+        _media = deps.Media;
+        _toolUsage = deps.ToolUsage;
+        _mailReader = deps.MailReader;
+        _videoReader = deps.VideoReader;
+        _commentReader = deps.CommentReader;
+        _commentReplier = deps.CommentReplier;
+        // 0 = 组合根没注入（测试或旧调用点）：按服务端的保守默认兜底，别退化成「1 字节上限」
+        _mediaUploadMaxBytes = deps.MediaUploadMaxBytes > 0
+            ? deps.MediaUploadMaxBytes
+            : 20 * 1024 * 1024;
         _configs = configs;
         _settings = settings;
         _roles = deps.Roles;
         _channelHealth = deps.ChannelHealth;
         _replyLength = deps.ReplyLength;
         _replyModes = deps.ReplyModes;
+        _express = deps.Express;
         _steerQueues = deps.SteerQueues;
         _ownerLookup = deps.OwnerLookup;
         _workspace = deps.Workspace;
@@ -195,17 +215,56 @@ public sealed class ChatAgent : IChatAgent
 
         await _lock.WaitAsync(ct).ConfigureAwait(false);
         var turn = Stopwatch.StartNew();
+
+        // BUG-06：本轮绑定会话的引导队列。它是「插话有没有落地」的唯一记账处：
+        // 发送成功 → Commit（生效）；轮末（含异常 / 超时提前返回）→ 把没落地的退回队列。
+        var steerQueue = _steerQueues?.Invoke(SessionId);
+
         try
         {
-            return await RunCoreAsync(request, ct).ConfigureAwait(false);
+            return await RunCoreAsync(request, steerQueue, ct).ConfigureAwait(false);
         }
         finally
         {
+            // 放在释放锁之前：让退回的插话在下一轮开始前就已经在队列里
+            RollbackUnusedSteer(steerQueue);
             turn.Stop();
             _lock.Release();
             await RecordTurnAsync(turn.Elapsed).ConfigureAwait(false);
             TriggerCompressionInBackground();
         }
+    }
+
+    /// <summary>
+    /// 轮末兜底（BUG-06）：把「注入进去了、却一条消息都没发出去」的插话退回队列。
+    /// </summary>
+    /// <remarks>
+    /// <para>
+    /// 退回而**不是**在这里代发：一条插话变成两条回复就是重复，用户会看到同一句话两遍。
+    /// 退回队列后由轮次协调器（<c>TurnCoordinator</c>）收轮时并进 pending，
+    /// 下一轮作为一条正常消息被真正回复 —— 这才是用户能看见的「插话有反应」。
+    /// </para>
+    /// <para>
+    /// <see cref="SteerQueue.RollbackInFlight"/> 幂等：同一条插话只退一次，重复调返回空。
+    /// 没绑定队列（测试 / 旧调用点）时整个方法是空操作。
+    /// </para>
+    /// </remarks>
+    private void RollbackUnusedSteer(SteerQueue? steerQueue)
+    {
+        if (steerQueue is null)
+        {
+            return;
+        }
+
+        var unused = steerQueue.RollbackInFlight();
+        if (unused.Count == 0)
+        {
+            return;
+        }
+
+        _logger.Information(
+            "会话 {SessionId} 有 {Count} 条插话注入后没发出任何消息，已退回队列等下一轮回复",
+            SessionId, unused.Count);
     }
 
     /// <summary>
@@ -284,10 +343,11 @@ public sealed class ChatAgent : IChatAgent
         }, CancellationToken.None);
     }
 
-    private async Task<AgentRunResult> RunCoreAsync(AgentRunRequest request, CancellationToken ct)
+    private async Task<AgentRunResult> RunCoreAsync(
+        AgentRunRequest request, SteerQueue? steerQueue, CancellationToken ct)
     {
         // K-3：本轮从引导队列取「运行中插进来的消息」
-        using var steerScope = SteerContext.Bind(_steerQueues?.Invoke(SessionId));
+        using var steerScope = SteerContext.Bind(steerQueue);
 
         using var activity = AgentTelemetry.Source.StartActivity("agent.run");
         activity?.SetTag("session.id", SessionId);
@@ -411,13 +471,42 @@ public sealed class ChatAgent : IChatAgent
                 .AppendLine($"【你现在的平台】{request.Chat.Platform}" +
                             $"（会话 {request.Chat.SessionId}）。跨平台查到别的会话时，结果前面会标 [会话] 来源。");
 
+        // ── 表达档位（B6）：轮次开头取一次快照，整轮自洽 ──
+        // 中途取三次（规则段 / 预算 / 卫生）会出现「规则段是亲近、预算按日常算」的半套口径。
+        var isOwner = _roles.Resolve(request.Sender.UserId, request.Chat.Platform) == Role.Owner;
+        var isGroup = request.Chat.Type == ChatType.Group;
+        var expressSettings = _express?.Current;
+        var expressLevel = expressSettings is null
+            ? ExpressLevel.Daily
+            : ExpressLevelPolicy.Resolve(expressSettings, request.Chat.SessionId, isGroup);
+        LogExpressLevel(expressSettings, expressLevel, isGroup, request.Chat.SessionId);
+
         // R-11 / J-1：本轮长度预算（场景由 JEV 模式 + 是否私聊/被 @ 决定，不额外调模型）
         var lengthBudget = await ResolveLengthBudgetAsync(request, selfId, ct).ConfigureAwait(false);
         if (lengthBudget is not null)
         {
+            // B6：档位联动（只放大不缩小）—— 不联动的话，规则段放开了也会被预算当场掐回去
+            lengthBudget = ReplyLengthPolicy.ApplyExpress(lengthBudget, expressLevel);
+
+            // A-23 硬上限（独立审查 P1-6）：**单聊 + 官方 qqbot** 夹回 4 条以内。
+            // 表达档位会把条数放大到 6/10，而官方单聊的被动回复上限是 4 次 ——
+            // 放大的部分在官方单聊上必须还回去，否则"话说到一半被平台拒"。
+            // 判据留在策略层，这里只传平台与会话类型，免得别的调用点忘了夹。
+            lengthBudget = ReplyLengthPolicy.ApplyPrivateChatCap(
+                lengthBudget, request.Chat.Platform, request.Chat.Type, _replyLength?.Current);
+
             reinject.AppendLine().AppendLine(
                 $"【本轮长度预算】约 {lengthBudget.MaxChars} 字以内、最多 {lengthBudget.MaxMessages} 条。" +
                 "超出的内容会被压缩甚至裁掉，所以先想把什么说清楚，别铺陈。");
+        }
+
+        // 表达自由规则段（B6）：与角色设定同级，紧贴当前消息 ——
+        // 档位是「当前状态」，放进锚点会在长对话里过期（锚点只装「最初设定」）。
+        if (expressSettings is not null)
+        {
+            reinject.AppendLine().AppendLine(
+                PromptRules.ExpressLiberty(
+                    expressLevel, isOwner, isGroup, expressSettings.CustomRules));
         }
 
         // 人设守卫（第 20 项）：每次重注入都带，位置紧贴当前消息 ——
@@ -425,7 +514,6 @@ public sealed class ChatAgent : IChatAgent
         // 主人有例外（问题记录 02 #2）：主人要求改设定/称呼/扮演时照做。
         // ⚠️ 用**角色解析**判主人（S3-C：每平台一套主人），不再读写死的 "owner.userId" ——
         //    那个键只代表 QQ，抖音会话里会把它的人也当主人。
-        var isOwner = _roles.Resolve(request.Sender.UserId, request.Chat.Platform) == Role.Owner;
         reinject.AppendLine().AppendLine(PromptRules.PersonaGuard(isOwner));
 
         var messages = new List<ChatMessage>
@@ -449,6 +537,71 @@ public sealed class ChatAgent : IChatAgent
         // send_message 绑定当前会话（模型无法指定发给谁）
         var sent = 0;
         _lastSendFailure = null;
+
+        // ── 免拒绝校准（B6）：只扫**最终要发出去的文本**，只纠一次，二次命中照发 ──
+        // 放在这里而不是工具内部：降级发送（sent==0 时代发）走的是另一条路，
+        // 两条路必须过同一道闸，否则「调了工具的被纠、没调工具的不纠」。
+        var hygieneRegenerated = false;
+
+        async Task<string> HygieneAsync(string text, CancellationToken token)
+        {
+            if (expressSettings is null || string.IsNullOrWhiteSpace(text))
+            {
+                return text;
+            }
+
+            var scan = ExpressHygiene.Scan(text);
+            if (!scan.Hit)
+            {
+                return text;
+            }
+
+            _express?.RecordHygieneHit(scan.Category!.Value);
+
+            if (!ExpressHygiene.ShouldRegenerate(scan, expressLevel, expressSettings, hygieneRegenerated))
+            {
+                // 日常档 / 开关关 / 本轮已纠过：不再动它，但要留痕（A-23：校不准不空转）。
+                // 日常档是默认值，命中又不会重生成 —— 打 Warning 等于让一个常用默认档每轮刷一条日志。
+                if (expressLevel == ExpressLevel.Daily)
+                {
+                    _logger.Debug(
+                        "免拒绝校准未纠正（日常档）：{Category}｜{Preview}", scan.Category, scan.Preview);
+                }
+                else
+                {
+                    _logger.Warning(
+                        "免拒绝校准未纠正（档位 {Level}，已纠过 {Regenerated}）：{Category}｜{Preview}",
+                        ExpressLevelText.ToLabel(expressLevel), hygieneRegenerated, scan.Category, scan.Preview);
+                }
+
+                return text;
+            }
+
+            hygieneRegenerated = true;
+            _express?.RecordHygieneRegeneration();
+
+            var regenerated = await RegenerateForExpressAsync(
+                    text, expressSettings, expressLevel, isOwner, isGroup, token)
+                .ConfigureAwait(false);
+            if (regenerated is null)
+            {
+                // 重生成失败 → 照发原文：校准是锦上添花，丢了回合成事故
+                return text;
+            }
+
+            var second = ExpressHygiene.Scan(regenerated);
+            if (second.Hit)
+            {
+                _express?.RecordHygieneHit(second.Category!.Value);
+                _logger.Warning(
+                    "重生成后仍命中 {Category}，照发原文（会话 {SessionId}）：{Preview}",
+                    second.Category, SessionId, second.Preview);
+                return text;
+            }
+
+            return regenerated;
+        }
+
         var tool = SendMessageTool.Create(
             _channel,
             _store,
@@ -456,14 +609,25 @@ public sealed class ChatAgent : IChatAgent
             request.Chat,
             _options.MaxMessagesPerCall,
             ct => _sendThrottle.WaitAsync(_options.MinSendIntervalMs, ct),
-            _faces,
+            _gallery.Resolve,
             _metrics,
-            n => sent += n,
+            n =>
+            {
+                sent += n;
+
+                // BUG-06：工具路径的生效判据 —— 注入发生在模型调用**开头**，
+                // 之后任何一次成功发送都说明模型看见并回应了那条插话。
+                if (n > 0)
+                {
+                    steerQueue?.Commit();
+                }
+            },
             kind => _lastSendFailure = kind,
             lengthBudget,
             lengthBudget is null
                 ? null
-                : (text, maxChars, token) => CondenseAsync(text, maxChars, token));
+                : (text, maxChars, token) => CondenseAsync(text, maxChars, token),
+            expressSettings is { HygieneEnabled: true } ? HygieneAsync : null);
 
         var chatOptions = new ChatOptions
         {
@@ -500,6 +664,15 @@ public sealed class ChatAgent : IChatAgent
 
         var finalText = response.Text;
 
+        // 空输出要有据可查：开了对话增强的 safety_check 时，命中风控的响应就是「output 为空」。
+        // 本轮不会发任何消息（下面的 sent==0 分支不会触发），但日志里必须能看出是"拒答"而不是"卡死"。
+        if (string.IsNullOrWhiteSpace(finalText))
+        {
+            _logger.Warning(
+                "模型返回空输出（若开启对话增强 safety_check，通常是命中风控的拒答）—— 本轮不发消息（会话 {SessionId}）",
+                SessionId);
+        }
+
         // ══════ §8.3 指令遵循漂移：该调工具却没调 ══════
         // 检测信号是"可判定的"：这一轮一条都没发出去（sent == 0），却产出了文本。
         //
@@ -509,7 +682,13 @@ public sealed class ChatAgent : IChatAgent
         // 通道坏了：不再重试（模型说什么都发不出去），也别浪费一次调用
         var channelDown = _lastSendFailure is { } lastKind && SendFailureClassifier.IsChannelDown(lastKind);
 
-        if (DriftRetryPolicy.ShouldRetry(sent, finalText, _lastSendFailure))
+        // 定时任务的沉默哨兵（BUG-10）：SKIP 是给程序的信号，不是要发的话。
+        // 这里必须先拦：漂移重试会追加那句「请调用 send_message 把你要说的话真正发出去」，
+        // 模型收到就顺手把 SKIP 当内容发了出去（生产实测）——不重试既省一次调用，也不会把哨兵逼成消息。
+        // 只在定时任务作用域内生效：普通聊天里主人真的只回一句 SKIP，不该被吞。
+        var silentInSchedule = IsScheduleSilence(finalText);
+
+        if (!silentInSchedule && DriftRetryPolicy.ShouldRetry(sent, finalText, _lastSendFailure))
         {
             activity?.SetTag("drift.detected", "no_tool_call");
             PublishEvent(new DriftDetectedEvent(SessionId, BeijingTime.Now, "instruction", "no_tool_call"));
@@ -547,18 +726,49 @@ public sealed class ChatAgent : IChatAgent
         // ══════ §8.3 降级：连续 2 次都没调工具 → 由我们代发 ══════
         // 兜底不是"随便发发"：表情照样解析、按空行分条，与 send_message 工具**同一套解析**。
         // （上一版这里直接拼 TextSegment，结果表情变字面量、几句话挤成一条 —— 实测抓到的 bug。）
-        if (sent == 0 && !string.IsNullOrWhiteSpace(finalText) && !channelDown)
+        // 定时任务的沉默哨兵：SKIP 是给程序的信号，不是要发的话 —— 代发路径同样不能把它当正文发出去。
+        if (!IsScheduleSilence(finalText) && sent == 0 && !string.IsNullOrWhiteSpace(finalText) && !channelDown)
         {
             var parts = MessageContentParser.SplitByBlankLine(finalText, _options.MaxMessagesPerCall);
 
+            // A-23 硬上限（复检 P2）：代发路径此前只看 MaxMessagesPerCall(5)，不看本轮预算 ——
+            // 官方单聊在"模型两次都没调工具、由我们代发"时仍可能发 5 条，越过 4 次被动回复上限。
+            // 这里按同一套策略夹一次（判据留在 ReplyLengthPolicy，调用点只传值）。
+            var envelope = new ReplyLengthBudget(
+                MaxChars: int.MaxValue,
+                MaxMessages: _options.MaxMessagesPerCall);
+            var capped = ReplyLengthPolicy.ApplyPrivateChatCap(
+                envelope, request.Chat.Platform, request.Chat.Type, _replyLength?.Current);
+            if (capped.MaxMessages < parts.Count)
+            {
+                parts = parts.Take(capped.MaxMessages).ToList();
+            }
+
             foreach (var part in parts)
             {
+                // 降级路径同样要过免拒绝校准：它与工具路径是同一个用户可见结果
+                var partText = await HygieneAsync(part, ct).ConfigureAwait(false);
+
+                var segments = MessageContentParser.Parse(partText, _gallery.Resolve, out var skipReason);
+
+                // 这一条只含图库里查不到的图名：解析后一个段都不剩。
+                // 绝不能把标记原文当话发出去（BUG-9），也不能因此影响别的分条 —— 跳过这一条就好。
+                if (segments.Count == 0)
+                {
+                    _logger.Debug(
+                        "降级代发跳过一条空解析（会话 {SessionId}）：{Reason}", SessionId, skipReason);
+                    continue;
+                }
+
                 // 会话级最小发送间隔（防风控）：不是"第几条之后才等"，而是每次真正发送前都排一次队
                 await _sendThrottle.WaitAsync(_options.MinSendIntervalMs, ct).ConfigureAwait(false);
 
-                if (await TrySendAsync(request.Chat, MessageContentParser.Parse(part, _faces), ct).ConfigureAwait(false))
+                if (await TrySendAsync(request.Chat, segments, ct).ConfigureAwait(false))
                 {
                     sent++;
+
+                    // BUG-06：代发路径同样算落地 —— 这条代发文本是在注入之后生成的
+                    steerQueue?.Commit();
                 }
             }
 
@@ -571,7 +781,9 @@ public sealed class ChatAgent : IChatAgent
 
         // 更新历史
         _history.Add(new ChatMessage(ChatRole.User, userLine));
-        if (!string.IsNullOrWhiteSpace(finalText))
+        // 定时任务的沉默哨兵不进历史：SKIP 不是"我说过的话"，
+        // 留在历史里会让下一轮继续模仿它（生产上就是这么一轮轮传下去的）。
+        if (!string.IsNullOrWhiteSpace(finalText) && !IsScheduleSilence(finalText))
         {
             _history.Add(new ChatMessage(ChatRole.Assistant, finalText));
         }
@@ -677,13 +889,18 @@ public sealed class ChatAgent : IChatAgent
             Chat = request.Chat,
             Sender = request.Sender,
             Role = _roles.Resolve(request.Sender.UserId, request.Chat.Platform),
+            // 入站段要给工具看：gallery_save 要"存这条消息里最近的那张图"
+            Batch = request.Batch,
+            Segments = request.Segments,
         };
 
         var tools = new List<AITool>
         {
             sendMessage,
-            ListFacesTool.Create(_faces),
         };
+
+        tools.AddRange(GalleryTools.Create(
+            context, _permissionGate, _gallery, _workspace, _imageFetcher, _logger));
 
         tools.AddRange(FileTools.Create(context, _permissionGate, _workspace, _fileMaxBytes));
         tools.AddRange(ScheduleTools.Create(context, _permissionGate, _schedules));
@@ -700,22 +917,54 @@ public sealed class ChatAgent : IChatAgent
         tools.AddRange(SendToOtherSessionTool.Create(
             _channel, _store, context, _permissionGate, _configs, maxResults: 10));
 
-        // 平台信息查询（第 19 项）：好友 / 群 / 群成员 / 群头衔
-        // 通道实现了 IContactDirectory 才给工具，否则模型会去调一个不存在的能力
-        if (_channel is Channel.IContactDirectory contacts)
-        {
-            tools.AddRange(ContactTools.Create(contacts, context, _policy));
-
-            // 写操作（改自己签名 / 戳别人）：同样是"通道支持才给"，
-            // 内部再按权限门禁逐个判断 —— 没权限就连工具都不给模型看
-            tools.AddRange(ProfileTools.Create(contacts, context, _permissionGate, _configs));
-        }
-
+        // 平台信息查询 / 写资料（<c>query_napcat_api</c> / <c>poke_someone</c> / <c>set_my_signature</c>）
+        // 已随 NapCat 归档下线（B6）：官方平台没有"任意 action 调用""戳一戳""改签名"这三样能力
+        // （B0 实测 §3.5），留一个"调了必失败"的工具只会让模型把失败说成成功。
+        // 跨平台通讯录（<c>query_contacts</c>）走独立的 <c>IPlatformContacts</c>，见下方。
         // 策略过滤（#28）：关掉的工具不给 schema；角色不够的也不给。
         // 可见性不是唯一防线 —— 每个工具执行前仍会再过一次门禁。
         if (_webSearch is { IsAvailable: true })
         {
             tools.AddRange(WebSearchTool.Create(_webSearch));
+        }
+
+        // 全家桶媒体（B2-b）：OCR / TTS。可用性与权限**双条件**，
+        // 不可用就一个都不给 —— 与 web_search 同口径（宁可少让它试，也别让它反复撞墙）。
+        if (_media is { } media && (media.OcrAvailable || media.TtsAvailable))
+        {
+            tools.AddRange(MediaTools.Create(
+                context,
+                _permissionGate,
+                _workspace,
+                _mediaUploadMaxBytes,
+                media,
+                _imageFetcher,
+                request.Segments,
+                _logger,
+                _toolUsage));
+        }
+
+        // 邮件双通道（B3）：渲染画面 / 原文直读。未装配时两个工具都不出现；
+        // 装配了也按能力码分流 —— 渲染缺（外置件没了）就只给原文那一个。
+        if (_mailReader is { } mailReader)
+        {
+            tools.AddRange(MailTools.Create(
+                context, _permissionGate, mailReader, _configs, _logger));
+        }
+
+        // 抖音视频理解（B4）：抽帧 / 人声转写。底座没连上时 CanRead=false，两个工具都不出现；
+        // ASR 缺（没 key / 关了开关）时只给抽帧那一个。
+        if (_videoReader is { } videoReader)
+        {
+            tools.AddRange(VideoTools.Create(videoReader, context, _permissionGate, _logger));
+        }
+
+        // 抖音评论区（B5）：读评论 + 回评论。底座没连上时 CanRead=false，工具不出现；
+        // 写开关关着时 CanReply=false，回评论工具不出现（模型连"能不能回"都看不见）
+        if (_commentReader is { } commentReader)
+        {
+            tools.AddRange(CommentTools.Create(
+                commentReader, _commentReplier, context, _permissionGate, _configs, _logger));
         }
 
         // 平台专用工具（决策五 / S3-E）：抖音侧要单独的数据源（sidecar 的 query.contacts），
@@ -731,11 +980,19 @@ public sealed class ChatAgent : IChatAgent
         var allowed = new List<AITool>(tools.Count);
         foreach (var tool in tools)
         {
-            // 平台专用工具（戳一戳 / 改签名 / NapCat API 查询）只在自己的平台上给模型看。
+            // 平台专用工具（抖音的好友 / 群 / 视频 / 评论区）只在自己的平台上给模型看。
             // 为什么必须在**可见性**这层拦：抖音会话下复合通道的 IContactDirectory 是转发
-            // QQ 主平台的，工具会被原样塞进列表 —— 模型于是以为"抖音也能戳一戳"，
+            // QQ 主平台的，工具会被原样塞进列表 —— 模型于是以为"这儿也能查抖音好友"，
             // 调用失败了它还会把失败当成功回给用户（幻觉成功）。连 schema 都不给，就没有这个念头。
-            if (!ToolCatalog.IsAvailableOn(tool.Name, request.Chat.Platform))
+            // 平台 + 能力**两道**判据（独立审查 P1-7 / A-8）：
+            // 平台位回答"这类工具属不属于这个平台"；能力位回答"这条通道真的做不做得到"。
+            // ⚠️ 必须用 CapabilitiesFor(platform) 而不是 Capabilities —— 后者是复合通道的
+            //    **并集**：复合通道里若有一条带 Face 的通道，并集就会带上 Face，
+            //    没有表情表的会话里照样漏出表情工具，模型调了才发现发不出去（A-8 等于没做）。
+            if (!ToolCatalog.IsAvailableOn(
+                    tool.Name,
+                    request.Chat.Platform,
+                    _channel.CapabilitiesFor(request.Chat.Platform)))
             {
                 continue;
             }
@@ -894,6 +1151,81 @@ public sealed class ChatAgent : IChatAgent
         return ReplyLengthPolicy.BudgetFor(scene, _replyLength);
     }
 
+    /// <summary>
+    /// 本轮档位留痕（A-19：日志里能核到本轮注入的是哪一档）。
+    /// </summary>
+    /// <remarks>
+    /// 日常档且没有会话覆盖时**不打**：那是默认值，每轮一条等于刷屏；
+    /// 非日常档量很小，而「改了档之后到底注入的是哪一档」正是要核的那几轮。
+    /// </remarks>
+    private void LogExpressLevel(
+        ExpressSettings? settings, ExpressLevel level, bool isGroup, string sessionId)
+    {
+        if (settings is null)
+        {
+            return;
+        }
+
+        var overridden = settings.SessionOverrides.ContainsKey(sessionId);
+        if (level == ExpressLevel.Daily && !overridden)
+        {
+            return;
+        }
+
+        _logger.Information(
+            "表达档位：本轮注入 {Level}（来源 {Source}，{Scope}，会话 {SessionId}）",
+            ExpressLevelText.ToLabel(level),
+            overridden ? "会话覆盖" : isGroup ? "群上限/全局" : "全局",
+            isGroup ? "群聊" : "私聊",
+            sessionId);
+    }
+
+    /// <summary>免拒绝校准的重生成（B6）：让模型把同一件事换个说法说一遍。</summary>
+    /// <remarks>
+    /// <para>
+    /// 只带「指令 + 规则段 + 这段话」三条，**不带整段上下文**：
+    /// 上下文里的自我审查句式会把它重新带回来，而且那样一次重生成就是一次完整对话的钱。
+    /// </para>
+    /// <para>
+    /// 但**必须带规则段**（档位）：只给「换个说法」会让重写句与人设 / 档位脱钩 ——
+    /// 露骨档的一次校准反而把话写回平淡，那就成了「越校准越不放开」。
+    /// </para>
+    /// </remarks>
+    private async Task<string?> RegenerateForExpressAsync(
+        string text,
+        ExpressSettings settings,
+        ExpressLevel level,
+        bool isOwner,
+        bool isGroup,
+        CancellationToken ct)
+    {
+        try
+        {
+            using var purpose = CallPurposeScope.Begin(CallPurpose.ExpressRewrite);
+
+            var rules = PromptRules.ExpressLiberty(level, isOwner, isGroup, settings.CustomRules);
+
+            var response = await _clients.Current.GetResponseAsync(
+                [
+                    new ChatMessage(ChatRole.System, ExpressHygiene.RegenerateInstruction + "\n\n" + rules),
+                    new ChatMessage(ChatRole.User, text),
+                ],
+                cancellationToken: ct).ConfigureAwait(false);
+
+            var rewritten = response.Text?.Trim();
+            return string.IsNullOrWhiteSpace(rewritten) ? null : rewritten;
+        }
+        catch (OperationCanceledException) when (ct.IsCancellationRequested)
+        {
+            throw;
+        }
+        catch (Exception ex)
+        {
+            _logger.Warning(ex, "免拒绝校准重生成失败（会话 {SessionId}），照发原文", SessionId);
+            return null;
+        }
+    }
+
     /// <summary>让模型把超长回复压缩到预算内（J-2；拍板选择「重写」而不是粗暴截断）。</summary>
     private async Task<string> CondenseAsync(string text, int maxChars, CancellationToken ct)
     {
@@ -957,15 +1289,12 @@ public sealed class ChatAgent : IChatAgent
     /// </remarks>
     /// <summary>平台的中文名（只用于给模型看的文字，未登记的平台原样返回）。</summary>
     /// <remarks>
-    /// 与客户端展示名分开维护是有意的：这是**提示词**里的字，改了会影响模型措辞；
-    /// 客户端文案变了不该牵动模型的自我认知。
+    /// 文案只有一处（<see cref="ToolPlatforms.DisplayName"/>）：<c>qq</c> 与 <c>qqbot</c> 对用户都是「QQ」，
+    /// 官方平台带括号注记，用来区分两套身份（QQ 号 vs 32 位 openid）。
+    /// 这是**提示词**里的字，改它会牵动模型措辞 —— 正因如此才和客户端 UI 共用同一份，
+    /// 免得"改了一边忘了另一边"；将来真要分叉就在本方法里分，不要另写一张表。
     /// </remarks>
-    private static string PlatformLabel(string platform) => platform?.ToLowerInvariant() switch
-    {
-        "qq" => "QQ",
-        "douyin" => "抖音",
-        _ => string.IsNullOrWhiteSpace(platform) ? "未知平台" : platform,
-    };
+    private static string PlatformLabel(string platform) => ToolPlatforms.DisplayName(platform);
 
     private string BuildCapabilityNote(Role role)
     {
@@ -1146,6 +1475,21 @@ public sealed class ChatAgent : IChatAgent
         return true;
     }
 
+    /// <summary>
+    /// 本轮文本是不是定时任务的沉默哨兵（<c>SKIP</c>）。
+    /// </summary>
+    /// <remarks>
+    /// <para>
+    /// SKIP 是**给程序的信号**，不是要发的话（BUG-10）：定时任务到点时模型用「只输出 SKIP」
+    /// 表达"这没必要提醒"。没有这道闸，它会顺着漂移重试 / 降级代发 / 工具调用被真发出去。
+    /// </para>
+    /// <para>
+    /// **只在定时任务作用域内**判：普通聊天里主人真的只回一句 SKIP，那是他的原话，不该被吞。
+    /// </para>
+    /// </remarks>
+    private static bool IsScheduleSilence(string? text) =>
+        ScheduleExecutionScope.IsActive && ReplySilence.IsSilence(text);
+
     /// <summary>热窗裁剪（M1-C 会换成真正的三层策略）。</summary>
     private void TrimHistory()
     {
@@ -1213,12 +1557,13 @@ public sealed class ChatAgent : IChatAgent
                     contents.Add(new TextContent(text.Text));
                     break;
 
-                case FaceSegment face:
-                    contents.Add(new TextContent(RenderFace(face)));
+                case FaceSegment:
+                    // 表情表已废弃：查不到名字了，但必须告诉模型"这里是个表情"（见 RenderSegments）
+                    contents.Add(new TextContent("[表情]"));
                     break;
 
                 case RecordSegment record:
-                    contents.Add(new TextContent(RenderRecord(record)));
+                    contents.Add(new TextContent(RecordDisplay.Render(record)));
                     break;
 
                 case ImageSegment image when Uri.TryCreate(image.Url, UriKind.Absolute, out _):
@@ -1274,9 +1619,11 @@ public sealed class ChatAgent : IChatAgent
             sb.Append(segment switch
             {
                 TextSegment text => text.Text,
-                FaceSegment face => RenderFace(face),
+                // 入站表情：表情表已废弃（2026-12-13 改图库），查不到名字了，
+                // 但**必须让模型知道"对方发了个表情"** —— 什么都不给，它会把表情当成消息里的空白。
+                FaceSegment => "[表情]",
                 // 语音：**转写已在通道层完成**（FR-1.5），这里只负责呈现结果
-                RecordSegment record => RenderRecord(record),
+                RecordSegment record => RecordDisplay.Render(record),
                 // 历史里的图片：**当前消息**会把图作为 UriContent 传给模型（多模态），
                 // 但历史回放只能给占位文本 —— 所以这里标"历史"，不要让它以为现在也看不见。
                 ImageSegment => "[图片]",
@@ -1294,31 +1641,5 @@ public sealed class ChatAgent : IChatAgent
         return rendered.Length > 0 ? rendered : fallback;
     }
 
-    /// <summary>
-    /// 把入站表情渲染成**模型能认出来的形式**。
-    /// </summary>
-    /// <remarks>
-    /// ⚠️ 以前输出的是 <c>[笑哭]</c> —— 模型会把它当成普通方括号文字，
-    /// 根本不知道「对方发了个表情」，因此既不会复读、也不会学着用（实测踩到）。
-    /// 现在和出站格式统一成 <c>[表情:名字]</c>：模型看到就知道这是表情，
-    /// 而且**可以直接照抄这个标记发回去**。
-    /// </remarks>
-    private string RenderFace(FaceSegment face)
-    {
-        var entry = _faces.GetById(face.Id);
-
-        // 查不到名字时也要说清"这是个表情"，否则模型会以为消息里有段空白。
-        // 带上 id：模型至少能原样复读同一个表情，排查时也能看出是哪一个（问题记录 #25）。
-        return entry is null ? "[表情:" + face.Id + "]" : "[表情:" + entry.Name + "]";
-    }
-
-    /// <summary>
-    /// 把通道层转写好的语音渲染成模型能读的文本。
-    /// </summary>
-    /// <remarks>
-    /// 未转写时保留 <c>[语音]</c>：模型需要知道"对方发了语音但内容不可见"，
-    /// 而不是以为消息里什么都没有。
-    /// </remarks>
-    private static string RenderRecord(RecordSegment record) =>
-        string.IsNullOrWhiteSpace(record.Text) ? "[语音]" : "[语音转写:" + record.Text + "]";
+    // 语音段的渲染见 RecordDisplay（三种情形要分开，那段判断自带单测）
 }

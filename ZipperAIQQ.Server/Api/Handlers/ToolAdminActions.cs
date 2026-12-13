@@ -6,7 +6,11 @@ using ZipperAIQQ.Storage.Settings;
 
 namespace ZipperAIQQ.Server.Api.Handlers;
 
-/// <summary>列出工具 / 命令 / NapCat API 三类能力的开关与权限（问题记录 #28）。</summary>
+/// <summary>列出工具 / 命令两类能力的开关与权限（问题记录 #28）。</summary>
+/// <remarks>
+/// 第三类（平台 API / OneBot action 白名单）随 NapCat 归档下线（B6）。
+/// <see cref="PolicyCategory.ChannelApi"/> 仍可解析，只为读得懂库里既有的策略行。
+/// </remarks>
 public sealed class GetToolCatalogAction : IApiAction
 {
     private readonly IExecutionPolicy _policy;
@@ -40,30 +44,19 @@ public sealed class GetToolCatalogAction : IApiAction
 
     /// <summary>把平台标志位拆成平台标识数组（供客户端分组）。</summary>
     /// <remarks>
-    /// ⚠️ 这里**刻意用字面量** `qq` / `douyin`：Agent 层的 <c>ToolPlatforms</c> 是标志位，
-    /// 而这里是 wire 契约里的平台标识，两者同名但不是一回事（后者与 <c>ChatRef.Platform</c> 同口径）。
+    /// 转换本身在 <see cref="ToolPlatforms.IdsOf"/>：那里遍历 <c>ToolPlatforms.Known</c> 全表，
+    /// 加平台时不会漏翻这一段（这段原本是手写 <c>if</c>，加 <c>qqbot</c> 时就漏了）。
+    /// 标识与 <c>ChatRef.Platform</c> 同口径，不写字面量。
     /// </remarks>
-    private static List<string> ToPlatformIds(ToolPlatform platforms)
-    {
-        var ids = new List<string>(2);
-        if (platforms.HasFlag(ToolPlatform.Qq))
-        {
-            ids.Add("qq");
-        }
-
-        if (platforms.HasFlag(ToolPlatform.Douyin))
-        {
-            ids.Add("douyin");
-        }
-
-        return ids;
-    }
+    private static List<string> ToPlatformIds(ToolPlatform platforms) =>
+        ToolPlatforms.IdsOf(platforms).ToList();
 
     private static string CategoryLabel(PolicyCategory category) => category switch
     {
         PolicyCategory.Tool => "工具",
         PolicyCategory.Command => "命令",
-        _ => "NapCat API",
+        // 已无产出方（NapCat 下线）；留着文案是为了历史策略行在页面上还能显示成人话
+        _ => "平台 API（已归档）",
     };
 }
 

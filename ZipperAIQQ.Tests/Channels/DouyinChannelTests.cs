@@ -3,6 +3,7 @@ using System.Text.Json;
 using System.Text.Json.Nodes;
 using Serilog;
 using ZipperAIQQ.Channel;
+using ZipperAIQQ.Channel.Audio;
 using ZipperAIQQ.Channel.Failures;
 using ZipperAIQQ.Channel.Filtering;
 using ZipperAIQQ.Channel.Models;
@@ -28,7 +29,7 @@ public sealed class DouyinChannelTests
     {
         await using var channel = CreateChannel();
         var connection = new FakeDouyinConnection();
-        await channel.AttachAsync(connection);
+        await AttachWithHandshakeAsync(channel, connection);
 
         // 坏 JSON、缺 type、未知 type、inbound 缺会话字段 —— 全部只记日志，不能打断接收流
         connection.Push("{这不是 JSON");
@@ -48,7 +49,7 @@ public sealed class DouyinChannelTests
     {
         await using var channel = CreateChannel();
         var connection = new FakeDouyinConnection();
-        await channel.AttachAsync(connection);
+        await AttachWithHandshakeAsync(channel, connection);
 
         var raised = new List<string>();
         channel.SelfIdChanged += selfId => raised.Add(selfId);
@@ -70,7 +71,7 @@ public sealed class DouyinChannelTests
     {
         await using var channel = CreateChannel();
         var connection = new FakeDouyinConnection();
-        await channel.AttachAsync(connection);
+        await AttachWithHandshakeAsync(channel, connection);
 
         const long platformTime = 1_730_000_000_000;
         connection.Push(Frame(DouyinFrameTypes.Inbound, new
@@ -118,7 +119,7 @@ public sealed class DouyinChannelTests
             Logger);
 
         var connection = new FakeDouyinConnection { Respond = AutoAck };
-        await channel.AttachAsync(connection);
+        await AttachWithHandshakeAsync(channel, connection);
 
         connection.Push(Frame(DouyinFrameTypes.Inbound, new
         {
@@ -141,13 +142,129 @@ public sealed class DouyinChannelTests
         Assert.Contains("已停用", ex.Message, StringComparison.Ordinal);
     }
 
+    // ─────────────────────────── 评论通知（BUG-07） ───────────────────────────
+
+    /// <summary>
+    /// 握手之后送到 <c>comment.notice</c>：必须变成一条通知事件（这是"被 @ 有响应"的入口）。
+    /// </summary>
+    [Fact]
+    public async Task ReceiveAsync_CommentNoticeAfterHandshake_PublishesMentionNotice()
+    {
+        await using var channel = CreateChannel(
+            comment: new DouyinCommentOptions { NoticeEnabled = true });
+        var connection = new FakeDouyinConnection();
+        await AttachWithHandshakeAsync(channel, connection);
+
+        connection.Push(CommentNoticeFrame());
+
+        var notice = Assert.IsType<IncomingNotice>(
+            await ReadEventAsync(channel, TimeSpan.FromSeconds(5)));
+
+        Assert.Equal(NoticeType.DouyinCommentMention, notice.Type);
+        Assert.Equal(DouyinFrameTypes.CommentNotice, notice.RawType);
+        Assert.Equal("c-1", notice.RelatedMessageId);
+        Assert.Equal("1234567890", notice.Actor?.UserId);
+        Assert.Equal("小红", notice.Actor?.Nickname);
+
+        // 作品 id / 评论 id 必须留在 Extra 里：否则通知只是个"有人提到了你"的哑提示
+        Assert.NotNull(notice.Extra);
+        Assert.Equal("i-1", notice.Extra["itemId"]);
+        Assert.Equal("at", notice.Extra["kind"]);
+
+        // 没开自动回：通知之后不许再有一条入站消息（那会让模型直接对着评论者回私信）
+        await Assert.ThrowsAsync<TimeoutException>(
+            () => ReadEventAsync(channel, TimeSpan.FromMilliseconds(300)));
+    }
+
+    /// <summary>没握手（driver 未确认）的连接发来的通知一律丢 —— 与入站消息同一道闸门。</summary>
+    [Fact]
+    public async Task ReceiveAsync_CommentNoticeWithoutHandshake_IsDropped()
+    {
+        await using var channel = CreateChannel(
+            comment: new DouyinCommentOptions { NoticeEnabled = true });
+        var connection = new FakeDouyinConnection();
+        await channel.AttachAsync(connection);   // 刻意不发 hello
+
+        connection.Push(CommentNoticeFrame());
+
+        await Assert.ThrowsAsync<TimeoutException>(
+            () => ReadEventAsync(channel, TimeSpan.FromMilliseconds(300)));
+    }
+
+    /// <summary>默认关：通知只打 debug，不进通知流（也不落库）。</summary>
+    [Fact]
+    public async Task ReceiveAsync_CommentNoticeWhenNoticeDisabled_IsNotPublished()
+    {
+        await using var channel = CreateChannel();   // Comment.NoticeEnabled 默认 false
+        var connection = new FakeDouyinConnection();
+        await AttachWithHandshakeAsync(channel, connection);
+
+        connection.Push(CommentNoticeFrame());
+
+        await Assert.ThrowsAsync<TimeoutException>(
+            () => ReadEventAsync(channel, TimeSpan.FromMilliseconds(300)));
+    }
+
+    /// <summary>
+    /// 开了「投给 Agent」但没开写能力：**只记录不回复**（写闸门没开就不许代替主人发言）。
+    /// </summary>
+    [Fact]
+    public async Task ReceiveAsync_CommentNoticeAutoReplyWithoutWriteEnabled_RecordsOnly()
+    {
+        await using var channel = CreateChannel(comment: new DouyinCommentOptions
+        {
+            NoticeEnabled = true,
+            NoticeAutoReplyEnabled = true,
+            WriteEnabled = false,
+        });
+        var connection = new FakeDouyinConnection();
+        await AttachWithHandshakeAsync(channel, connection);
+
+        connection.Push(CommentNoticeFrame());
+
+        Assert.IsType<IncomingNotice>(await ReadEventAsync(channel, TimeSpan.FromSeconds(5)));
+
+        // 禁止：不能因为"打开了投递开关"就绕过写闸门
+        await Assert.ThrowsAsync<TimeoutException>(
+            () => ReadEventAsync(channel, TimeSpan.FromMilliseconds(300)));
+    }
+
+    /// <summary>两个开关都开：通知之后再来一条入站消息，正文里带作品 id（模型据此调 douyin_comment_reply）。</summary>
+    [Fact]
+    public async Task ReceiveAsync_CommentNoticeAutoReplyWithWriteEnabled_DeliversInboundMessage()
+    {
+        await using var channel = CreateChannel(comment: new DouyinCommentOptions
+        {
+            NoticeEnabled = true,
+            NoticeAutoReplyEnabled = true,
+            WriteEnabled = true,
+        });
+        var connection = new FakeDouyinConnection();
+        await AttachWithHandshakeAsync(channel, connection);
+
+        connection.Push(CommentNoticeFrame(itemId: "7400000000000000001", commentId: "7300000000000000001"));
+
+        Assert.IsType<IncomingNotice>(await ReadEventAsync(channel, TimeSpan.FromSeconds(5)));
+
+        var message = Assert.IsType<IncomingMessage>(
+            await ReadEventAsync(channel, TimeSpan.FromSeconds(5)));
+
+        Assert.Equal("douyin", message.Chat.Platform);
+        Assert.Equal("1234567890", message.Chat.Id);
+        Assert.Equal("1234567890", message.Sender.UserId);
+        Assert.Contains("7400000000000000001", message.PlainText, StringComparison.Ordinal);
+        Assert.Contains("7300000000000000001", message.PlainText, StringComparison.Ordinal);
+        // 事件 id 派生自评论 id：同一条评论重复到达时靠唯一索引兜住，不对同一条回两次
+        Assert.Equal("comment-notice:7300000000000000001", message.EventId);
+    }
+
     [Fact]
     public async Task UpdateOptions_EnableAtRuntime_TakesEffectImmediately()
     {
         // 运行时打开：同一个通道实例，改配置后立刻能发（不必重建对象/重启服务）
         await using var channel = new DouyinChannel(new DouyinOptions { Enabled = false }, new ChatFilter(new ChatFilterOptions(), DouyinChannel.PlatformName), Logger);
         var connection = new FakeDouyinConnection { Respond = AutoAck };
-        await channel.AttachAsync(connection);
+        await AttachWithHandshakeAsync(channel, connection);
 
         await Assert.ThrowsAsync<InvalidOperationException>(
             () => channel.SendAsync(Outgoing("关着的时候"), CancellationToken.None));
@@ -162,7 +279,7 @@ public sealed class DouyinChannelTests
     {
         await using var channel = CreateChannel();
         var connection = new FakeDouyinConnection();
-        await channel.AttachAsync(connection);
+        await AttachWithHandshakeAsync(channel, connection);
 
         // 群 @ 在 douyin-im 里要求数字 uid（设计 §10 风险 7）：非数字降级纯文本，别把整条消息弄坏
         connection.Push(Frame(DouyinFrameTypes.Inbound, new
@@ -188,7 +305,7 @@ public sealed class DouyinChannelTests
     {
         await using var channel = CreateChannel();
         var connection = new FakeDouyinConnection { Respond = AutoAck };
-        await channel.AttachAsync(connection);
+        await AttachWithHandshakeAsync(channel, connection);
 
         var message = new OutgoingMessage
         {
@@ -209,7 +326,7 @@ public sealed class DouyinChannelTests
     {
         await using var channel = CreateChannel();
         var connection = new FakeDouyinConnection();
-        await channel.AttachAsync(connection);
+        await AttachWithHandshakeAsync(channel, connection);
 
         // 设计 §3.3 示例形状：只有 session + chatType + segments
         connection.Push(Frame(DouyinFrameTypes.Inbound, new
@@ -239,7 +356,7 @@ public sealed class DouyinChannelTests
     {
         await using var channel = CreateChannel();
         var connection = new FakeDouyinConnection();
-        await channel.AttachAsync(connection);
+        await AttachWithHandshakeAsync(channel, connection);
 
         connection.Push(Frame(DouyinFrameTypes.Inbound, new
         {
@@ -262,7 +379,7 @@ public sealed class DouyinChannelTests
     {
         await using var channel = CreateChannel();
         var connection = new FakeDouyinConnection();
-        await channel.AttachAsync(connection);
+        await AttachWithHandshakeAsync(channel, connection);
 
         connection.Push(Frame(DouyinFrameTypes.Inbound, new
         {
@@ -279,6 +396,93 @@ public sealed class DouyinChannelTests
         Assert.Equal("m-friend", message.EventId);
     }
 
+    // ─────────────────────────── BUG-03：入站语音转写 ───────────────────────────
+
+    [Fact]
+    public async Task ReceiveAsync_VoiceWithTranscriber_ReplacesSegmentText()
+    {
+        var speech = new FakeSpeechTranscriber(_ => "明天下午三点见");
+        await using var channel = CreateChannel(speech: speech);
+        var connection = new FakeDouyinConnection();
+        await AttachWithHandshakeAsync(channel, connection);
+
+        connection.Push(AudioInboundFrame("m-voice", "https://v3-web.douyinvod.com/v.m4a"));
+
+        var message = await ReadMessageAsync(channel, TimeSpan.FromSeconds(5));
+
+        var record = Assert.IsType<RecordSegment>(Assert.Single(message.Segments));
+        Assert.Equal("https://v3-web.douyinvod.com/v.m4a", record.Url);
+        Assert.Equal("明天下午三点见", record.Text);
+        Assert.False(string.IsNullOrEmpty(record.Transcriber), "转写成功必须标注来源");
+        Assert.False(record.TranscriptionFailed);
+
+        // 只给 URL：MessageId / FilePath 是 NapCat 那套的抓手，抖音没有
+        var clip = Assert.IsType<AudioClip>(speech.LastClip);
+        Assert.Equal("https://v3-web.douyinvod.com/v.m4a", clip.Url);
+        Assert.Null(clip.FileId);
+        Assert.Null(clip.MessageId);
+        Assert.Null(clip.FilePath);
+    }
+
+    [Fact]
+    public async Task ReceiveAsync_TranscriberReturnsNull_MarksFailedButStillDelivers()
+    {
+        var speech = new FakeSpeechTranscriber(_ => null);
+        await using var channel = CreateChannel(speech: speech);
+        var connection = new FakeDouyinConnection();
+        await AttachWithHandshakeAsync(channel, connection);
+
+        connection.Push(AudioInboundFrame("m-voice", "https://v3-web.douyinvod.com/v.m4a"));
+
+        var message = await ReadMessageAsync(channel, TimeSpan.FromSeconds(5));
+
+        var record = Assert.IsType<RecordSegment>(Assert.Single(message.Segments));
+        Assert.Null(record.Text);
+        // 「试了没拿到」必须与「没试」区分开：模型据此追问一句
+        Assert.True(record.TranscriptionFailed);
+    }
+
+    [Fact]
+    public async Task ReceiveAsync_TranscriberThrows_MessageSurvivesAndIsMarkedFailed()
+    {
+        var speech = new FakeSpeechTranscriber(_ => throw new InvalidOperationException("ASR 挂了"));
+        await using var channel = CreateChannel(speech: speech);
+        var connection = new FakeDouyinConnection();
+        await AttachWithHandshakeAsync(channel, connection);
+
+        connection.Push(AudioInboundFrame("m-voice", "https://v3-web.douyinvod.com/v.m4a"));
+        // 后续消息照旧能进：转写异常**不许**把接收循环带走
+        connection.Push(PrivateInboundFrame(threadId: "10086", messageId: "m-after", text: "还在吗"));
+
+        var voice = await ReadMessageAsync(channel, TimeSpan.FromSeconds(5));
+        var after = await ReadMessageAsync(channel, TimeSpan.FromSeconds(5));
+
+        var record = Assert.IsType<RecordSegment>(Assert.Single(voice.Segments));
+        Assert.Null(record.Text);
+        Assert.True(record.TranscriptionFailed);
+
+        Assert.Equal("m-after", after.EventId);
+        Assert.Equal("还在吗", Assert.IsType<TextSegment>(Assert.Single(after.Segments)).Text);
+    }
+
+    [Fact]
+    public async Task ReceiveAsync_WithoutTranscriber_KeepsSegmentUntouched()
+    {
+        // 没接线（null）= 今天的行为：语音段照旧投递，Text 留 null 且**不是**失败
+        await using var channel = CreateChannel();
+        var connection = new FakeDouyinConnection();
+        await AttachWithHandshakeAsync(channel, connection);
+
+        connection.Push(AudioInboundFrame("m-voice", "https://v3-web.douyinvod.com/v.m4a"));
+
+        var message = await ReadMessageAsync(channel, TimeSpan.FromSeconds(5));
+
+        var record = Assert.IsType<RecordSegment>(Assert.Single(message.Segments));
+        Assert.Equal("https://v3-web.douyinvod.com/v.m4a", record.Url);
+        Assert.Null(record.Text);
+        Assert.False(record.TranscriptionFailed, "压根没试过，不许标成失败");
+    }
+
     // ─────────────────────────── 发送 / ack 配对 ───────────────────────────
 
     [Fact]
@@ -286,7 +490,7 @@ public sealed class DouyinChannelTests
     {
         await using var channel = CreateChannel();
         var connection = new FakeDouyinConnection { Respond = AutoAck };
-        await channel.AttachAsync(connection);
+        await AttachWithHandshakeAsync(channel, connection);
 
         await channel.SendAsync(Outgoing("你好"), CancellationToken.None);
 
@@ -302,7 +506,7 @@ public sealed class DouyinChannelTests
     {
         await using var channel = CreateChannel(sendTimeoutMs: 50);
         var connection = new FakeDouyinConnection(); // 不回 ack
-        await channel.AttachAsync(connection);
+        await AttachWithHandshakeAsync(channel, connection);
 
         // 语义异常：连接在但这条没回 → ChannelSendFailed（可退避重试，不叫模型）
         var exception = await Assert.ThrowsAsync<ChannelSendFailedException>(
@@ -323,7 +527,7 @@ public sealed class DouyinChannelTests
                 return [Frame(DouyinFrameTypes.Ack, new { requestId, ok = false, error = "conversation-risk" })];
             },
         };
-        await channel.AttachAsync(connection);
+        await AttachWithHandshakeAsync(channel, connection);
 
         var exception = await Assert.ThrowsAsync<ChannelSendFailedException>(
             () => channel.SendAsync(Outgoing("被风控拦住"), CancellationToken.None));
@@ -348,7 +552,7 @@ public sealed class DouyinChannelTests
     {
         await using var channel = CreateChannel(maxTextLength: 10);
         var connection = new FakeDouyinConnection { Respond = AutoAck };
-        await channel.AttachAsync(connection);
+        await AttachWithHandshakeAsync(channel, connection);
 
         // 20 个字符 + 上限 10 → 两帧，各自 ≤ 10 字符
         await channel.SendAsync(Outgoing("0123456789abcdefghij"), CancellationToken.None);
@@ -372,7 +576,7 @@ public sealed class DouyinChannelTests
     {
         await using var channel = CreateChannel();
         var connection = new FakeDouyinConnection { Respond = AutoAck };
-        await channel.AttachAsync(connection);
+        await AttachWithHandshakeAsync(channel, connection);
 
         var message = new OutgoingMessage
         {
@@ -402,17 +606,65 @@ public sealed class DouyinChannelTests
     // ─────────────────────────── 连接替换 ───────────────────────────
 
     [Fact]
+    public async Task SendAsync_MarkdownSegment_DegradesToPlainTextInsteadOfPlaceholder()
+    {
+        // G8：抖音没有 markdown 能力 → 必须原样当纯文本发。
+        // 以前会掉进协议层的兜底分支，用户只收到一句「[不支持的消息]」，正文全丢。
+        await using var channel = CreateChannel();
+        var connection = new FakeDouyinConnection { Respond = AutoAck };
+        await AttachWithHandshakeAsync(channel, connection);
+
+        var message = new OutgoingMessage
+        {
+            Chat = new ChatRef { Platform = DouyinChannel.PlatformName, Type = ChatType.Private, Id = "888" },
+            Segments = [new MarkdownSegment("**状态**")],
+        };
+
+        await channel.SendAsync(message, CancellationToken.None);   // 不抛即通过一半
+
+        var segments = JsonNode.Parse(Assert.Single(connection.SentFrames))!["data"]!["segments"]!.AsArray();
+        var text = Assert.Single(segments);
+
+        Assert.Equal("text", text!["type"]!.GetValue<string>());
+        Assert.Equal("**状态**", text["text"]!.GetValue<string>());
+    }
+
+    [Fact]
+    public async Task SendAsync_MarkdownSegment_StillObeysTextLengthLimit()
+    {
+        // 降级成 TextSegment 的另一个好处：markdown 正文照样吃长度分帧
+        await using var channel = CreateChannel(maxTextLength: 10);
+        var connection = new FakeDouyinConnection { Respond = AutoAck };
+        await AttachWithHandshakeAsync(channel, connection);
+
+        var message = new OutgoingMessage
+        {
+            Chat = new ChatRef { Platform = DouyinChannel.PlatformName, Type = ChatType.Private, Id = "888" },
+            Segments = [new MarkdownSegment("0123456789abcdefghij")],
+        };
+
+        await channel.SendAsync(message, CancellationToken.None);
+
+        var frames = connection.SentFrames;
+        Assert.Equal(2, frames.Count);
+
+        var joined = string.Concat(frames.Select(json =>
+            JsonNode.Parse(json)!["data"]!["segments"]![0]!["text"]!.GetValue<string>()));
+        Assert.Equal("0123456789abcdefghij", joined);
+    }
+
+    [Fact]
     public async Task AttachAsync_SecondConnection_ClosesOldAndKeepsReceiving()
     {
         await using var channel = CreateChannel();
         var first = new FakeDouyinConnection();
-        await channel.AttachAsync(first);
+        await AttachWithHandshakeAsync(channel, first);
 
         first.Push(PrivateInboundFrame(threadId: "10086", messageId: "m-1", text: "第一条"));
         Assert.Equal("m-1", (await ReadMessageAsync(channel, TimeSpan.FromSeconds(5))).EventId);
 
         var second = new FakeDouyinConnection();
-        await channel.AttachAsync(second);
+        await AttachWithHandshakeAsync(channel, second); // 新连接同样要过握手（驱动闸门）
 
         Assert.Equal(1, first.CloseCount); // 旧连接被关闭
         Assert.True(channel.IsConnected);
@@ -420,6 +672,85 @@ public sealed class DouyinChannelTests
         // 接收流不中断：新连接的消息照常进来
         second.Push(PrivateInboundFrame(threadId: "10086", messageId: "m-2", text: "第二条"));
         Assert.Equal("m-2", (await ReadMessageAsync(channel, TimeSpan.FromSeconds(5))).EventId);
+    }
+
+    // ─────────────────────────── 活性证据（BUG-11）───────────────────────────
+
+    [Fact]
+    public async Task ReceiveAsync_BrowserStateFrame_RefreshesLastFrameAt()
+    {
+        // 服务端每 25 秒发的心跳自证不了什么；browser.state（sidecar 每 60 秒推）才是真证据
+        await using var channel = CreateChannel();
+        var connection = new FakeDouyinConnection();
+        await AttachWithHandshakeAsync(channel, connection);
+
+        var before = channel.LastFrameAt;
+        Assert.NotNull(before);
+        Assert.NotNull(channel.SilentFor);
+
+        await Task.Delay(30);
+        connection.Push(Frame(DouyinFrameTypes.BrowserState, new { page = "ok", memoryMb = 120, lastAction = "体检" }));
+
+        var deadline = DateTimeOffset.UtcNow.AddSeconds(5);
+        while (channel.LastFrameAt == before && DateTimeOffset.UtcNow < deadline)
+        {
+            await Task.Delay(10);
+        }
+
+        Assert.True(channel.LastFrameAt > before);
+        Assert.Equal("ok", channel.BrowserState?.Page);
+    }
+
+    [Fact]
+    public async Task ReceiveAsync_PongFrame_DoesNotRefreshLastFrameAt()
+    {
+        // sidecar 的 ping（服务端回 pong）只证明**那个进程**还活着：浏览器崩了它照样在发。
+        // 拿它当活性证据 = 「页面早死了、服务端还显示已连接」，正是 BUG-11 那个假象。
+        await using var channel = CreateChannel();
+        var connection = new FakeDouyinConnection();
+        await AttachWithHandshakeAsync(channel, connection);
+
+        var before = channel.LastFrameAt;
+        Assert.NotNull(before);
+
+        connection.Push(Frame(DouyinFrameTypes.Pong, new { }));
+        connection.Push(Frame(DouyinFrameTypes.Ping, new { }));
+        await Task.Delay(200);
+
+        Assert.Equal(before, channel.LastFrameAt);
+    }
+
+    [Fact]
+    public async Task ReceiveLoopEnded_KeepsLastFrameAtFrozenAndReportsDisconnected()
+    {
+        await using var channel = CreateChannel();
+        var connection = new FakeDouyinConnection();
+        await AttachWithHandshakeAsync(channel, connection);
+
+        connection.Push(Frame(DouyinFrameTypes.BrowserState, new { page = "ok", memoryMb = 100 }));
+        var deadline = DateTimeOffset.UtcNow.AddSeconds(5);
+        while (channel.BrowserState is null && DateTimeOffset.UtcNow < deadline)
+        {
+            await Task.Delay(10);
+        }
+
+        Assert.NotNull(channel.BrowserState);
+
+        // 接收循环结束（sidecar 断开）→ IsConnected 归 false，LastFrameAt 不再前进
+        await connection.CloseAsync(CancellationToken.None);
+
+        var exited = DateTimeOffset.UtcNow.AddSeconds(5);
+        while (channel.IsConnected && DateTimeOffset.UtcNow < exited)
+        {
+            await Task.Delay(10);
+        }
+
+        Assert.False(channel.IsConnected);
+
+        var frozen = channel.LastFrameAt;
+        await Task.Delay(200);
+
+        Assert.Equal(frozen, channel.LastFrameAt);
     }
 
     // ─────────────────────────── 候选查询 ───────────────────────────
@@ -448,7 +779,7 @@ public sealed class DouyinChannelTests
                 ];
             },
         };
-        await channel.AttachAsync(connection);
+        await AttachWithHandshakeAsync(channel, connection);
 
         var contacts = await channel.GetFriendsAsync(CancellationToken.None);
 
@@ -460,10 +791,185 @@ public sealed class DouyinChannelTests
 
     // ─────────────────────────── 夹具 ───────────────────────────
 
+    // ─────────────────────────── 媒体（B4） ───────────────────────────
+
+    [Fact]
+    public async Task MediaSource_NotConnected_IsNotReadyAndSaysWhy()
+    {
+        await using var channel = CreateChannel();
+        var media = (ZipperAIQQ.Server.Media.IDouyinMediaSource)channel;
+
+        Assert.False(media.IsReady);
+        Assert.NotEmpty(media.NotReadyReason);
+
+        // 没连上就取媒体：抛「未连接」，而不是回空结果让上层以为「这个视频没内容」
+        await Assert.ThrowsAsync<ChannelUnavailableException>(
+            () => media.ResolveVideoAsync("7706296015465071715", 1_000));
+    }
+
+    [Fact]
+    public async Task MediaSource_ResolveVideo_SendsItemIdAndParsesResult()
+    {
+        await using var channel = CreateChannel();
+        var connection = new FakeDouyinConnection
+        {
+            Respond = json => ReplyWhen(json, DouyinFrameTypes.MediaVideo, data => new
+            {
+                video = new
+                {
+                    itemId = "7706296015465071715",
+                    title = "戒网瘾 测试",
+                    durationMs = 28_666,
+                    playUrls = new[] { "https://x/a.mp4" },
+                },
+            }),
+        };
+        await AttachWithHandshakeAsync(channel, connection);
+
+        var media = (ZipperAIQQ.Server.Media.IDouyinMediaSource)channel;
+        var info = await media.ResolveVideoAsync("7706296015465071715", 2_000);
+
+        Assert.Equal("7706296015465071715", info.ItemId);
+        Assert.Equal(28_666, info.DurationMs);
+        Assert.Single(info.PlayUrls);
+
+        // 发出去的帧必须带 itemId：sidecar 只认这个参数
+        var sent = connection.SentFrames
+            .Select(node => JsonNode.Parse(node))
+            .First(node => node!["type"]!.GetValue<string>() == DouyinFrameTypes.MediaVideo)!;
+        Assert.Equal("7706296015465071715", sent["data"]!["itemId"]!.GetValue<string>());
+    }
+
+    [Fact]
+    public async Task MediaSource_CaptureFrames_SendsTimesAndDecodesJpeg()
+    {
+        await using var channel = CreateChannel();
+        var connection = new FakeDouyinConnection
+        {
+            Respond = json => ReplyWhen(json, DouyinFrameTypes.MediaFrames, _ => new
+            {
+                durationMs = 28_666,
+                width = 720,
+                height = 1400,
+                frames = new object[]
+                {
+                    new { atMs = 40, jpegBase64 = Base64("one") },
+                    new { atMs = 17_920, jpegBase64 = Base64("two") },
+                },
+            }),
+        };
+        await AttachWithHandshakeAsync(channel, connection);
+
+        var media = (ZipperAIQQ.Server.Media.IDouyinMediaSource)channel;
+        var frames = await media.CaptureFramesAsync(
+            "7706296015465071715", [0L, 17_880L], maxWidth: 720, maxVideoBytes: 8 * 1024 * 1024, timeoutMs: 2_000);
+
+        Assert.Equal(2, frames.Frames.Count);
+        Assert.Equal(720, frames.Width);
+        Assert.Equal(1, frames.Frames[1].Index);
+        Assert.Equal("one", System.Text.Encoding.UTF8.GetString(frames.Frames[0].Jpeg));
+
+        var sent = connection.SentFrames
+            .Select(node => JsonNode.Parse(node))
+            .First(node => node!["type"]!.GetValue<string>() == DouyinFrameTypes.MediaFrames)!;
+        var times = sent["data"]!["timesMs"]!.AsArray();
+        Assert.Equal(2, times.Count);
+        Assert.Equal(17_880, times[1]!.GetValue<long>());
+    }
+
+    [Fact]
+    public async Task MediaSource_ExtractAudio_SendsRangeAndParsesWav()
+    {
+        await using var channel = CreateChannel();
+        var wav = FakeWav();
+        var connection = new FakeDouyinConnection
+        {
+            Respond = json => ReplyWhen(json, DouyinFrameTypes.MediaAudio, _ => new
+            {
+                wav = Convert.ToBase64String(wav),
+                sampleRate = 16_000,
+                startMs = 0,
+                endMs = 20_000,
+                durationMs = 28_666,
+            }),
+        };
+        await AttachWithHandshakeAsync(channel, connection);
+
+        var media = (ZipperAIQQ.Server.Media.IDouyinMediaSource)channel;
+        var audio = await media.ExtractAudioAsync(
+            "7706296015465071715", 0, 20_000, maxVideoBytes: 8 * 1024 * 1024, timeoutMs: 2_000);
+
+        Assert.Equal(wav.Length, audio.Wav.Length);
+        Assert.Equal(16_000, audio.SampleRate);
+        Assert.Equal(20_000, audio.EndMs);
+        Assert.Equal(28_666, audio.DurationMs);
+
+        var sent = connection.SentFrames
+            .Select(node => JsonNode.Parse(node))
+            .First(node => node!["type"]!.GetValue<string>() == DouyinFrameTypes.MediaAudio)!;
+        Assert.Equal(20_000, sent["data"]!["endMs"]!.GetValue<long>());
+    }
+
+    [Fact]
+    public async Task MediaSource_SidecarError_ThrowsWithItsReason()
+    {
+        await using var channel = CreateChannel();
+        var connection = new FakeDouyinConnection
+        {
+            // sidecar 的真实失败形状：{ok:false, error:"…", code:"resolve"}
+            Respond = json => ReplyWhen(json, DouyinFrameTypes.MediaVideo, _ => new { }, ok: false, error: "视频已删除或私密"),
+        };
+        await AttachWithHandshakeAsync(channel, connection);
+
+        var media = (ZipperAIQQ.Server.Media.IDouyinMediaSource)channel;
+        var ex = await Assert.ThrowsAsync<InvalidOperationException>(
+            () => media.ResolveVideoAsync("7706296015465071715", 2_000));
+
+        Assert.Contains("视频已删除或私密", ex.Message, StringComparison.Ordinal);
+    }
+
+    /// <summary>按帧类型回一条 <c>result</c>（模拟 sidecar）。不是目标帧就什么都不回。</summary>
+    private static IEnumerable<string> ReplyWhen(
+        string json,
+        string expectedType,
+        Func<JsonObject, object> build,
+        bool ok = true,
+        string? error = null)
+    {
+        var frame = JsonNode.Parse(json)!.AsObject();
+        if (frame["type"]!.GetValue<string>() != expectedType)
+        {
+            return [];
+        }
+
+        var requestId = RequestIdOf(json);
+        var data = JsonSerializer.SerializeToNode(build(frame))!.AsObject();
+        data["requestId"] = requestId;
+        data["ok"] = ok;
+        data["error"] = error;
+
+        return [Frame(DouyinFrameTypes.Result, data)];
+    }
+
+    private static string Base64(string text) =>
+        Convert.ToBase64String(System.Text.Encoding.UTF8.GetBytes(text));
+
+    private static byte[] FakeWav(int dataBytes = 320)
+    {
+        var wav = new byte[44 + dataBytes];
+        System.Text.Encoding.ASCII.GetBytes("RIFF").CopyTo(wav, 0);
+        System.Text.Encoding.ASCII.GetBytes("WAVE").CopyTo(wav, 8);
+        System.Text.Encoding.ASCII.GetBytes("data").CopyTo(wav, 36);
+        BitConverter.GetBytes(dataBytes).CopyTo(wav, 40);
+        return wav;
+    }
+
     private static DouyinChannel CreateChannel(
         int sendTimeoutMs = 2_000,
         int queryTimeoutMs = 1_000,
-        int maxTextLength = 16_000) =>
+        int maxTextLength = 16_000,
+        ISpeechTranscriber? speech = null,
+        DouyinCommentOptions? comment = null) =>
         new(
             new DouyinOptions
             {
@@ -471,10 +977,39 @@ public sealed class DouyinChannelTests
                 SendTimeoutMs = sendTimeoutMs,
                 QueryTimeoutMs = queryTimeoutMs,
                 MaxTextLength = maxTextLength,
+                // 评论通知的两个开关默认关（BUG-07）：用例按需显式打开，别让默认值偷偷变
+                Comment = comment ?? new DouyinCommentOptions(),
             },
             // 会话过滤与 QQ 同一套：空名单 = 全部放行（各用例默认走放行分支）
             new ChatFilter(new ChatFilterOptions(), DouyinChannel.PlatformName),
-            Logger);
+            Logger,
+            speech);
+
+    /// <summary>
+    /// 接入 + 握手。
+    /// </summary>
+    /// <remarks>
+    /// 2026-11-20 起通道有**驱动闸门**：没过 <c>hello</c> 的连接投递的入站帧会被丢弃
+    /// （否则冒名 sidecar 抢在挥手之前发一帧就能进模型）。所以用例要先握手 ——
+    /// 真机上 sidecar 连上第一件事就是发 hello，这个前提与线上一致。
+    /// </remarks>
+    private static async Task AttachWithHandshakeAsync(DouyinChannel channel, FakeDouyinConnection connection)
+    {
+        await channel.AttachAsync(connection);
+        connection.Push(HelloFrame("self-bootstrap"));
+
+        // **屏障**：hello 是"投递"不是"已处理"。不等它处理完，用例在 attach 之后才订阅
+        // <c>SelfIdChanged</c> 时就可能收到握手帧引发的事件 → 断言个数漂移（2026-11-20 实测红）。
+        // 这里轮询 selfId 等到位（hello 的副作用），**不靠投递入站**：有的用例 Enabled=false，
+        // 入站会被丢弃，拿它当屏障会假超时。
+        var deadline = DateTimeOffset.UtcNow + TimeSpan.FromSeconds(5);
+        while (channel.SelfId is null && DateTimeOffset.UtcNow < deadline)
+        {
+            await Task.Delay(10);
+        }
+
+        Assert.NotNull(channel.SelfId);
+    }
 
     /// <summary>拼一帧：<c>{type, time, data}</c>。</summary>
     private static string Frame(string type, object data) =>
@@ -486,6 +1021,11 @@ public sealed class DouyinChannelTests
             version = "1",
             platform = "douyin",
             selfId,
+
+            // B7（2026-11-28）把 douyin.driver 默认翻成 web，这里跟着带 driver：
+            // 不带 driver 会按老 sidecar（im）处理，与默认值不匹配 → 握手被拒
+            // （driver 匹配/不匹配本身由 DouyinWebDriverTests 专门覆盖）
+            driver = DouyinDriver.Web,
             capabilities = new[] { "text", "image", "mention", "reply" },
         });
 
@@ -500,6 +1040,52 @@ public sealed class DouyinChannelTests
             senderNickname = "小明",
             content = new { kind = "text", text },
         });
+
+    /// <summary>一条 <c>comment.notice</c> 帧（形状与 sidecar 的 <c>toCommentNoticeFrame</c> 一致）。</summary>
+    private static string CommentNoticeFrame(
+        string commentId = "c-1",
+        string itemId = "i-1",
+        string kind = "at",
+        string text = "提到了你：@机器人 测试",
+        string? fromUid = "1234567890") =>
+        Frame(DouyinFrameTypes.CommentNotice, new
+        {
+            kind,
+            commentId,
+            itemId,
+            fromUid,
+            fromNickname = "小红",
+            text,
+            noticeId = "n-1",
+        });
+
+    /// <summary>原生形状的语音入站帧（<c>content.kind = "audio"</c> + 地址）。</summary>
+    private static string AudioInboundFrame(string messageId, string url) =>
+        Frame(DouyinFrameTypes.Inbound, new
+        {
+            type = "message.private",
+            threadId = "10086",
+            serverMessageId = messageId,
+            time = 1_730_000_000_000L,
+            senderUid = "u-1",
+            senderNickname = "小明",
+            content = new { kind = "audio", url },
+        });
+
+    /// <summary>假的转写器：只按给定函数返回 / 抛，不碰网络。</summary>
+    private sealed class FakeSpeechTranscriber(Func<AudioClip, string?> handler) : ISpeechTranscriber
+    {
+        /// <summary>最近一次收到的片段（断言"只给 URL"用）。</summary>
+        public AudioClip? LastClip { get; private set; }
+
+        public bool IsAvailable { get; init; } = true;
+
+        public Task<string?> TranscribeAsync(AudioClip clip, CancellationToken ct = default)
+        {
+            LastClip = clip;
+            return Task.FromResult(handler(clip));
+        }
+    }
 
     /// <summary>任何 outbound / query 帧都回一个成功 ack。</summary>
     private static IEnumerable<string> AutoAck(string json)
@@ -542,6 +1128,31 @@ public sealed class DouyinChannelTests
         }
 
         throw new InvalidOperationException("抖音事件流已结束，等不到消息。");
+    }
+
+    /// <summary>
+    /// 从通道路的事件流里读下一条**任意**入站事件（消息或通知；超时即失败）。
+    /// </summary>
+    /// <remarks>
+    /// 通知类用例不能用 <see cref="ReadMessageAsync"/>：它会把通知跳过继续等，
+    /// 于是"通知有没有发出来"永远测不到（超时与丢弃长得一模一样）。
+    /// </remarks>
+    private static async Task<InboundEvent> ReadEventAsync(DouyinChannel channel, TimeSpan timeout)
+    {
+        using var cts = new CancellationTokenSource(timeout);
+        try
+        {
+            await foreach (var inboundEvent in channel.ReceiveAsync(cts.Token))
+            {
+                return inboundEvent;
+            }
+        }
+        catch (OperationCanceledException)
+        {
+            throw new TimeoutException($"等待抖音入站事件超时（{timeout.TotalSeconds:0.#}s）。");
+        }
+
+        throw new InvalidOperationException("抖音事件流已结束，等不到事件。");
     }
 
     /// <summary>假的 sidecar 连接：内存双向队列 + 可编程应答。</summary>

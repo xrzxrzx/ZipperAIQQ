@@ -27,8 +27,13 @@ namespace ZipperAIQQ.Tests.Server;
 /// 这一层要验的恰恰是"键到底写成了什么样、旧键还能不能读"，换成假的 KV 就把要验的东西假掉了。
 /// </para>
 /// <para>
-/// 键名在断言里写**字面量**（<c>notice.reply:qq:Poke</c>）：这个测试同时是**键形态的契约** ——
+/// 键名在断言里写**字面量**（<c>notice.reply:qqbot:Poke</c>）：这个测试同时是**键形态的契约** ——
 /// 用被测代码拼期望值就变成"自己验自己"了。
+/// </para>
+/// <para>
+/// ⚠️ B7：QQ 的平台段从 <c>qq</c> 换成 <c>qqbot</c>（B6 NapCat 下线）。上一代键
+/// <c>notice.reply:qq:*</c> 与更早的裸键只剩**读回退**作用；回退链本身由
+/// <see cref="NoticeLegacyKeysTests"/> 专门覆盖。
 /// </para>
 /// </remarks>
 public sealed class NoticesPlatformTests : IAsyncLifetime
@@ -79,23 +84,29 @@ public sealed class NoticesPlatformTests : IAsyncLifetime
     {
         var responder = NewResponder();
 
-        // 新形态：带平台段
-        await _settings.SetAsync("notice.reply:qq:Poke", "1");
+        // 现役形态：带平台段（B6 之后 QQ 是 qqbot）
+        await _settings.SetAsync("notice.reply:qqbot:Poke", "1");
 
-        // 单平台时代的老形态：只有类型段（另一种类型，避免互相干扰）
+        // 单平台时代的裸键：只有类型段（另一种类型，避免互相干扰）
         await _settings.SetAsync("notice.reply:GroupBan", "1");
 
-        Assert.True(await responder.IsEnabledAsync(NoticeType.Poke, "qq"));
+        // 上一代平台键（NapCat 的 qq）：第三种类型，验证 B7 的回退不是只回退一层
+        await _settings.SetAsync("notice.reply:qq:MessageEmojiLike", "1");
 
-        // 老键对 qq 仍然生效（惰性迁移：老配置不用重配）
-        Assert.True(await responder.IsEnabledAsync(NoticeType.GroupBan, "qq"));
+        Assert.True(await responder.IsEnabledAsync(NoticeType.Poke, "qqbot"));
+
+        // 裸键对 QQ 仍然生效（惰性迁移：老配置不用重配）
+        Assert.True(await responder.IsEnabledAsync(NoticeType.GroupBan, "qqbot"));
+
+        // 上一代平台键也仍然生效（B7：换通道不能把用户配过的开关丢掉）
+        Assert.True(await responder.IsEnabledAsync(NoticeType.MessageEmojiLike, "qqbot"));
 
         // 老键**不回退给抖音**：老键是 QQ 建的单平台时代产物，抖音去读等于串了平台
         Assert.False(await responder.IsEnabledAsync(NoticeType.GroupBan, "douyin"));
 
         // 没写的键 = 关（默认值语义没变）
         Assert.False(await responder.IsEnabledAsync(NoticeType.Poke, "douyin"));
-        Assert.False(await responder.IsEnabledAsync(NoticeType.MessageRecalled, "qq"));
+        Assert.False(await responder.IsEnabledAsync(NoticeType.MessageRecalled, "qqbot"));
     }
 
     [Fact]
@@ -104,11 +115,11 @@ public sealed class NoticesPlatformTests : IAsyncLifetime
         var responder = NewResponder();
 
         await _settings.SetAsync("notice.reply:douyin:DouyinFriendRequest", "1");
-        await _settings.SetAsync("notice.reply:qq:DouyinFriendRequest", "0");
+        await _settings.SetAsync("notice.reply:qqbot:DouyinFriendRequest", "0");
 
         // 同一个类型，两个平台各读各的
         Assert.True(await responder.IsEnabledAsync(NoticeType.DouyinFriendRequest, "douyin"));
-        Assert.False(await responder.IsEnabledAsync(NoticeType.DouyinFriendRequest, "qq"));
+        Assert.False(await responder.IsEnabledAsync(NoticeType.DouyinFriendRequest, "qqbot"));
     }
 
     /// <summary>
@@ -122,7 +133,7 @@ public sealed class NoticesPlatformTests : IAsyncLifetime
         var responder = NewResponder(pool: pool);
 
         await _settings.SetAsync("notice.reply:douyin:DouyinMemberChanged", "1");
-        await _settings.SetAsync("notice.reply:qq:DouyinMemberChanged", "0");
+        await _settings.SetAsync("notice.reply:qqbot:DouyinMemberChanged", "0");
 
         // 抖音会话：开着 → 交给 Agent
         await responder.HandleAsync(Notice(NoticeType.DouyinMemberChanged, "douyin"));
@@ -130,7 +141,7 @@ public sealed class NoticesPlatformTests : IAsyncLifetime
         Assert.Contains("抖音成员变化", run.UserText, StringComparison.Ordinal);
 
         // QQ 会话：同类型关着 → 只记录，不触发 Agent
-        await responder.HandleAsync(Notice(NoticeType.DouyinMemberChanged, "qq"));
+        await responder.HandleAsync(Notice(NoticeType.DouyinMemberChanged, "qqbot"));
         Assert.Single(pool.Runs);
     }
 
@@ -140,7 +151,7 @@ public sealed class NoticesPlatformTests : IAsyncLifetime
     public async Task SelfIdRecorder_PersistsPerPlatform()
     {
         var channel = new FakeChannel();
-        channel.SelfIds["qq"] = "10001";
+        channel.SelfIds["qqbot"] = "10001";
         channel.SelfIds["douyin"] = "douyin-self-9527";
 
         var recorder = new SelfIdRecorder(channel, _settings, new SelfIdRegistry(), Logger);
@@ -153,13 +164,13 @@ public sealed class NoticesPlatformTests : IAsyncLifetime
             // 事件签名不带平台（见 SelfIdRecorder 注释）：随便给个值，实现会把所有平台刷一遍
             channel.RaiseSelfIdChanged("10001");
 
-            Assert.Equal("10001", await WaitForValueAsync(SelfIdRecorder.PlatformStorageKey("qq")));
+            Assert.Equal("10001", await WaitForValueAsync(SelfIdRecorder.PlatformStorageKey("qqbot")));
             Assert.Equal("douyin-self-9527", await WaitForValueAsync(SelfIdRecorder.PlatformStorageKey("douyin")));
 
             // 旧键 = QQ 的值（RuntimeSettingsOverrides / GetSelfInfoAction 还在读）。
             // 这里用**字面量**读一次：键形态本身也是契约，别让 helper 改名悄悄改掉它。
             Assert.Equal("10001", await WaitForValueAsync(SelfIdRecorder.StorageKey));
-            Assert.Equal("10001", await _settings.GetAsync("bot.selfId:qq"));
+            Assert.Equal("10001", await _settings.GetAsync("bot.selfId:qqbot"));
         }
         finally
         {
@@ -171,7 +182,7 @@ public sealed class NoticesPlatformTests : IAsyncLifetime
     public async Task SelfIdRecorder_SkipsPlatformsWithoutSelfId()
     {
         var channel = new FakeChannel();
-        channel.SelfIds["qq"] = "10001";
+        channel.SelfIds["qqbot"] = "10001";
         channel.SelfIds["douyin"] = null;      // 抖音还没握手
 
         var recorder = new SelfIdRecorder(channel, _settings, new SelfIdRegistry(), Logger);
@@ -183,7 +194,7 @@ public sealed class NoticesPlatformTests : IAsyncLifetime
 
             channel.RaiseSelfIdChanged("10001");
 
-            Assert.Equal("10001", await WaitForValueAsync(SelfIdRecorder.PlatformStorageKey("qq")));
+            Assert.Equal("10001", await WaitForValueAsync(SelfIdRecorder.PlatformStorageKey("qqbot")));
             Assert.Equal("10001", await WaitForValueAsync(SelfIdRecorder.StorageKey));
 
             // 空值不落库：否则重启后会把"空账号"当成已知的 selfId
@@ -222,7 +233,7 @@ public sealed class NoticesPlatformTests : IAsyncLifetime
         Assert.DoesNotContain(NoticeType.Poke, douyin);
         Assert.Equal(
             Enum.GetValues<NoticeType>().Length,
-            NoticeCatalog.ForPlatform("qq").Count + douyin.Count);
+            NoticeCatalog.ForPlatform("qqbot").Count + douyin.Count);
     }
 
     [Fact]
@@ -239,7 +250,7 @@ public sealed class NoticesPlatformTests : IAsyncLifetime
             .EnumerateArray()
             .Select(item => item.GetString())
             .ToList();
-        Assert.Contains("qq", platforms);
+        Assert.Contains("qqbot", platforms);
         Assert.Contains("douyin", platforms);
 
         var notices = json.GetProperty("notices").EnumerateArray().ToList();
@@ -338,11 +349,22 @@ public sealed class NoticesPlatformTests : IAsyncLifetime
     /// </remarks>
     private sealed class FakeChannel : IMessageChannel
     {
+        /// <summary>
+        /// 这个假通道的 QQ 平台标识（B6 之后 QQ 只有官方通道 <c>qqbot</c>）。
+        /// </summary>
+        /// <remarks>
+        /// 用字面量而不是 <c>NoticeCatalog.QqPlatform</c>：本类的 SelfId 用例验的是
+        /// <c>bot.selfId:{platform}</c> 的落库**形态**，与"通知的平台段怎么拼"是两件事。
+        /// 但值是现役平台 —— 假通道要像真通道，否则 <c>SelfIdRecorder</c> 的
+        /// "旧键只写 QQ 的值"那条分支根本不会走到。
+        /// </remarks>
+        private const string QqPlatform = "qqbot";
+
         private Action<string>? _selfIdChanged;
 
         public Dictionary<string, string?> SelfIds { get; } = new(StringComparer.Ordinal)
         {
-            ["qq"] = null,
+            ["qqbot"] = null,
             ["douyin"] = null,
         };
 
@@ -366,13 +388,13 @@ public sealed class NoticesPlatformTests : IAsyncLifetime
 
         public bool HasSubscribers => SubscriberCount > 0;
 
-        public string Platform => NoticeCatalog.QqPlatform;
+        public string Platform => QqPlatform;
 
-        public string? SelfId => SelfIds[NoticeCatalog.QqPlatform];
+        public string? SelfId => SelfIds[QqPlatform];
 
         public ChannelCapabilities Capabilities => ChannelCapabilities.Standard;
 
-        public IReadOnlyList<string> Platforms => [NoticeCatalog.QqPlatform, NoticeCatalog.DouyinPlatform];
+        public IReadOnlyList<string> Platforms => [QqPlatform, NoticeCatalog.DouyinPlatform];
 
         public string? SelfIdFor(string platform) =>
             SelfIds.TryGetValue(platform, out var selfId) ? selfId : null;

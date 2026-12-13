@@ -1,5 +1,5 @@
-using ZipperAIQQ.Agent.Faces;
 using ZipperAIQQ.Agent.Security;
+using ZipperAIQQ.Channel;
 
 namespace ZipperAIQQ.Agent.Tools;
 
@@ -16,10 +16,16 @@ namespace ZipperAIQQ.Agent.Tools;
 /// 它们本来就是所有人都能用的。
 /// </para>
 /// <para>
-/// **平台归属**（决策五 / S3-D 的 D1）：只有真正"某个平台独有"的工具才标（QQ 的
-/// 戳一戳 / 改签名 / NapCat API 查询），其余一律默认 <see cref="ToolPlatform.All"/>。
-/// 发消息 / 表情 / 文件 / 定时 / 历史 / 网页搜索都是**平台无关**的 ——
+/// **平台归属**（决策五 / S3-D 的 D1）：只有真正"某个平台独有"的工具才标（如抖音的
+/// 好友 / 群 / 视频 / 评论区），其余一律默认 <see cref="ToolPlatform.All"/>。
+/// 发消息 / 图库 / 文件 / 定时 / 历史 / 网页搜索都是**平台无关**的 ——
 /// 它们走统一抽象，不该因为换了平台就消失。
+/// </para>
+/// <para>
+/// ⚠️ **<see cref="ToolPlatform.Qq"/> 是已归档的 NapCat / OneBot 语义，官方平台
+/// <see cref="ToolPlatform.QqBot"/> 是另一个平台**：B6（2026-12-12）之后表里**没有任何工具**
+/// 标 <c>Qq</c>（那三个 NapCat 专有工具随通道一起下线）。<c>Qq</c> 这个位保留，是因为
+/// 历史 <c>qq:</c> 会话仍在库里 —— 按平台判可见性时它们还得落到"通用工具可见、平台专用不可见"。
 /// </para>
 /// </remarks>
 public static class ToolCatalog
@@ -27,7 +33,8 @@ public static class ToolCatalog
     public static readonly IReadOnlyList<PolicyItem> All =
     [
         Item(SendMessageTool.ToolName, "发送消息", null),
-        Item(ListFacesTool.ToolName, "查询表情", null),
+        Item(GalleryTools.ListToolName, "查看图库", ToolCapability.ReadFile),
+        Item(GalleryTools.SaveToolName, "存入图库", ToolCapability.WriteFile),
         Item("file_list", "列目录", ToolCapability.ReadFile),
         Item("file_read", "读文件", ToolCapability.ReadFile),
         Item("file_write", "写文件", ToolCapability.WriteFile),
@@ -44,16 +51,29 @@ public static class ToolCatalog
         Item(SendToOtherSessionTool.ToolName, "跨会话发消息", ToolCapability.SendToOtherSession),
         Item(CrossPlatformTools.ToolName, "跨平台通讯录", ToolCapability.QueryContacts),
 
-        // ── 平台专用：这三样是 OneBot / NapCat 语义，别的平台根本不懂 ──
-        Item(ContactTools.ToolName, "查询 NapCat API", null, ToolPlatform.Qq),
-        Item(ProfileTools.SetSignatureToolName, "修改个性签名", ToolCapability.WriteProfile, ToolPlatform.Qq),
-        Item(ProfileTools.PokeToolName, "戳一戳", ToolCapability.SendPoke, ToolPlatform.Qq),
         Item(Search.WebSearchTool.SearchToolName, "网页搜索", null),
         Item(Search.WebSearchTool.FetchToolName, "抓取网页", null),
+
+        // ── 全家桶媒体（B2-b）：只读图 / 只写本地文件，默认 Normal ──
+        Item(MediaTools.OcrToolName, "识别图片文字", ToolCapability.MediaRead),
+        Item(MediaTools.TtsToolName, "文本转语音", ToolCapability.MediaSpeak),
+
+        // ── 邮件双通道（B3）：读的是私人信件，默认管理员起（原文默认只给主人）──
+        Item(MailTools.RenderToolName, "查看邮件画面", ToolCapability.MailRead),
+        Item(MailTools.RawToolName, "读取邮件原文", ToolCapability.MailRaw),
 
         // ── 抖音专用（决策五 / S3-E）：只在抖音会话里对模型可见 ──
         Item(DouyinTools.FriendsToolName, "抖音好友", null, ToolPlatform.Douyin),
         Item(DouyinTools.GroupsToolName, "抖音群", null, ToolPlatform.Douyin),
+
+        // ── 抖音视频理解（B4）：下整条视频 + 走 ASR，默认只给管理员 ──
+        Item(VideoTools.VideoToolName, "看抖音视频画面", ToolCapability.MediaVideo, ToolPlatform.Douyin),
+        Item(VideoTools.TranscriptToolName, "抖音视频转写", ToolCapability.MediaVideo, ToolPlatform.Douyin),
+
+        // ── 抖音评论区（B5）：读评论是公开内容（默认管理员、硬底线白名单）；
+        //    回评论是代替主人对外发言（默认主人、硬底线管理员，且写开关默认关）──
+        Item(CommentTools.ListToolName, "读抖音评论区", ToolCapability.CommentRead, ToolPlatform.Douyin),
+        Item(CommentTools.ReplyToolName, "回抖音评论", ToolCapability.CommentWrite, ToolPlatform.Douyin),
     ];
 
     private static PolicyItem Item(
@@ -105,9 +125,58 @@ public static class ToolCatalog
     public static bool IsAvailableOn(string toolName, string? platform) =>
         ToolPlatforms.IsAvailable(PlatformsOf(toolName), platform);
 
+    /// <summary>
+    /// 该工具**要求通道具备**的能力位（没有要求返回 <see cref="ChannelCapabilities.None"/>）。
+    /// </summary>
+    /// <remarks>
+    /// <para>
+    /// A-8 的落地：平台归属（<c>qq</c> / <c>qqbot</c> / <c>douyin</c>）只能表达"这个工具属于哪个平台"，
+    /// 表达不了"这个平台上到底做不做得到"。当年的 <c>list_faces</c> 是典型：它不走平台专属 API，
+    /// 走的是统一抽象，所以平台位怎么标都不对 —— 它真正需要的是「表情表」这件事本身。
+    /// </para>
+    /// <para>
+    /// 表情表已废弃（2026-12-13 改成图库）：图库发的是本地图片文件，任何通道都能发，
+    /// 所以**今天没有任何工具要求能力位**。这个接缝留着 —— 能力位是"这条通道真的做不做得到"的
+    /// 唯一表达方式，将来出现真正平台限定的能力（某平台独有的卡片消息之类）还要用它。
+    /// 未登记的工具在任何通道上都可见，与 <see cref="PlatformsOf"/> 的"未登记默认 All"
+    /// 同一个取向：宁可多给一个选项，也不要在所有平台上把工具静默关掉。
+    /// </para>
+    /// </remarks>
+    public static ChannelCapabilities RequiredCapabilitiesOf(string toolName) => toolName switch
+    {
+        _ => ChannelCapabilities.None,
+    };
+
+    /// <summary>
+    /// 该工具在「指定平台 + 该平台通道的实际能力」下是否可用。
+    /// </summary>
+    /// <param name="toolName">工具名。</param>
+    /// <param name="platform">会话平台（<see cref="ZipperAIQQ.Channel.Models.ChatRef.Platform"/>）。</param>
+    /// <param name="capabilities">**该平台那条通道**的能力（不是复合通道的并集）。</param>
+    /// <remarks>
+    /// ⚠️ <paramref name="capabilities"/> 必须按平台取：复合通道的 <c>Capabilities</c> 是各子通道
+    /// 的**并集**，拿并集来过滤等于"QQ 有表情表 → 官方 QQ 也能查表情"，A-8 就白修了。
+    /// 单平台通道直接传 <c>channel.Capabilities</c> 即可。
+    /// </remarks>
+    public static bool IsAvailableOn(
+        string toolName,
+        string? platform,
+        ChannelCapabilities capabilities)
+    {
+        if (!IsAvailableOn(toolName, platform))
+        {
+            return false;
+        }
+
+        var required = RequiredCapabilitiesOf(toolName);
+        return (capabilities & required) == required;
+    }
+
     /// <summary>按工具名查能力等级（没有声明的返回 <c>null</c>）。</summary>
     public static ToolCapability? CapabilityOf(string toolName) => toolName switch
     {
+        GalleryTools.ListToolName => ToolCapability.ReadFile,
+        GalleryTools.SaveToolName => ToolCapability.WriteFile,
         "file_list" or "file_read" => ToolCapability.ReadFile,
         "file_write" or "file_edit" or "file_move" => ToolCapability.WriteFile,
         "file_delete" => ToolCapability.DeleteFile,
@@ -115,9 +184,15 @@ public static class ToolCatalog
         MessageTools.CrossSessionSearchToolName => ToolCapability.CrossSessionHistory,
         MemoryRecallTool.ToolName => ToolCapability.CrossSessionHistory,
         SendToOtherSessionTool.ToolName => ToolCapability.SendToOtherSession,
-        ProfileTools.SetSignatureToolName => ToolCapability.WriteProfile,
-        ProfileTools.PokeToolName => ToolCapability.SendPoke,
         CrossPlatformTools.ToolName => ToolCapability.QueryContacts,
+        MediaTools.OcrToolName => ToolCapability.MediaRead,
+        MediaTools.TtsToolName => ToolCapability.MediaSpeak,
+        MailTools.RenderToolName => ToolCapability.MailRead,
+        MailTools.RawToolName => ToolCapability.MailRaw,
+        VideoTools.VideoToolName => ToolCapability.MediaVideo,
+        VideoTools.TranscriptToolName => ToolCapability.MediaVideo,
+        CommentTools.ListToolName => ToolCapability.CommentRead,
+        CommentTools.ReplyToolName => ToolCapability.CommentWrite,
         _ => null,
     };
 }

@@ -57,13 +57,21 @@ public static class SessionIds
 /// 平台无关的通道层不该关心"怎么拼给人看"。
 /// </para>
 /// <para>
-/// 缓存 5 分钟：好友/群列表一次要拉全量，0.5 秒心跳里反复查会把 NapCat 打满。
+/// 缓存 5 分钟：好友/群列表一次要拉全量，0.5 秒心跳里反复查会把平台 API 打满。
 /// 拿不到时**保留旧缓存并记 Warning**，不让页面因为一次查询失败就变回编号。
 /// </para>
 /// <para>
 /// **按平台取目录**（2026-10-28 修）：以前只注入默认平台（QQ）的目录，
 /// 抖音会话永远解析不出昵称 → 会话页显示 <c>douyin:p888…</c> 这种原始 id。
 /// 现在每个平台各存一份好友/群表，标签用 <see cref="PlatformLabels"/>（QQ / 抖音）。
+/// </para>
+/// <para>
+/// <b>legacy 平台 <c>qq</c></b>（B6 NapCat 下线后）：它**没有目录**，于是
+/// <see cref="BuildDisplay"/> 的 <see cref="Lookup"/> 查不到 → 回落原始会话 ID
+/// （<c>qq:p123456</c>）。这是刻意的降级口径：历史会话仍然"看得见、搜得到、能打开"，
+/// 只是不再有昵称/群名可显示 —— 不为一个已归档的平台保留假数据，
+/// 也不让它把会话页搞崩。要恢复显示名，只能取回归档代码（见
+/// <c>docs/99-归档/NapCat-OneBot通道归档.md</c> §四）。
 /// </para>
 /// </remarks>
 public sealed class SessionNameResolver : ISessionNameResolver

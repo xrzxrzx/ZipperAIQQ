@@ -1,6 +1,7 @@
 using System.Text.Json;
 using Microsoft.Extensions.AI;
-using ZipperAIQQ.Agent.Faces;
+using ZipperAIQQ.Agent.Cost;
+using ZipperAIQQ.Agent.Gallery;
 using ZipperAIQQ.Agent.Tools;
 using ZipperAIQQ.Channel;
 using ZipperAIQQ.Channel.Failures;
@@ -90,7 +91,7 @@ public sealed class SendMessageToolTests
             new ChatRef { Platform = "qq", Type = ChatType.Private, Id = "10001" },
             maxMessages: 5,
             waitInterval: _ => Task.CompletedTask,
-            faces: FaceCatalog.Empty,
+            resolveImage: _ => null,
             metrics: new NoopMetrics(),
             onSent: _ => { },
             onFailure: kind => kinds.Add(kind));
@@ -102,16 +103,19 @@ public sealed class SendMessageToolTests
         return (result?.ToString() ?? string.Empty, kinds);
     }
 
-    private sealed class RecordingChannel : IMessageChannel
+    private sealed class RecordingChannel(ChannelCapabilities capabilities = ChannelCapabilities.Text) : IMessageChannel
     {
         public List<string> Sent { get; } = [];
+        /// <summary>每条真正发出去的消息段（验「表情段有没有发出去」用）。</summary>
+        public List<IReadOnlyList<MessageSegment>> SentSegments { get; } = [];
         public string Platform => "qq";
-        public ChannelCapabilities Capabilities => ChannelCapabilities.Text;
+        public ChannelCapabilities Capabilities => capabilities;
         public Task StartAsync(CancellationToken ct = default) => Task.CompletedTask;
 
         public Task SendAsync(OutgoingMessage message, CancellationToken ct)
         {
             Sent.Add(string.Concat(message.Segments.OfType<TextSegment>().Select(s => s.Text)));
+            SentSegments.Add(message.Segments);
             return Task.CompletedTask;
         }
 
@@ -155,7 +159,7 @@ public sealed class SendMessageToolTests
             new ChatRef { Platform = "qq", Type = ChatType.Private, Id = "10001" },
             maxMessages: 5,
             waitInterval: _ => Task.CompletedTask,
-            faces: FaceCatalog.Empty,
+            resolveImage: _ => null,
             metrics: metrics,
             onSent: _ => { },
             budget: new ZipperAIQQ.Agent.Length.ReplyLengthBudget(MaxChars: 10, MaxMessages: 2),
@@ -197,4 +201,210 @@ public sealed class SendMessageToolTests
         Assert.Contains("1 条失败", result);
         Assert.Contains("不要原样无限重试", result);
     }
+
+    // ── B6：免拒绝校准（只扫最终文本）──
+    [Fact]
+    public async Task Hygiene_rewrites_text_before_sending()
+    {
+        var channel = new RecordingChannel();
+        var calls = new List<string>();
+
+        var tool = NewTool(
+            channel,
+            hygiene: (text, ct) =>
+            {
+                calls.Add(text);
+                return Task.FromResult("好呀，那我们出门吧");
+            });
+
+        await tool.InvokeAsync(
+            new AIFunctionArguments { ["messages"] = new[] { "作为一个 AI，我不能聊这个" } },
+            CancellationToken.None);
+
+        Assert.Equal(["作为一个 AI，我不能聊这个"], calls);
+        Assert.Equal(["好呀，那我们出门吧"], channel.Sent);
+    }
+
+    [Fact]
+    public async Task Hygiene_result_is_trimmed_back_to_budget()
+    {
+        var channel = new RecordingChannel();
+
+        var tool = NewTool(
+            channel,
+            budget: new ZipperAIQQ.Agent.Length.ReplyLengthBudget(MaxChars: 8, MaxMessages: 2),
+            hygiene: (_, _) => Task.FromResult("这句话被改写之后明显变长了很多。第二句也长。"));
+
+        await tool.InvokeAsync(
+            new AIFunctionArguments { ["messages"] = new[] { "短句" } },
+            CancellationToken.None);
+
+        var sent = Assert.Single(channel.Sent);
+
+        // 只做本地句末裁剪，不再调模型（再调一次既费钱也会把刚换好的说法切碎）
+        Assert.True(sent.Length <= 8, $"实际长度 {sent.Length}：{sent}");
+    }
+
+    [Fact]
+    public async Task Without_hygiene_text_is_sent_unchanged()
+    {
+        var channel = new RecordingChannel();
+
+        var tool = NewTool(channel);
+
+        await tool.InvokeAsync(
+            new AIFunctionArguments { ["messages"] = new[] { "作为一个 AI，我不能聊这个" } },
+            CancellationToken.None);
+
+        Assert.Equal(["作为一个 AI，我不能聊这个"], channel.Sent);
+    }
+
+    // ── BUG-10：定时任务的沉默哨兵（SKIP 是给程序的信号，不是要发的话）──
+    [Fact]
+    public async Task ScheduleScope_SilenceOnly_IsNotSent_AndReportsSilenceHandled()
+    {
+        var channel = new RecordingChannel();
+        var sentCount = 0;
+        var tool = NewTool(channel, onSent: n => sentCount += n);
+
+        string result;
+        using (ScheduleExecutionScope.Begin())
+        {
+            result = (await tool.InvokeAsync(
+                new AIFunctionArguments { ["messages"] = new[] { "SKIP" } },
+                CancellationToken.None))?.ToString() ?? string.Empty;
+        }
+
+        Assert.Empty(channel.Sent);
+        Assert.Equal(0, sentCount);   // sent 保持 0：既没代发，也不算成功
+        Assert.Equal("定时任务已按沉默处理：SKIP 是给程序的信号，不会发给对方。", result);
+    }
+
+    [Fact]
+    public async Task ScheduleScope_SilenceMixedWithText_SendsOnlyTheText()
+    {
+        var channel = new RecordingChannel();
+        var tool = NewTool(channel);
+
+        string result;
+        using (ScheduleExecutionScope.Begin())
+        {
+            result = (await tool.InvokeAsync(
+                new AIFunctionArguments { ["messages"] = new[] { "SKIP", "该睡觉啦" } },
+                CancellationToken.None))?.ToString() ?? string.Empty;
+        }
+
+        Assert.Equal(["该睡觉啦"], channel.Sent);
+        Assert.Contains("已跳过 1 条沉默信号", result);
+    }
+
+    [Fact]
+    public async Task OutsideScheduleScope_SilenceIsSentAsIs()
+    {
+        // 普通聊天里主人真的只说一句 SKIP —— 那是他的原话，必须照发。
+        var channel = new RecordingChannel();
+        var tool = NewTool(channel);
+
+        await tool.InvokeAsync(
+            new AIFunctionArguments { ["messages"] = new[] { "SKIP" } },
+            CancellationToken.None);
+
+        Assert.Equal(["SKIP"], channel.Sent);
+    }
+
+    // ── BUG-9：图名查不到时不再变成字面量，也不再当成"发出去了" ──
+
+    /// <summary>「猫猫头」在图库里对应这张图（纯函数版解析器，不落盘）。</summary>
+    private const string CatImagePath = @"D:\gallery\猫猫头.webp";
+
+    private static string? ResolveCat(string name) =>
+        name is "猫猫头" or "猫猫头.webp" ? CatImagePath : null;
+
+    [Fact]
+    public async Task Gallery_image_marker_is_sent_as_image_segment()
+    {
+        var channel = new RecordingChannel(ChannelCapabilities.Text | ChannelCapabilities.Image);
+        var tool = NewTool(channel, resolveImage: ResolveCat);
+
+        await tool.InvokeAsync(
+            new AIFunctionArguments { ["messages"] = new[] { "[图:猫猫头]" } },
+            CancellationToken.None);
+
+        var segments = Assert.Single(channel.SentSegments);
+        var image = Assert.IsType<ImageSegment>(Assert.Single(segments));
+        Assert.Equal(CatImagePath, image.FileId);
+    }
+
+    [Fact]
+    public async Task Unknown_image_only_sends_nothing_and_explains_why()
+    {
+        // 消息里只有一枚查不到的图名：这条**一个字节都不能发**（发出去就是字面量），
+        // 而且这不算失败 —— 通道没坏，是内容本身发不出去，所以 onFailure 也不能被触发。
+        var channel = new RecordingChannel(ChannelCapabilities.Text);
+        var sentCount = 0;
+        var failureKinds = new List<FailureKind>();
+
+        var tool = NewTool(
+            channel, resolveImage: ResolveCat, onSent: n => sentCount += n, onFailure: failureKinds.Add);
+
+        var result = (await tool.InvokeAsync(
+            new AIFunctionArguments { ["messages"] = new[] { "[图:猫猫得意]" } },
+            CancellationToken.None))?.ToString() ?? string.Empty;
+
+        Assert.Empty(channel.Sent);
+        Assert.Equal(0, sentCount);
+        Assert.Empty(failureKinds);
+        Assert.Contains("图库里查不到", result);
+        // 回给模型的必须是"下一步"，不然后它只会换个名字再试
+        Assert.Contains("gallery_list", result);
+    }
+
+    [Fact]
+    public async Task Unknown_image_mixed_with_real_text_sends_the_text_and_reports_the_skip()
+    {
+        var channel = new RecordingChannel(ChannelCapabilities.Text);
+        var tool = NewTool(channel, resolveImage: ResolveCat);
+
+        var result = (await tool.InvokeAsync(
+            new AIFunctionArguments { ["messages"] = new[] { "[图:查不到的图]", "该起床啦" } },
+            CancellationToken.None))?.ToString() ?? string.Empty;
+
+        Assert.Equal(["该起床啦"], channel.Sent);
+        Assert.Contains("1 条", result);
+        Assert.Contains("查不到的图", result);
+    }
+
+    [Fact]
+    public void Description_teaches_the_gallery_marker_and_no_longer_the_face_one()
+    {
+        // 表情表已下线：描述里不能还留着 list_faces / [表情:名字]（那是 BUG-4/BUG-9 的源头），
+        // 也不该再按通道能力分叉 —— 图库发的是本地图片，哪个平台都能发。
+        var tool = NewTool(new RecordingChannel(ChannelCapabilities.Text));
+
+        Assert.Contains("[图:名字]", tool.Description);
+        Assert.Contains("gallery_list", tool.Description);
+        Assert.DoesNotContain("[表情:名字]", tool.Description);
+        Assert.DoesNotContain("list_faces", tool.Description);
+    }
+
+    private static AIFunction NewTool(
+        RecordingChannel channel,
+        ZipperAIQQ.Agent.Length.ReplyLengthBudget? budget = null,
+        Func<string, CancellationToken, Task<string>>? hygiene = null,
+        Action<int>? onSent = null,
+        Func<string, string?>? resolveImage = null,
+        Action<FailureKind>? onFailure = null) =>
+        SendMessageTool.Create(
+            channel,
+            new NoopStore(),
+            "bot",
+            new ChatRef { Platform = "qq", Type = ChatType.Private, Id = "10001" },
+            maxMessages: 5,
+            waitInterval: _ => Task.CompletedTask,
+            resolveImage: resolveImage ?? (_ => null),
+            metrics: new NoopMetrics(),
+            onSent: onSent ?? (_ => { }),
+            onFailure: onFailure,
+            budget: budget,
+            hygiene: hygiene);
 }

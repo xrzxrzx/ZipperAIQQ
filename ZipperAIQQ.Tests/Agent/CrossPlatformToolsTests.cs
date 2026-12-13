@@ -103,7 +103,7 @@ public sealed class CrossPlatformToolsTests
     {
         var platforms = new FakePlatforms(new()
         {
-            ["qq"] = new FakeDirectory(groups: [new GroupInfo("1031435008", "测试群", 12, 200)]),
+            ["qq"] = new FakeDirectory(groups: [new GroupInfo("1234567890", "测试群", 12, 200)]),
             ["douyin"] = new FakeDirectory(fail: true),
         });
 
@@ -136,5 +136,32 @@ public sealed class CrossPlatformToolsTests
         // 未通过门禁：要么是策略禁用，要么是角色不足 —— 两者都必须带工具名，且不能吐通讯录
         Assert.Contains("query_contacts", text);
         Assert.DoesNotContain("好友：", text);
+    }
+    [Fact]
+    public void Optional_params_are_not_required_in_schema()
+    {
+        // BUG（2026-12-13 生产）：`string? platform` 只是可空注解，运行时仍是 string，
+        // MEAI 按"有没有默认值"判必填 —— 没有默认值就会被列进 schema 的 required，
+        // 模型只填 kind 时编组直接抛 ArgumentException。这条锁住 schema 那一层。
+        var function = Tool(new FakePlatforms([]));
+        var required = new HashSet<string>(StringComparer.Ordinal);
+        using (var doc = System.Text.Json.JsonDocument.Parse(function.JsonSchema.GetRawText()))
+        {
+            if (doc.RootElement.TryGetProperty("required", out var arr) &&
+                arr.ValueKind == System.Text.Json.JsonValueKind.Array)
+            {
+                foreach (var e in arr.EnumerateArray())
+                {
+                    if (e.ValueKind == System.Text.Json.JsonValueKind.String)
+                    {
+                        required.Add(e.GetString()!);
+                    }
+                }
+            }
+        }
+
+        Assert.Contains("kind", required);
+        Assert.DoesNotContain("platform", required);
+        Assert.DoesNotContain("keyword", required);
     }
 }

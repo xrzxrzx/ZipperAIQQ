@@ -31,6 +31,8 @@ public sealed class ScheduleExecutionDto
         "SkippedByAgent" => "Agent 决定不发",
         "TimedOutDefaultSent" => "超时兜底发送",
         "Failed" => "失败",
+        // 官方平台主动消息被开关/频控拦下（B4）：不重试，但要让人一眼看出"不是通道坏了"
+        "ProactiveBlocked" => "主动消息被拦（开关未开或超频控）",
         _ => Outcome,
     };
 

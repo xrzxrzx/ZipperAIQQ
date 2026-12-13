@@ -19,7 +19,7 @@ namespace ZipperAIQQ.Storage;
 public sealed class DatabaseInitializer
 {
     /// <summary>当前期望的 schema 版本。</summary>
-    public const int CurrentSchemaVersion = 18;
+    public const int CurrentSchemaVersion = 23;
 
     private readonly string _connectionString;
     private readonly ILogger _logger;
@@ -54,6 +54,7 @@ public sealed class DatabaseInitializer
         await ExecuteAsync(conn, CallMetricsTable, ct).ConfigureAwait(false);
         await ExecuteAsync(conn, ScheduleTasksTable, ct).ConfigureAwait(false);
         await ExecuteAsync(conn, ConfigTables, ct).ConfigureAwait(false);
+        await ExecuteAsync(conn, AiTables, ct).ConfigureAwait(false);
         await ExecuteAsync(conn, RuntimeSettingsTable, ct).ConfigureAwait(false);
         await ExecuteAsync(conn, NoticesTable, ct).ConfigureAwait(false);
         await ExecuteAsync(conn, MailTables, ct).ConfigureAwait(false);
@@ -61,6 +62,9 @@ public sealed class DatabaseInitializer
         await ExecuteAsync(conn, BillingTables, ct).ConfigureAwait(false);
         await ExecuteAsync(conn, ScheduleExecutionTable, ct).ConfigureAwait(false);
         await ExecuteAsync(conn, TurnLogTable, ct).ConfigureAwait(false);
+        await ExecuteAsync(conn, DouyinWriteTable, ct).ConfigureAwait(false);
+        await ExecuteAsync(conn, ExpressSnapshotTable, ct).ConfigureAwait(false);
+        await ExecuteAsync(conn, SessionMigrationTables, ct).ConfigureAwait(false);
         await ExecuteAsync(conn, SchemaVersionTable, ct).ConfigureAwait(false);
 
         // ── 迁移（幂等）：v1 → v2 加 Direction 列（0=收到，1=发出）──
@@ -114,6 +118,24 @@ public sealed class DatabaseInitializer
         catch (SqliteException ex) when (ex.Message.Contains("duplicate column", StringComparison.OrdinalIgnoreCase))
         {
             // 已迁移过
+        }
+
+        // ── v20：邮件双通道（B3 / T3.1）──
+        // BodyHtml：HTML 正文原文。**一律写入**（有上限），否则"按需渲染"时邮件已经不在服务器上
+        //   （163 会清过期件）；旧行 NULL 表示"这封当时没存"，不等于"不是 HTML 邮件"。
+        // Uid：IMAP UID。**按需读原文 / 重取 HTML 必须靠它定位**（Message-Id 检索依赖服务器
+        //   支持 HEADER SEARCH，且历史上遇到过拿不到的服务器）；旧行 NULL = 只能靠 Message-Id 兜底。
+        foreach (var (name, ddl) in MailColumnMigrations)
+        {
+            try
+            {
+                await ExecuteAsync(conn, ddl, ct).ConfigureAwait(false);
+                _logger.Information("已应用迁移：Mails.{Column}", name);
+            }
+            catch (SqliteException ex) when (ex.Message.Contains("duplicate column", StringComparison.OrdinalIgnoreCase))
+            {
+                // 已迁移过
+            }
         }
 
         // 版本记录必须**与真实 schema 一致**：这里每次都核对，而不是"只写一次"。
@@ -481,6 +503,144 @@ public sealed class DatabaseInitializer
         """;
 
     /// <summary>
+    /// AI 侧新增的两张表（问题记录 06 · B2，v19）。
+    /// </summary>
+    /// <remarks>
+    /// <para>
+    /// <c>ApiKeys</c>：密钥收敛后的槽位表。<c>Slot = 0</c> 是**生效**的那把，其余留档；
+    /// <c>KeyCipher</c> 与端点表同口径，是 Data Protection 密文 —— **明文永不入库**。
+    /// </para>
+    /// <para>
+    /// <c>ToolCalls</c>：全家桶（OCR / TTS / ASR）的**计费单位**计量，与 <c>CallMetrics</c> 并列。
+    /// 为什么不塞进 <c>CallMetrics</c>：那张表的口径是 token / 耗时，混进「页 / 字符 / 秒」
+    /// 会让现有的 `token 用量` 统计整体失真。
+    /// </para>
+    /// </remarks>
+    private const string AiTables = """
+        CREATE TABLE IF NOT EXISTS ApiKeys (
+            Slot        INTEGER PRIMARY KEY,
+            KeyCipher   TEXT    NOT NULL,
+            UpdatedAtMs INTEGER NOT NULL
+        );
+
+        CREATE TABLE IF NOT EXISTS ToolCalls (
+            Id        INTEGER PRIMARY KEY AUTOINCREMENT,
+            Kind      TEXT    NOT NULL,
+            Unit      TEXT    NOT NULL,
+            Amount    REAL    NOT NULL,
+            SessionId TEXT,
+            AtMs      INTEGER NOT NULL
+        );
+
+        CREATE INDEX IF NOT EXISTS IX_ToolCalls_Kind_At ON ToolCalls (Kind, AtMs);
+        """;
+
+    /// <summary>
+    /// 抖音写动作（问题记录 06 · B5，v21）。
+    /// </summary>
+    /// <remarks>
+    /// <para>
+    /// 一张表干两件事：**配额计数**（<c>Action</c> + 时间窗）与**留痕**（对哪一条、成没成、一句备注）。
+    /// 分开记必然出现"配额扣了但审计没记"或反过来。
+    /// </para>
+    /// <para>
+    /// 不存正文：写出去的话属于对外内容，不属于运维审计。
+    /// 两个索引对应两类查询 —— 按时间窗计数（<c>Action, AtMs</c>）与同人一次（<c>Action, TargetKey, AtMs</c>）。
+    /// </para>
+    /// </remarks>
+    private const string DouyinWriteTable = """
+        CREATE TABLE IF NOT EXISTS DouyinWrites (
+            Id        INTEGER PRIMARY KEY AUTOINCREMENT,
+            Action    TEXT    NOT NULL,
+            TargetKey TEXT    NOT NULL,
+            ItemId    TEXT,
+            CommentId TEXT,
+            Ok        INTEGER NOT NULL,
+            Note      TEXT,
+            AtMs      INTEGER NOT NULL
+        );
+
+        CREATE INDEX IF NOT EXISTS IX_DouyinWrites_Action_At ON DouyinWrites (Action, AtMs);
+        CREATE INDEX IF NOT EXISTS IX_DouyinWrites_Action_Target ON DouyinWrites (Action, TargetKey, AtMs);
+        """;
+
+    /// <summary>
+    /// 表达档位的应用前快照（schema v22 / B6）。
+    /// </summary>
+    /// <remarks>
+    /// <para>
+    /// 只存配置（档位 / 群上限 / 会话覆盖 / 规则段），**不存对话内容** ——
+    /// 这是「配置回滚点」，不是聊天备份。
+    /// </para>
+    /// <para>
+    /// <c>Checksum</c> = SHA-256(PayloadJson)：回滚前比对，不一致说明库里那份被手改过，
+    /// 此时把来路不明的配置写回去比拒绝更糟。
+    /// </para>
+    /// <para>
+    /// 为什么要这张表：档位与规则段是**手可改的提示词级配置**，改坏的直接表现是
+    /// 「她说话不对劲」，而那时最想要的就是「退回刚才那版」。
+    /// </para>
+    /// </remarks>
+    private const string ExpressSnapshotTable = """
+        CREATE TABLE IF NOT EXISTS ExpressSnapshots (
+            Id          INTEGER PRIMARY KEY AUTOINCREMENT,
+            AtMs        INTEGER NOT NULL,
+            Actor       TEXT    NOT NULL,
+            PayloadJson TEXT    NOT NULL,
+            Checksum    TEXT    NOT NULL
+        );
+        """;
+
+    /// <summary>
+    /// 历史会话迁移的**运行记录 + 逐行备份**（schema v23 / B6.5）。
+    /// </summary>
+    /// <remarks>
+    /// <para>
+    /// 迁移是「一次性改写 <c>SessionId</c>」，改了就没有第二份真相 ——
+    /// 所以可逆性只能靠这两张表：<c>SessionMigrationRuns</c> 记"迁过什么、影响了多少行"，
+    /// <c>SessionMigrationBackups</c> 记"哪一行是从哪儿来的"。
+    /// </para>
+    /// <para>
+    /// <b>为什么不整库备份</b>：那是运维的事（设计 B6.5 安全约束明写）。这里只留回滚**必需**的那点信息。
+    /// </para>
+    /// <para>
+    /// <c>RowKey</c> 是该表主键的文本形式（<c>Messages.Id</c> / <c>Sessions.SessionId</c> 等）：
+    /// 回滚要靠它精确知道"哪几行是这次搬过来的"，否则会把目标会话**自己在迁移之后新产生**的行
+    /// 一起搬回旧会话（那是不可逆的数据错位）。
+    /// </para>
+    /// <para>
+    /// <c>PayloadJson</c> 只在"迁移会丢行"的三张表上写（<c>Sessions</c> 合并、<c>SessionSummaries</c> /
+    /// <c>SessionPersonas</c> 主键冲突时旧行被丢弃）：这些行光有主键回不来，
+    /// 必须留整行内容。其余表只改名不丢行，<c>RowKey</c> 就够。
+    /// </para>
+    /// </remarks>
+    private const string SessionMigrationTables = """
+        CREATE TABLE IF NOT EXISTS SessionMigrationRuns (
+            MigrationId   TEXT    NOT NULL PRIMARY KEY,
+            FromSessionId TEXT    NOT NULL,
+            ToSessionId   TEXT    NOT NULL,
+            AtMs          INTEGER NOT NULL,
+            CountsJson    TEXT    NOT NULL,
+            RevertedAtMs  INTEGER
+        );
+
+        CREATE INDEX IF NOT EXISTS IX_SessionMigrationRuns_At
+            ON SessionMigrationRuns (AtMs);
+
+        CREATE TABLE IF NOT EXISTS SessionMigrationBackups (
+            MigrationId   TEXT    NOT NULL,
+            TableName     TEXT    NOT NULL,
+            RowKey        TEXT    NOT NULL,
+            FromSessionId TEXT    NOT NULL,
+            AtMs          INTEGER NOT NULL,
+            PayloadJson   TEXT
+        );
+
+        CREATE INDEX IF NOT EXISTS IX_SessionMigrationBackups_Run
+            ON SessionMigrationBackups (MigrationId, TableName);
+        """;
+
+    /// <summary>
     /// 运行期设置（M2-E）：回复模式这类"改完要立即生效"的小配置。
     /// </summary>
     /// <remarks>
@@ -563,6 +723,8 @@ public sealed class DatabaseInitializer
             FromAddress    TEXT    NOT NULL,
             FromName       TEXT,
             BodyText       TEXT    NOT NULL,
+            BodyHtml       TEXT,
+            Uid            INTEGER,
             HasAttachments INTEGER NOT NULL,
             SentAtMs       INTEGER NOT NULL,
             ReceivedAtMs   INTEGER NOT NULL
@@ -588,4 +750,17 @@ public sealed class DatabaseInitializer
         CREATE INDEX IF NOT EXISTS IX_MailSummaries_Forwarded
             ON MailSummaries (ForwardedAtMs);
         """;
+
+    /// <summary>
+    /// v20 给 <c>Mails</c> 补的列（幂等：重复执行报 duplicate column 就跳过）。
+    /// </summary>
+    /// <remarks>
+    /// 为什么单列一个表而不是两段 try/catch：加列这件事以后还会再发生，
+    /// 一处列清单能让「这版到底加了哪些列」一眼看全，也免得复制粘贴时漏掉某个 catch。
+    /// </remarks>
+    private static readonly (string Column, string Ddl)[] MailColumnMigrations =
+    [
+        ("BodyHtml", "ALTER TABLE Mails ADD COLUMN BodyHtml TEXT;"),
+        ("Uid", "ALTER TABLE Mails ADD COLUMN Uid INTEGER;"),
+    ];
 }

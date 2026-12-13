@@ -57,6 +57,29 @@ public sealed record ChatFilterOptions
     /// 主人不该因为「忘了把自己加进白名单」而收不到消息。
     /// </remarks>
     public IReadOnlyList<string> AlwaysAllow { get; init; } = [];
+
+    /// <summary>
+    /// 平台级「只在放行清单内」（2026-12-12 新增，官方 QQ 通道 B3 追加）。
+    /// </summary>
+    /// <remarks>
+    /// <para>
+    /// <b>为什么需要它</b>：官方平台**没有群成员列表 / 好友列表**（实测 400/404），
+    /// 「主人所在的群」无从自动得知，只能靠客户端维护一份放行清单。
+    /// 但清单若只写进 <see cref="AlwaysAllow"/>，它只是**额外放行**（加性），
+    /// 白/黑名单都为空时等于全放行 —— 清单就成了装饰品。
+    /// </para>
+    /// <para>
+    /// <b>语义</b>：本标志为 true 时，**群聊必须命中 <see cref="AlwaysAllow"/> 或
+    /// <see cref="Whitelist"/> 才处理**，否则拒绝；<b>私聊不受影响</b>
+    /// （否则陌生人认领、主人日常对话都会被挡掉）。
+    /// 黑名单依旧优先，显式 <see cref="Mode"/> 依旧优先于本标志。
+    /// </para>
+    /// <para>
+    /// <b>启用口径</b>：由 <c>OwnerScopeResolver</c> 决定 —— 放行清单**非空**才打开，
+    /// 空清单保持旧语义（迁移后立刻可用，不至于"一条群消息都收不到"）。
+    /// </para>
+    /// </remarks>
+    public bool ScopeOnly { get; init; }
 }
 
 /// <summary>
@@ -93,10 +116,19 @@ public interface IChatFilter
     /// <summary>
     /// 运行时更新某平台的名单（客户端改配置后**立即生效**，不必重启）。
     /// </summary>
+    /// <remarks>
+    /// 只认「模式 / 白名单 / 黑名单 / 主人放行」；<see cref="ChatFilterOptions.ScopeOnly"/> 由
+    /// <see cref="UpdateScopeOnly"/> 单独管，这里**保留原值**（详见实现处的说明）。
+    /// </remarks>
     void Update(string platform, ChatFilterOptions options);
 
     /// <summary>只更新某平台「无条件放行」集合（主人变更 / 群成员变化时用）。</summary>
     void UpdateAlwaysAllow(string platform, IEnumerable<string> entries);
+
+    /// <summary>
+    /// 开关「群聊只在放行清单内」（见 <see cref="ChatFilterOptions.ScopeOnly"/>）。
+    /// </summary>
+    void UpdateScopeOnly(string platform, bool enabled);
 
     /// <summary>该聊天是否允许通过（平台取自 <see cref="ChatRef.Platform"/>）。</summary>
     bool IsAllowed(ChatRef chat);
@@ -207,6 +239,14 @@ public sealed class ChatFilter : IChatFilter
             return false;
         }
 
+        // 平台级「只在放行清单内」（qqbot）：官方平台没有群成员接口，清单是唯一的群放行来源。
+        // 只作用于群聊 —— 私聊必须保持可用（主人认领、日常对话都在私聊），
+        // 否则陌生人第一次私聊就被挡在路由之外，认领流程永远走不通。
+        if (bucket.ScopeOnly && chat.Type == ChatType.Group)
+        {
+            return Matches(bucket.AlwaysAllow, id) || Matches(bucket.Whitelist, id);
+        }
+
         if (Matches(bucket.AlwaysAllow, id))
         {
             return true;
@@ -264,6 +304,27 @@ public sealed class ChatFilter : IChatFilter
         return string.Equals(pattern, sessionId, StringComparison.OrdinalIgnoreCase);
     }
 
+    /// <summary>
+    /// 运行时更新某平台的**名单**（模式 / 白名单 / 黑名单 / 主人放行）。
+    /// </summary>
+    /// <remarks>
+    /// <para>
+    /// ⚠️ <see cref="ChatFilterOptions.ScopeOnly"/> **不由这里改**：它从当前桶**继承**，
+    /// 唯一的写入口是 <see cref="UpdateScopeOnly"/>。
+    /// </para>
+    /// <para>
+    /// 为什么（P1-1，实际缺陷）：调用方（<c>AccessActions</c> 改白/黑名单 / 模式）只传
+    /// <c>Mode</c> / <c>Entries</c> / <c>AlwaysAllow</c>，而 <see cref="ChatFilterOptions.ScopeOnly"/>
+    /// 是 <c>bool</c>、默认 <c>false</c>。旧实现整桶替换，于是**客户端一保存名单，
+    /// 「清单外群不回」就被静默重置成 false → 退回全放行**，直到 <c>OwnerScopeResolver</c>
+    /// 下次 refresh（最长 10 分钟）。方向是往"放开"走，属于最不该静默的一类。
+    /// </para>
+    /// <para>
+    /// 为什么不用"可空 <c>bool?</c> 表示没传"：<c>false</c> 与"没传"在这条 API 上都是默认值，
+    /// 改成可空只是把歧义往类型上挪一格，调用方照样会漏传；而"开关只有一个入口"是结构上
+    /// 就不会漏的口径 —— 想关它，就显式调 <see cref="UpdateScopeOnly"/>。
+    /// </para>
+    /// </remarks>
     public void Update(string platform, ChatFilterOptions options)
     {
         ArgumentNullException.ThrowIfNull(options);
@@ -273,7 +334,9 @@ public sealed class ChatFilter : IChatFilter
         var bucket = Bucket.From(Sanitize(options));
         lock (_gate)
         {
-            _buckets[platform.Trim()] = bucket;
+            var key = platform.Trim();
+            var scopeOnly = _buckets.TryGetValue(key, out var existing) && existing.ScopeOnly;
+            _buckets[key] = bucket with { ScopeOnly = scopeOnly };
         }
     }
 
@@ -294,6 +357,18 @@ public sealed class ChatFilter : IChatFilter
                 .ToHashSet(StringComparer.OrdinalIgnoreCase);
 
             _buckets[key] = current with { AlwaysAllow = filtered };
+        }
+    }
+
+    public void UpdateScopeOnly(string platform, bool enabled)
+    {
+        ArgumentException.ThrowIfNullOrWhiteSpace(platform);
+
+        lock (_gate)
+        {
+            var key = platform.Trim();
+            var current = _buckets.TryGetValue(key, out var existing) ? existing : Bucket.Empty;
+            _buckets[key] = current with { ScopeOnly = enabled };
         }
     }
 
@@ -355,15 +430,17 @@ public sealed class ChatFilter : IChatFilter
         HashSet<string> Blacklist,
         HashSet<string> AlwaysAllow,
         ChatListMode? Mode,
-        HashSet<string> Entries)
+        HashSet<string> Entries,
+        bool ScopeOnly = false)
     {
-        public static readonly Bucket Empty = new([], [], [], null, []);
+        public static readonly Bucket Empty = new([], [], [], null, [], false);
 
         public static Bucket From(ChatFilterOptions options) => new(
             ToSet(options.Whitelist),
             ToSet(options.Blacklist),
             ToSet(options.AlwaysAllow),
             options.Mode,
-            ToSet(options.Entries));
+            ToSet(options.Entries),
+            options.ScopeOnly);
     }
 }

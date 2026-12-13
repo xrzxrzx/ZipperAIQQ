@@ -19,14 +19,38 @@ namespace ZipperAIQQ.Server.Configuration;
 public sealed record ServerOptions
 {
     // ── 通道 ──
+
+    /// <summary>
+    /// NapCat（OneBot 11）正向 WS 地址 —— **legacy，已无消费者**（B6 下线 NapCat）。
+    /// </summary>
+    /// <remarks>
+    /// 字段保留的唯一理由：旧 <c>server.yaml</c> 里还有 <c>napcat.wsUrl</c>，删了字段会让整份配置
+    /// 解析报错。<c>ServerConfigLoader</c> 照旧读入，只是**再没有人消费它**，也不再是必需项。
+    /// 想复活 NapCat 见 <c>docs/99-归档/NapCat-OneBot通道归档.md</c> §四。
+    /// </remarks>
     public required string NapCatWebSocketUrl { get; init; }
+
+    /// <summary>NapCat 的 access token —— **legacy，已无消费者**（同 <see cref="NapCatWebSocketUrl"/>）。</summary>
     public string? NapCatAccessToken { get; init; }
+
     public IReadOnlyList<string> Whitelist { get; init; } = [];
 
     /// <summary>
-    /// 语音转写开关（默认开）：走 NapCat 自带的 <c>fetch_ptt_text</c>，不接本地模型（Q5 定稿）。
+    /// 语音转写开关（默认开）。**NapCat 下线后没有生产实现**：官方平台不提供语音转文字，
+    /// 这条链（<c>fetch_ptt_text</c> 优先 + 外部 ASR 回退）随归档一并停用。
+    /// 开关与超时字段保留，供归档代码取回时直接复用。
     /// </summary>
     public bool SttEnabled { get; init; } = true;
+
+    /// <summary>
+    /// 单条语音转写的墙上时间上限（毫秒，默认 8 秒）。**与 <c>ApiTimeoutSeconds</c> 分开**。
+    /// </summary>
+    /// <remarks>
+    /// B00001：NapCat 那条链路一步卡住就是 10 秒 ×3，复用 30 秒的全局超时会让
+    /// 「一条语音把事件接收卡 30~60 秒」。成功路径是秒级的，失败路径不该让消息队列陪等。
+    /// 需要更宽松就在这里调大（代价是消息延迟变大）。
+    /// </remarks>
+    public int SttTimeoutMs { get; init; } = 8_000;
 
     // ── 模型 ──
     public required string LlmApiKey { get; init; }
@@ -36,7 +60,6 @@ public sealed record ServerOptions
 
     // ── 存储与资源 ──
     public string DatabasePath { get; init; } = "./data/zipperaiqq.db";
-    public string FacesPath { get; init; } = "./config/faces.qq.json";
     public string EmbeddingModelDirectory { get; init; } = "./temp/bge-small-zh-v1.5";
 
     /// <summary>全局人设文件（Markdown）。会话级人设可以在运行时覆盖它。</summary>
@@ -171,6 +194,15 @@ public sealed record ServerOptions
     /// <summary>余额采样参数（<c>billing</c> 配置节）。</summary>
     public Billing.BillingOptions Billing { get; init; } = new();
 
+    /// <summary>
+    /// 全家桶媒体接口（<c>ai</c> 配置节）：OCR / TTS / ASR。
+    /// </summary>
+    /// <remarks>
+    /// 三个接口**共用同一把 key**（问题记录 06 §5），所以这里只有地址与旋钮，没有 key。
+    /// 关掉某个开关 = 对应工具连 schema 都不给模型。
+    /// </remarks>
+    public Ai.AiOptions Ai { get; init; } = new();
+
     /// <summary>额度闸门参数（<c>quota</c> 配置节；默认关）。</summary>
     public Billing.QuotaOptions Quota { get; init; } = new();
 
@@ -180,14 +212,113 @@ public sealed record ServerOptions
     /// <summary>通道可靠性参数（<c>channel</c> 配置节）：巡检 / 退避 / 熔断阈值。</summary>
     public ChannelReliabilityOptions ChannelReliability { get; init; } = new();
 
-    // ── 发送限速 ──
-    /// <summary>全局最短发送间隔（毫秒）。</summary>
-    public int SendIntervalMs { get; init; } = 300;
-    /// <summary>连续快发到多少条后进入冷却。</summary>
-    public int MaxConsecutive { get; init; } = 10;
+    /// <summary>
+    /// 抖音 sidecar 看护参数（<c>channel</c> 节下的 <c>sidecar*</c> 键）：告警阈值 / 重启开关。
+    /// </summary>
+    /// <remarks>
+    /// BUG-11（2026-12-13）：判据从"一根 WS"扩成四态，阈值与「要不要真的去重启进程」都要能配。
+    /// 自动重启**默认关**，动线上进程必须有人显式打开。
+    /// </remarks>
+    public SidecarHealthOptions SidecarHealth { get; init; } = new();
 
-    /// <summary>冷却时长（毫秒）。</summary>
-    public int CooldownMs { get; init; } = 10_000;
+    // ── QQ 平台驱动（B1：官方通道底座）──
+
+    /// <summary>
+    /// 谁接管 QQ 收发：<c>official</c>（默认，也是**唯一可用值**）| <c>napcat</c>（已归档，配了就启动失败）。
+    /// </summary>
+    /// <remarks>
+    /// <para>
+    /// B6（2026-12-12）下线 NapCat 之后，官方通道是唯一实现。这个键**保留**是为了让
+    /// 还写着 <c>napcat</c> 的旧部署得到一句明确的错误，而不是被静默换一条链路
+    /// （见 <see cref="ValidateRequired"/>）。
+    /// </para>
+    /// <para>
+    /// 取值不合法（拼错 / 空）一律按 <c>official</c> 处理，**不拒绝启动** ——
+    /// 一个拼写错误不该让整个服务起不来（与 <c>douyin.driver</c> 的口径一致）。
+    /// </para>
+    /// </remarks>
+    public string QqDriver { get; init; } = ZipperAIQQ.Channel.QqBot.QqDriver.Official;
+
+    /// <summary>
+    /// QQ 官方机器人参数（<c>qqbot</c> 节）。
+    /// </summary>
+    /// <remarks>
+    /// ⚠️ 凭据只从环境变量 / 进程配置读（B1）；AppSecret 加密落库是后续批次的事，
+    /// 因此这里**不提供任何把 secret 写回文件的入口**。
+    /// </remarks>
+    public ZipperAIQQ.Channel.QqBot.QqBotOptions QqBot { get; init; } = new();
+
+    /// <summary>是否走 QQ 官方通道（规范化后的判断，别再各自写字符串比较）。</summary>
+    public bool UseOfficialQq => ZipperAIQQ.Channel.QqBot.QqDriver.IsOfficial(QqDriver);
+
+    /// <summary>
+    /// 官方平台「群消息接收」巡检间隔（分钟，默认 <b>10</b>；<c>0</c> 或负数 = 回到默认）。
+    /// </summary>
+    /// <remarks>
+    /// <para>
+    /// 迁移方案 Q-9 的运维口径：服务端定期核对 <c>bot_state.recv_msg_setting</c> 是否为 <c>all</c>，
+    /// 因为群主把它改成"仅 @我"之后平台**一条群消息都不会再推**，通道本身却一切正常 ——
+    /// 这种"静默失聪"只能靠主动核。间隔与 <c>OwnerScopeResolver</c> 的成功间隔同量级（10 分钟）。
+    /// </para>
+    /// <para>
+    /// 放在顶层而不是 <c>qqbot</c> 节：<c>QqBotOptions</c> 是**通道自己的**参数（凭据 / 地址），
+    /// 而"多久巡检一次"是服务端的运维节奏，属于组合根该管的事。
+    /// </para>
+    /// <para>
+    /// 不设"关闭"开关：它是"群主悄悄把接收改成仅 @我"的唯一兜底 ——
+    /// 关掉之后这种故障只能等到主人自己发现「这个群怎么一直不理人」。
+    /// </para>
+    /// </remarks>
+    public int QqBotRecvSettingCheckMinutes { get; init; } = 10;
+
+    // ── 发送限速（B5：G5 拍板值，旧键语义不变、只改默认值）──
+
+    /// <summary>
+    /// 全局最短发送间隔（毫秒）。默认 <b>1200</b>（B5 之前是 300）。
+    /// </summary>
+    /// <remarks>
+    /// ⚠️ **语义不变，只是默认值下调**：显式设过 <c>ZIPPER_SEND_INTERVAL_MS</c> /
+    /// <c>limits.sendIntervalMs</c> / 运行期 <c>send.intervalMs</c> 的部署**保持自己的值**
+    /// （A-21：不许升级静默变慢）；没设过的走新默认。
+    /// </remarks>
+    public int SendIntervalMs { get; init; } = ZipperAIQQ.Channel.Throttling.SendRateOptions.DefaultGlobalIntervalMs;
+
+    /// <summary>连续快发到多少条后进入冷却。默认 <b>4</b>（B5 之前是 10）。</summary>
+    public int MaxConsecutive { get; init; } = ZipperAIQQ.Channel.Throttling.SendRateOptions.DefaultMaxConsecutive;
+
+    /// <summary>冷却时长（毫秒）。默认 <b>15000</b>（B5 之前是 10000）。</summary>
+    public int CooldownMs { get; init; } = ZipperAIQQ.Channel.Throttling.SendRateOptions.DefaultCooldownMs;
+
+    /// <summary>
+    /// 单个目标每分钟最多几条（per-target 令牌桶）。默认 <b>14</b>（官方 20 qpm 的 70%）。
+    /// </summary>
+    /// <remarks>B5 新增；<c>0</c> = 关掉这一层（只留全局间隔）。</remarks>
+    public int SendPerTargetPerMinute { get; init; } =
+        ZipperAIQQ.Channel.Throttling.SendRateOptions.DefaultPerTargetPerMinute;
+
+    /// <summary>
+    /// 单个目标每天最多几条（北京时间 0 点重置）。默认 <b>800</b>（官方 1000 条的 80%）。
+    /// </summary>
+    /// <remarks>B5 新增；<c>0</c> = 不限每日额度。</remarks>
+    public int SendPerTargetPerDay { get; init; } =
+        ZipperAIQQ.Channel.Throttling.SendRateOptions.DefaultPerTargetPerDay;
+
+    /// <summary>
+    /// 突发容量：一轮里允许连发几条不排队。默认 <b>3</b>。
+    /// </summary>
+    /// <remarks>
+    /// B5 新增。与 Normal 预算（3 条）对齐：正常一轮正好发得完，不再"等 4 秒才出第二条"。
+    /// </remarks>
+    public int SendBurst { get; init; } = ZipperAIQQ.Channel.Throttling.SendRateOptions.DefaultBurst;
+
+    /// <summary>
+    /// 条数预算的**启动初值**（运行期可被 <c>reply.length*</c> 覆盖，改完立即生效）。
+    /// </summary>
+    /// <remarks>
+    /// B5 之前这里是写死的 <c>new ReplyLengthOptions()</c>，一个配置键都没有 ——
+    /// 所以「条数」这一档要改就得改代码。默认值即 G5 拍板值（1 / 3 / 5 条）。
+    /// </remarks>
+    public ZipperAIQQ.Agent.Length.ReplyLengthConfig ReplyLength { get; init; } = new();
 
     /// <summary>上下文热窗保留多少条历史（可被运行参数覆盖）。</summary>
     public int HotWindowMessages { get; init; } = 20;
@@ -214,6 +345,9 @@ public sealed record ServerOptions
 
         var apiKindText = Optional("ZIPPER_LLM_APIKIND");
 
+        // 环境变量里没写的 ai.* 键沿用类型默认值（写三种缺省常量在三处会漂）
+        var aiDefaults = new Ai.AiOptions();
+
         return new ServerOptions
         {
             NapCatWebSocketUrl = Optional("ZIPPER_NAPCAT_WS") ?? string.Empty,
@@ -228,6 +362,7 @@ public sealed record ServerOptions
             Whitelist = (Optional("ZIPPER_WHITELIST") ?? string.Empty)
                 .Split(',', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries),
             SttEnabled = Optional("ZIPPER_STT_ENABLED") is not "0",
+            SttTimeoutMs = IntOrDefault("ZIPPER_STT_TIMEOUT_MS", 8_000),
 
             LlmApiKey = Optional("ZIPPER_LLM_APIKEY") ?? string.Empty,
             LlmBaseUrl = Optional("ZIPPER_LLM_BASEURL") ?? string.Empty,
@@ -237,7 +372,6 @@ public sealed record ServerOptions
                 : Enum.Parse<LlmApiKind>(apiKindText, ignoreCase: true),
 
             DatabasePath = Optional("ZIPPER_DB") ?? "./data/zipperaiqq.db",
-            FacesPath = Optional("ZIPPER_FACES") ?? "./config/faces.qq.json",
             EmbeddingModelDirectory = Optional("ZIPPER_EMBEDDING_MODEL") ?? "./temp/bge-small-zh-v1.5",
             PersonaPath = Optional("ZIPPER_PERSONA") ?? "./config/persona.md",
 
@@ -251,25 +385,117 @@ public sealed record ServerOptions
             DataProtectionKeysPath = Optional("ZIPPER_DP_KEYS") ?? "./data/keys",
             SelfId = Optional("ZIPPER_SELF_ID"),
 
-            SendIntervalMs = IntOrDefault("ZIPPER_SEND_INTERVAL_MS", 300),
-            MaxConsecutive = IntOrDefault("ZIPPER_MAX_CONSECUTIVE", 10),
-            CooldownMs = IntOrDefault("ZIPPER_COOLDOWN_MS", 10_000),
+            // B5：旧三键**语义不变、只改默认值**（1200 / 4 / 15000）；
+            // 显式设过的部署保持自己的值，没设过的走新默认。
+            SendIntervalMs = IntOrDefault(
+                "ZIPPER_SEND_INTERVAL_MS", ZipperAIQQ.Channel.Throttling.SendRateOptions.DefaultGlobalIntervalMs),
+            MaxConsecutive = IntOrDefault(
+                "ZIPPER_MAX_CONSECUTIVE", ZipperAIQQ.Channel.Throttling.SendRateOptions.DefaultMaxConsecutive),
+            CooldownMs = IntOrDefault(
+                "ZIPPER_COOLDOWN_MS", ZipperAIQQ.Channel.Throttling.SendRateOptions.DefaultCooldownMs),
+
+            // B5 新增：per-target 桶 / 每日额度 / 突发容量
+            SendPerTargetPerMinute = IntOrDefault(
+                "ZIPPER_SEND_PER_TARGET_PER_MINUTE",
+                ZipperAIQQ.Channel.Throttling.SendRateOptions.DefaultPerTargetPerMinute),
+            SendPerTargetPerDay = IntOrDefault(
+                "ZIPPER_SEND_PER_TARGET_PER_DAY",
+                ZipperAIQQ.Channel.Throttling.SendRateOptions.DefaultPerTargetPerDay),
+            SendBurst = IntOrDefault(
+                "ZIPPER_SEND_BURST", ZipperAIQQ.Channel.Throttling.SendRateOptions.DefaultBurst),
+
+            // B5：条数预算（字 / 条）；运行期键 reply.length* 会覆盖这里的值
+            ReplyLength = new ZipperAIQQ.Agent.Length.ReplyLengthConfig
+            {
+                Short = new ZipperAIQQ.Agent.Length.ReplyLengthBudget(
+                    IntOrDefault("ZIPPER_REPLY_SHORT_CHARS",
+                        ZipperAIQQ.Agent.Length.ReplyLengthConfig.DefaultShortChars),
+                    IntOrDefault("ZIPPER_REPLY_SHORT_MESSAGES",
+                        ZipperAIQQ.Agent.Length.ReplyLengthConfig.DefaultShortMessages)),
+                Normal = new ZipperAIQQ.Agent.Length.ReplyLengthBudget(
+                    IntOrDefault("ZIPPER_REPLY_NORMAL_CHARS",
+                        ZipperAIQQ.Agent.Length.ReplyLengthConfig.DefaultNormalChars),
+                    IntOrDefault("ZIPPER_REPLY_NORMAL_MESSAGES",
+                        ZipperAIQQ.Agent.Length.ReplyLengthConfig.DefaultNormalMessages)),
+                Long = new ZipperAIQQ.Agent.Length.ReplyLengthBudget(
+                    IntOrDefault("ZIPPER_REPLY_LONG_CHARS",
+                        ZipperAIQQ.Agent.Length.ReplyLengthConfig.DefaultLongChars),
+                    IntOrDefault("ZIPPER_REPLY_LONG_MESSAGES",
+                        ZipperAIQQ.Agent.Length.ReplyLengthConfig.DefaultLongMessages)),
+            },
+
+            Ai = new Ai.AiOptions
+            {
+                BaseUrl = Optional("ZIPPER_AI_BASEURL") ?? aiDefaults.BaseUrl,
+                OcrEnabled = BoolOrDefault("ZIPPER_AI_OCR_ENABLED", aiDefaults.OcrEnabled),
+                TtsEnabled = BoolOrDefault("ZIPPER_AI_TTS_ENABLED", aiDefaults.TtsEnabled),
+                AsrEnabled = BoolOrDefault("ZIPPER_AI_ASR_ENABLED", aiDefaults.AsrEnabled),
+                TtsVoiceId = Optional("ZIPPER_AI_TTS_VOICE") ?? aiDefaults.TtsVoiceId,
+                TtsFormat = Optional("ZIPPER_AI_TTS_FORMAT") ?? aiDefaults.TtsFormat,
+                TtsOutputDir = Optional("ZIPPER_AI_TTS_OUTPUTDIR") ?? aiDefaults.TtsOutputDir,
+                TimeoutSeconds = IntOrDefault("ZIPPER_AI_TIMEOUT", aiDefaults.TimeoutSeconds),
+                MaxUploadBytes = IntOrDefault("ZIPPER_AI_MAXUPLOAD", aiDefaults.MaxUploadBytes),
+            },
 
             OtelConsole = Optional("ZIPPER_OTEL_CONSOLE") == "1",
+
+            // Q-9：官方平台群接收设置的巡检间隔（分钟；0 或负数回到默认 10 分钟）
+            QqBotRecvSettingCheckMinutes = IntOrDefault("ZIPPER_QQBOT_RECV_CHECK_MINUTES", 10),
+
+            // ── QQ 平台驱动 + 官方机器人（B1）──
+            // 凭据只走环境变量：B1 不落盘、不回显、不进 YAML（加密落库是后续批次）
+            QqDriver = ZipperAIQQ.Channel.QqBot.QqDriver.Normalize(Optional("ZIPPER_QQ_DRIVER")),
+            QqBot = new ZipperAIQQ.Channel.QqBot.QqBotOptions
+            {
+                AppId = Optional("ZIPPER_QQBOT_APPID") ?? string.Empty,
+                AppSecret = Optional("ZIPPER_QQBOT_SECRET") ?? string.Empty,
+                ApiBase = Optional("ZIPPER_QQBOT_API_BASE") ?? "https://api.bot.qq.com",
+                WebSocketUrl = Optional("ZIPPER_QQBOT_WS_URL") ?? string.Empty,
+            },
         };
     }
 
     /// <summary>
     /// 校验必需项（**YAML 合并之后**调用）。缺一项就拒绝启动，不带半个配置继续跑。
     /// </summary>
-    /// <exception cref="InvalidOperationException">缺少必需配置。</exception>
-    public void ValidateRequired()
+    /// <param name="skipQqBotCredentials">
+    /// <c>true</c> = **先不判**官方通道的 AppID / AppSecret。
+    /// </param>
+    /// <remarks>
+    /// 为什么要留一个"先不判"的开关（2026-12-13）：QQ 凭据现在多了一条来源 ——
+    /// 客户端配、加密落库（见 <see cref="QqBotCredentials"/>）。而这条来源**必须先建库才能读**，
+    /// 启动流程是「配置加载 → 建库 → 回读凭据」，配置加载那一刻还没法判断"库里有值没有"。
+    /// 所以加载器用 <c>skipQqBotCredentials: true</c> 先放行，等回读把值灌进
+    /// <see cref="QqBot"/> 之后再调一次**完整**校验（<c>Program.cs</c>）——
+    /// 里外都没有时照样拒绝启动，只是那句话晚了几十毫秒。
+    /// </remarks>
+    /// <exception cref="InvalidOperationException">缺少必需配置，或选了已归档的 <c>napcat</c> 驱动。</exception>
+    public void ValidateRequired(bool skipQqBotCredentials = false)
     {
+        // ── 0. 已归档的驱动：fail-fast，不静默回落 ──
+        // B6（2026-12-12）NapCat / OneBot 通道已下线。配成 qq.driver=napcat 的部署必须
+        // **明确失败**：静默改走官方通道会让它"以为跑在旧链路上"，而实际账号 / 会话 / 名单全变了一遍。
+        // 这里刻意抛**单独**一条消息（不走下面的 missing 汇总）：它要告诉人的是三件事 ——
+        // ① 已归档 ② 归档点在哪 ③ 想回切看哪份文档。
+        if (ZipperAIQQ.Channel.QqBot.QqDriver.IsRetired(QqDriver))
+        {
+            throw new InvalidOperationException(
+                "qq.driver=napcat 已不可用：NapCat / OneBot 11 通道已于 2026-12-12 归档下线（B6）。" +
+                "归档点：tag archive/napcat-onebot-2026-12 / 分支 archive/napcat（指向 9df5e9d）。" +
+                "想回切旧通道，取回步骤与要恢复的四处接线见 docs/99-归档/NapCat-OneBot通道归档.md。" +
+                "继续跑官方通道请把 qq.driver 改成 official（或直接删掉这个键，默认就是 official）。");
+        }
+
         var missing = new List<string>();
 
-        if (string.IsNullOrWhiteSpace(NapCatWebSocketUrl))
+        // 走官方通道时必须配好 AppID / AppSecret。
+        // （NapCat 的 wsUrl 曾是必需项 —— B6 之后它没有意义了，这个判断已删：
+        //   留着它会让「官方通道也起不来」，而这正是下线 NapCat 的目的反面。）
+        if (UseOfficialQq && !QqBot.IsConfigured && !skipQqBotCredentials)
         {
-            missing.Add("ZIPPER_NAPCAT_WS（或 napcat.wsUrl）");
+            missing.Add(
+                "ZIPPER_QQBOT_APPID / ZIPPER_QQBOT_SECRET（qq.driver=official 时必需；" +
+                "也可以在客户端「状态」页的「QQ 官方平台」卡片里配，加密落库、重启生效）");
         }
 
         if (string.IsNullOrWhiteSpace(LlmApiKey))

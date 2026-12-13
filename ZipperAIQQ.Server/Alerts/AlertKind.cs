@@ -26,4 +26,12 @@ public enum AlertKind
 
     /// <summary>主人反馈（业务通知抄送）投递失败。</summary>
     OwnerFeedbackFailed = 7,
+
+    /// <summary>官方平台的群「消息接收」不再是全量（<c>recv_msg_setting != all</c>）。</summary>
+    /// <remarks>
+    /// 不复用 <see cref="ChannelDown"/>：抑制窗口是按 (Kind, Platform) 去重的，
+    /// 共用同一个 Kind 会让"某个群接收设置被改"与"通道熔断"互相压掉 ——
+    /// 两件事同时发生时，主人只会收到其中一条。
+    /// </remarks>
+    RecvSettingOff = 8,
 }

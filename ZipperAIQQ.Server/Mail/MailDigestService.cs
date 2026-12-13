@@ -5,6 +5,8 @@ using Serilog;
 using ZipperAIQQ.Channel;
 using ZipperAIQQ.Channel.Models;
 using ZipperAIQQ.Core.Time;
+using ZipperAIQQ.Server.Channels;
+using ZipperAIQQ.Server.Configuration;
 using ZipperAIQQ.Storage.Mails;
 using ZipperAIQQ.Storage.Settings;
 
@@ -37,10 +39,14 @@ public sealed record MailDigestResult(int MailCount, bool Sent, string? Error);
 public class MailDigestService
 {
     /// <summary>
-    /// 汇总转发到哪个平台的主人（决策九：第一期只转 QQ）。
+    /// 汇总转发平台的**显式覆盖键**（<c>mail.forwardPlatform</c>，客户端可写、立即生效）。
     /// </summary>
-    /// <remarks>键由 <see cref="ZipperAIQQ.Server.Access.AccessKeys"/> 统一提供（含旧键回退），不在这里写字面量。</remarks>
-    public const string ForwardPlatform = ZipperAIQQ.Server.Access.AccessKeys.DefaultPlatform;
+    /// <remarks>
+    /// <b>为什么需要这个口子</b>：B6 之后默认平台是 <c>qqbot</c>（见 <see cref="ResolveForwardPlatformAsync"/>），
+    /// 但总有"想发到抖音"或"还想发到历史 <c>qq</c> 会话"这类临时需求；写死就没有回头路，
+    /// 而多一个可读写一次就是几行的事。
+    /// </remarks>
+    public const string ForwardPlatformKey = "mail.forwardPlatform";
 
     /// <summary>
     /// qq 主人的**旧键**（S3-C 之前的口径）。
@@ -61,6 +67,8 @@ public class MailDigestService
     private readonly MailOptionsService _mailSwitch;
     private readonly Agent.IChatAgentPool _agents;
     private readonly ILogger _logger;
+    private readonly ServerOptions? _server;
+    private readonly IProactiveSendGuard? _proactive;
 
     /// <summary>
     /// 汇总消息的"发送者"：这是系统事件，不是某个真人发的（与通知响应同一口径）。
@@ -78,7 +86,9 @@ public class MailDigestService
         MailOptions options,
         MailOptionsService mailSwitch,
         Agent.IChatAgentPool agents,
-        ILogger logger)
+        ILogger logger,
+        ServerOptions? server = null,
+        IProactiveSendGuard? proactive = null)
     {
         ArgumentNullException.ThrowIfNull(settings);
         ArgumentNullException.ThrowIfNull(channel);
@@ -95,6 +105,8 @@ public class MailDigestService
         _mailSwitch = mailSwitch;
         _agents = agents;
         _logger = logger;
+        _server = server;
+        _proactive = proactive;
     }
 
     /// <summary>
@@ -142,28 +154,47 @@ public class MailDigestService
             return new MailDigestResult(0, false, null);
         }
 
+        var platform = await ResolveForwardPlatformAsync(ct).ConfigureAwait(false);
+
         var ownerId = await ZipperAIQQ.Server.Access.AccessSettings
-            .GetOwnerAsync(_settings, ForwardPlatform, ct).ConfigureAwait(false);
+            .GetOwnerAsync(_settings, platform, ct).ConfigureAwait(false);
         if (string.IsNullOrWhiteSpace(ownerId))
         {
             // 不静默丢：不标记已转发，配好主人之后下一轮会补发（验收标准 10）
             _logger.Warning(
                 "邮件汇总未转发：{Platform} 平台还没有设置主人，{Count} 封保持待转发",
-                ForwardPlatform, pending.Count);
+                platform, pending.Count);
 
             return new MailDigestResult(
                 pending.Count,
                 false,
-                $"还没有设置主人（{ForwardPlatform}），这封汇总没有发出去；邮件都在库里，配置主人后会自动补发。");
+                $"还没有设置主人（{platform}），这封汇总没有发出去；邮件都在库里，配置主人后会自动补发。");
         }
 
         var text = BuildDigest(pending);
         var target = new ChatRef
         {
-            Platform = _channel.Platform,
+            // ⚠️ 用**解析出来的平台**，不是 _channel.Platform：
+            // 复合通道的 Platform 是"第一个子通道"，而"主人私聊在哪个平台"是配置问题，不是路由问题。
+            Platform = platform,
             Type = ChatType.Private,
             Id = ownerId.Trim(),
         };
+
+        // B4：汇总转发也是**主动消息**（没有 msg_id）。官方平台开关关着时这里就拦掉，
+        // 说清原因并保持待转发 —— 别让主人以为"邮件丢了"（验收标准 10 的原意）。
+        var gate = await CheckProactiveAsync(target, ct).ConfigureAwait(false);
+        if (!gate.Allowed)
+        {
+            _logger.Warning(
+                "邮件汇总未转发（主动消息被拦）：{Reason}，{Count} 封保持待转发",
+                gate.Reason, pending.Count);
+
+            return new MailDigestResult(
+                pending.Count,
+                false,
+                $"{gate.Reason}；汇总没有发出去，邮件都在库里，开关打开后会自动补发。");
+        }
 
         // ── 先交给**人格 agent** 去说（用户要求：AI 总结后由人格模拟的 agent 发给主人）──
         // 为什么不让服务直接发：邮件汇总是"通知"，但主人要面对的是**这个人**。
@@ -268,6 +299,88 @@ public class MailDigestService
         }
     }
 
+    /// <summary>
+    /// 汇总转发到哪个平台的主人（B4 要求 4）。
+    /// </summary>
+    /// <remarks>
+    /// <para>
+    /// <b>默认跟驱动走</b>：B6（NapCat 下线）之后 <c>qq.driver</c> 只有一个可用值 ——
+    /// 官方平台，所以默认平台就是 <c>qqbot</c>。旧 <c>qq</c> 平台仍然**可达**
+    /// （历史私聊会话还在库里），但要靠 <see cref="ForwardPlatformKey"/> 显式指定。
+    /// </para>
+    /// <para>
+    /// 优先级：显式覆盖键 <see cref="ForwardPlatformKey"/> &gt; 驱动推导（<c>qqbot</c>）
+    /// &gt; <c>qqbot</c>。覆盖键只在库里写过才生效，所以升级不会静默改掉任何人的既有行为。
+    /// </para>
+    /// </remarks>
+    protected virtual async Task<string> ResolveForwardPlatformAsync(CancellationToken ct)
+    {
+        var configured = await _settings.GetAsync(ForwardPlatformKey, ct).ConfigureAwait(false);
+        if (!string.IsNullOrWhiteSpace(configured))
+        {
+            var value = configured.Trim().ToLowerInvariant();
+
+            // ⚠️ 显式覆盖键也要确认**它指向的平台还活着**（2026-12-12 独立审查 P1-2）：
+            //    库里可能存着 B6 之前写下的 `qq`。退役平台**没有通道**，发过去会撞
+            //    CompositeMessageChannel 的「没有平台 qq 的通道」—— 于是每轮都失败、
+            //    邮件永远待转发，日志里只有一条 Warning，看起来像"邮件服务坏了"。
+            //    这里**不静默改写用户的配置**（那是别人的数据），只本轮按现役平台处理并告警，
+            //    让日志有一句能查的话；要彻底清掉得由用户在客户端重存一次。
+            if (!IsLivePlatform(value))
+            {
+                var live = LiveQqPlatform();
+                _logger.Warning(
+                    "邮件汇总的转发平台配的是已退役的 {Retired}（该平台已无通道），本轮按 {Live} 处理；"
+                    + "建议在客户端「第三方平台接入」里重存一次以清掉这个旧值",
+                    value, live);
+                return live;
+            }
+
+            return value;
+        }
+
+        // 驱动已定死 official（napcat 会在启动校验里直接失败），所以正常路径就是 qqbot。
+        // 仍按驱动判一次而不是写死：这条 fallback 是给"取回归档代码后 qq.driver=napcat"
+        // 那条路留的，那时默认平台该回到旧的 qq（归档文档 §四 第 4 条）。
+        return _server is { } server && !server.UseOfficialQq
+            ? ZipperAIQQ.Server.Access.AccessKeys.DefaultPlatform
+            : ZipperAIQQ.Channel.QqBot.QqBotChannel.PlatformName;
+    }
+
+    /// <summary>现役的 QQ 平台标识（B6 之后是 <c>qqbot</c>；取回归档代码跑 napcat 时回到 <c>qq</c>）。</summary>
+    private string LiveQqPlatform() =>
+        _server is { } server && !server.UseOfficialQq
+            ? ZipperAIQQ.Server.Access.AccessKeys.DefaultPlatform
+            : ZipperAIQQ.Channel.QqBot.QqBotChannel.PlatformName;
+
+    /// <summary>
+    /// 这个平台现在还有没有通道。
+    /// </summary>
+    /// <remarks>
+    /// 唯一要防的就是"旧配置指向退役的 QQ 平台"这一类，所以判据写成一条：
+    /// 退役标识等于 <c>AccessKeys.DefaultPlatform</c>（<c>qq</c>），且在官方驱动下它已无通道。
+    /// 不建成"查目录表"是因为本类拿的是 <c>ServerOptions</c> 快照而非容器 —— 一行判断最不容易漂。
+    /// </remarks>
+    private bool IsLivePlatform(string platform) =>
+        !string.Equals(
+            platform,
+            ZipperAIQQ.Server.Access.AccessKeys.DefaultPlatform,
+            StringComparison.OrdinalIgnoreCase)
+        || _server is { UseOfficialQq: false };
+
+    /// <summary>主动消息预检（B4）；没有守卫时一律放行（<c>qq</c> / <c>douyin</c> 与单测）。</summary>
+    private async Task<ProactiveSendCheck> CheckProactiveAsync(ChatRef target, CancellationToken ct)
+    {
+        if (_proactive is null)
+        {
+            return ProactiveSendCheck.Ok;
+        }
+
+        return await _proactive
+            .CheckAsync(target, SendSemantics.Proactive, ct)
+            .ConfigureAwait(false);
+    }
+
     /// <summary>直发回落：带重试，失败返回结果（<c>null</c> = 发送成功）。</summary>
     private async Task<MailDigestResult?> SendDirectAsync(
         string text,
@@ -302,6 +415,21 @@ public class MailDigestService
             {
                 var kind = SendFailureClassifier.Classify(ex);
 
+                // 主动消息被拒（无权限 / 超配额）：Q-4 已定**不重试**，
+                // 再等 1/2/4 秒也是同一个结果，只是把"为什么没发出去"拖晚几秒。
+                if (ProactiveFailureText.IsUnretryable(ex))
+                {
+                    _logger.Error(
+                        ex,
+                        "邮件汇总被平台拒绝（主动消息），不重试，{Count} 封保持待转发",
+                        mailCount);
+
+                    return new MailDigestResult(
+                        mailCount,
+                        false,
+                        $"{ProactiveFailureText.Explain(ex)}（邮件仍待转发）。");
+                }
+
                 // 通道不可用：再等 1/2/4 秒也发不出去。直接交回上层冷却，别再白等（F-2）。
                 if (SendFailureClassifier.IsChannelDown(kind))
                 {
@@ -313,7 +441,7 @@ public class MailDigestService
                     return new MailDigestResult(
                         mailCount,
                         false,
-                        $"通道不可用（{kind}）：{ex.Message}（邮件仍待转发）。");
+                        $"通道不可用（{kind}）：{ProactiveFailureText.Explain(ex)}（邮件仍待转发）。");
                 }
 
                 if (failureCount >= retries)
@@ -327,7 +455,8 @@ public class MailDigestService
                     return new MailDigestResult(
                         mailCount,
                         false,
-                        $"发送到主人私聊失败（{kind}）：{ex.Message}（已重试 {failureCount} 次，邮件仍待转发）。");
+                        $"发送到主人私聊失败（{kind}）：{ProactiveFailureText.Explain(ex)}"
+                        + $"（已重试 {failureCount} 次，邮件仍待转发）。");
                 }
 
                 failureCount++;

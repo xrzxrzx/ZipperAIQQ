@@ -2,6 +2,7 @@ using Serilog;
 using ZipperAIQQ.Channel;
 using ZipperAIQQ.Channel.Failures;
 using ZipperAIQQ.Channel.Models;
+using ZipperAIQQ.Server.Access;
 using ZipperAIQQ.Server.Mail;
 using ZipperAIQQ.Storage;
 using ZipperAIQQ.Storage.Database;
@@ -117,7 +118,7 @@ public sealed class MailDigestServiceTests : IAsyncLifetime
     public async Task FlushAsync_SendFails_RetriesThenKeepsPendingUnmarked()
     {
         var mailId = await SeedMailAsync("季度发票", "发票待报销。");
-        var settings = new FakeSettings().Set(MailDigestService.OwnerKey, "10001");
+        var settings = new FakeSettings().Set(AccessKeys.Owner(AccessKeys.QqBotPlatform), "10001");
         var channel = new FakeChannel().FailAlways();
 
         var result = await Service(channel, settings, Options(forwardRetryCount: 2)).FlushAsync(10);
@@ -137,7 +138,7 @@ public sealed class MailDigestServiceTests : IAsyncLifetime
     {
         // 通道不可用时再等 1/2/4 秒也发不出去：只该试一次，然后交回上层冷却
         var mailId = await SeedMailAsync("季度发票", "发票待报销。");
-        var settings = new FakeSettings().Set(MailDigestService.OwnerKey, "10001");
+        var settings = new FakeSettings().Set(AccessKeys.Owner(AccessKeys.QqBotPlatform), "10001");
         var channel = new FakeChannel().FailOnce(new ChannelUnavailableException("qq", "ws aborted"));
 
         var result = await Service(channel, settings, Options(forwardRetryCount: 3)).FlushAsync(10);
@@ -154,7 +155,7 @@ public sealed class MailDigestServiceTests : IAsyncLifetime
     public async Task FlushAsync_SendFailsOnce_RetriesAndThenMarksForwarded()
     {
         var mailId = await SeedMailAsync("面试通知", "明天上午十点面试。");
-        var settings = new FakeSettings().Set(MailDigestService.OwnerKey, "10001");
+        var settings = new FakeSettings().Set(AccessKeys.Owner(AccessKeys.QqBotPlatform), "10001");
         var channel = new FakeChannel().FailOnce(new InvalidOperationException("通道抖了一下"));
 
         var result = await Service(channel, settings).FlushAsync(10);
@@ -174,7 +175,7 @@ public sealed class MailDigestServiceTests : IAsyncLifetime
     public async Task FlushAsync_Success_SendsDigestWithSummaryAndNeverFullBody()
     {
         await SeedMailAsync("季度发票", "发票待报销，金额 1234 元。", needsAction: true);
-        var settings = new FakeSettings().Set(MailDigestService.OwnerKey, "10001");
+        var settings = new FakeSettings().Set(AccessKeys.Owner(AccessKeys.QqBotPlatform), "10001");
         var channel = new FakeChannel();
 
         var result = await Service(channel, settings).FlushAsync(10);
@@ -184,7 +185,7 @@ public sealed class MailDigestServiceTests : IAsyncLifetime
         Assert.Null(result.Error);
 
         var sent = Assert.Single(channel.Sent);
-        Assert.Equal("qq", sent.Chat.Platform);
+        Assert.Equal(AccessKeys.QqBotPlatform, sent.Chat.Platform);
         Assert.Equal(ChatType.Private, sent.Chat.Type);
         Assert.Equal("10001", sent.Chat.Id);
 
@@ -202,7 +203,7 @@ public sealed class MailDigestServiceTests : IAsyncLifetime
     public async Task FlushAsync_SecondCallAfterSuccess_SendsNothingAgain()
     {
         await SeedMailAsync("已转发过", "这封会被标记。");
-        var settings = new FakeSettings().Set(MailDigestService.OwnerKey, "10001");
+        var settings = new FakeSettings().Set(AccessKeys.Owner(AccessKeys.QqBotPlatform), "10001");
         var channel = new FakeChannel();
         var service = Service(channel, settings);
 
@@ -221,7 +222,7 @@ public sealed class MailDigestServiceTests : IAsyncLifetime
     {
         // 用户要求：汇总先交给「人格模拟 agent」，由她用自己语气发给主人
         await SeedMailAsync("季度发票", "发票待报销");
-        var settings = new FakeSettings().Set(MailDigestService.OwnerKey, "10001");
+        var settings = new FakeSettings().Set(AccessKeys.Owner(AccessKeys.QqBotPlatform), "10001");
         var channel = new FakeChannel();
 
         _agents = new FakeAgentPool(sentMessages: 1);
@@ -242,7 +243,7 @@ public sealed class MailDigestServiceTests : IAsyncLifetime
         Assert.DoesNotContain(BodyMarker, instruction);
 
         // 收件人 = 主人私聊
-        Assert.Equal("qq:p10001", _agents.Agent.LastRequest.Chat.SessionId);
+        Assert.Equal($"{AccessKeys.QqBotPlatform}:p10001", _agents.Agent.LastRequest.Chat.SessionId);
 
         // 已标记转发：下一轮不会再转一次
         Assert.Equal(0, (await service.FlushAsync(10)).MailCount);
@@ -253,7 +254,7 @@ public sealed class MailDigestServiceTests : IAsyncLifetime
     {
         // 人格 agent 没发（MessagesSent=0）→ 回落直发，宁可语气平淡也不能让主人收不到
         await SeedMailAsync("季度发票", "发票待报销");
-        var settings = new FakeSettings().Set(MailDigestService.OwnerKey, "10001");
+        var settings = new FakeSettings().Set(AccessKeys.Owner(AccessKeys.QqBotPlatform), "10001");
         var channel = new FakeChannel();
 
         _agents = new FakeAgentPool(sentMessages: 0);
@@ -271,7 +272,7 @@ public sealed class MailDigestServiceTests : IAsyncLifetime
     {
         // 「汇总再经人格润色」关掉 → 不叫 agent、直发（省一次模型调用）
         await SeedMailAsync("季度发票", "发票待报销");
-        var settings = new FakeSettings().Set(MailDigestService.OwnerKey, "10001");
+        var settings = new FakeSettings().Set(AccessKeys.Owner(AccessKeys.QqBotPlatform), "10001");
         var channel = new FakeChannel();
 
         await _mailSwitch.SetAsync(enabled: null, personaDigest: false);

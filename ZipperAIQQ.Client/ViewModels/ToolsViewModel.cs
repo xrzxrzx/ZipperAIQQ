@@ -160,6 +160,16 @@ public sealed partial class ToolsViewModel : ObservableObject
     private readonly ServerApiClient _api;
     private readonly List<ToolPolicyRow> _tools = [];
     private readonly List<ToolPolicyRow> _commands = [];
+
+    /// <summary>
+    /// 第三类「平台 API」的策略行：**收着但不再展示**（B7 ④）。
+    /// </summary>
+    /// <remarks>
+    /// 这一类的产出方（<c>ChannelApiCatalog</c>）已随 NapCat 归档下线，服务端 <c>getToolCatalog</c>
+    /// 不再给 <c>channelapi</c> 项 —— 所以界面上那张卡永远是空的，等于留了个死板块。
+    /// 但库里可能还有历史策略行：**保存时原样带上**（否则一次"保存全部"就把它们抹了），
+    /// 数量只在状态栏里提一句，不再占一张卡。
+    /// </remarks>
     private readonly List<ToolPolicyRow> _apis = [];
 
     public ToolsViewModel(ServerApiClient api)
@@ -173,9 +183,6 @@ public sealed partial class ToolsViewModel : ObservableObject
 
     /// <summary>命令（按平台分组）。</summary>
     public ObservableCollection<ToolPolicyGroup> Commands { get; } = [];
-
-    /// <summary>NapCat API（按平台分组）。</summary>
-    public ObservableCollection<ToolPolicyGroup> ChannelApis { get; } = [];
 
     [ObservableProperty]
     public partial string SearchText { get; set; } = string.Empty;
@@ -226,7 +233,13 @@ public sealed partial class ToolsViewModel : ObservableObject
             }
 
             ApplyFilter();
-            Status = $"共 {items.Count} 项（{_tools.Count} 工具 / {_commands.Count} 命令 / {_apis.Count} API）";
+
+            // 「平台 API」不再展示（B7 ④）：数量只在状态栏里提一句，且**只在真有历史行时**才提 ——
+            // 常态是 0，天天挂着"另有 0 条"只是噪音。
+            var archived = _apis.Count == 0
+                ? string.Empty
+                : $"；另有 {_apis.Count} 条「平台 API」策略已随 NapCat 归档下线（不展示，保存时原样保留）";
+            Status = $"共 {items.Count} 项（{_tools.Count} 工具 / {_commands.Count} 命令）{archived}";
         }
         catch (Exception ex)
         {
@@ -244,7 +257,7 @@ public sealed partial class ToolsViewModel : ObservableObject
 
         Fill(Tools, _tools.Where(Match));
         Fill(Commands, _commands.Where(Match));
-        Fill(ChannelApis, _apis.Where(Match));
+        // 平台 API 那张卡已下线：不再 Fill（_apis 仍参与保存，见 SaveAsync）
     }
 
     /// <summary>按平台分组填充一张卡：**空组不出现**（没内容就别留个光秃秃的标题）。</summary>

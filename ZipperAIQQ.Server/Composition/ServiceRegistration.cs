@@ -3,7 +3,6 @@ using Microsoft.Extensions.DependencyInjection;
 using Serilog;
 using ZipperAIQQ.Agent;
 using ZipperAIQQ.Agent.Embedding;
-using ZipperAIQQ.Agent.Faces;
 using ZipperAIQQ.Agent.Llm;
 using ZipperAIQQ.Agent.Memory;
 using ZipperAIQQ.Agent.Security;
@@ -11,14 +10,13 @@ using ZipperAIQQ.Agent.Media;
 using ZipperAIQQ.Agent.Search;
 using ZipperAIQQ.Agent.Tools;
 using ZipperAIQQ.Channel;
-using ZipperAIQQ.Channel.Apis;
-using ZipperAIQQ.Channel.Audio;
 using ZipperAIQQ.Channel.Filtering;
-using ZipperAIQQ.Channel.NapCat;
 using ZipperAIQQ.Channel.Throttling;
 using ZipperAIQQ.Core.Events;
 using ZipperAIQQ.Mail;
 using ZipperAIQQ.Server.Access;
+using ZipperAIQQ.Server.Ai;
+using ZipperAIQQ.Server.Ai.DeepSeekTools;
 using ZipperAIQQ.Server.Configuration;
 using ZipperAIQQ.Server.Mail;
 using ZipperAIQQ.Server.Api;
@@ -38,6 +36,7 @@ using ZipperAIQQ.Server.Process;
 using ZipperAIQQ.Server.Reply;
 using ZipperAIQQ.Server.Search;
 using ZipperAIQQ.Server.Scheduler;
+using ZipperAIQQ.Storage.Ai;
 using ZipperAIQQ.Storage.Config;
 using ZipperAIQQ.Storage.Settings;
 using ZipperAIQQ.Storage.Database;
@@ -100,10 +99,18 @@ public static partial class ServiceRegistration
         // ── M2-B：运行配置（端点 + 角色映射 + 审计），key 加密在 Server 层完成 ──
         services.AddSingleton<IConfigStore, SqliteConfigStore>();
         services.AddSingleton<ISecretProtector, DataProtectionSecretProtector>();
+
+        // ── 密钥收敛（问题记录 06 §5）：一把 key 走全链路 ──
+        // MS DI 的解析顺序与注册顺序无关（只看"注册存在 + 生命周期可满足"），
+        // 这里挨着 ISecretProtector 放纯粹是为了读起来连贯：provider 要的就是它和 IConfigStore。
+        services.AddSingleton<IApiKeyStore, SqliteApiKeyStore>();
+        services.AddSingleton<IDeepSeekKeyProvider, DeepSeekKeyProvider>();
+
         services.AddSingleton<IChatClientProvider, ChatClientProvider>();
         services.AddSingleton<RuntimeConfigService>();
         services.AddSingleton<IApiAction, GetConfigAction>();
         services.AddSingleton<IApiAction, SetConfigAction>();
+        services.AddSingleton<IApiAction, SetApiKeyAction>();
         services.AddSingleton<IApiAction, GetAuditAction>();
         services.AddSingleton<IApiAction, GetSettingsAction>();
         services.AddSingleton<IApiAction, SetSettingsAction>();
@@ -116,26 +123,19 @@ public static partial class ServiceRegistration
         services.AddSingleton<IApiAction, ClearPersonaAction>();
         services.AddSingleton<IApiAction, GetOwnerAction>();
         services.AddSingleton<IApiAction, SetOwnerAction>();
-        services.AddSingleton<IApiAction, ProbeNapcatAction>();
         services.AddSingleton<IApiAction, GetAccessAction>();
         services.AddSingleton<IApiAction, SetAccessAction>();
 
-        // ── #28：工具 / 命令 / NapCat API 的策略目录与开关 ──
+        // ── #28：工具 / 命令的策略目录与开关 ──
+        // 第三类（平台 API / OneBot action 白名单）随 NapCat 一起下线（B6）：
+        // <c>PolicyCategory.ChannelApi</c> 这个枚举值保留，只为读得懂库里既有的策略行，
+        // 已经没有任何项会产出它。
         services.AddSingleton<IExecutionPolicy>(sp =>
         {
             var items = new List<PolicyItem>(ToolCatalog.All);
 
             items.AddRange(CommandCatalog.All.Select(c =>
                 new PolicyItem(PolicyCategory.Command, c.Name, c.Label, c.MinRole)));
-
-            items.AddRange(ChannelApiCatalog.All
-                .Where(a => a.ShowInCatalog)
-                .Select(a =>
-                    new PolicyItem(
-                        PolicyCategory.ChannelApi,
-                        a.Action,
-                        a.Label,
-                        a.IsWrite ? Role.Admin : Role.Normal)));
 
             return new ExecutionPolicy(
                 sp.GetRequiredService<IRuntimeSettingsStore>(),
@@ -162,6 +162,20 @@ public static partial class ServiceRegistration
         // 主人写入的唯一入口（setOwner action 与 /owner 命令共用）
         services.AddSingleton<OwnerService>();
 
+        // B3：QQ 官方平台的身份（openid 主人认领状态机 + 手工放行清单）。
+        // 官方平台没有好友 / 群列表 / 群成员列表（B0 §3.5 实测 400/404），
+        // 所以「主人是谁」「哪些群放行」只能靠"首次认领 + 客户端口令确认"与"点选清单"。
+        // 无条件注册（认领钩子只认 qqbot 的私聊；B6 之后 qqbot 是唯一的 QQ 通道）。
+        services.AddSingleton<Identity.QqBotOwnerBinding>();
+        services.AddSingleton<IApiAction, GetQqBotStatusAction>();
+        services.AddSingleton<IApiAction, BindQqBotOwnerAction>();
+        services.AddSingleton<IApiAction, SetQqBotScopeAction>();
+
+        // B8（2026-12-13）：QQ 官方平台的 AppID / AppSecret 由客户端配（**QQ 是核心平台，不算第三方**，
+        // 所以入口在「状态」页的「QQ 官方平台」卡片，不在「第三方平台」页）。
+        // AppSecret 走 ISecretProtector 加密落库，启动时由 QqBotCredentials 回读（库 > 环境变量 > YAML）。
+        services.AddSingleton<IApiAction, SetQqBotConfigAction>();
+
         // 自我身份（问题记录 02 #3）：通道发现 self_id 后持久化，并提供只读诊断
         services.AddSingleton<ISelfIdRegistry, SelfIdRegistry>();
         services.AddSingleton<SelfIdRecorder>();
@@ -183,6 +197,80 @@ public static partial class ServiceRegistration
                 () => search.Current,
                 sp.GetRequiredService<ILogger>());
         });
+
+        // ── 全家桶媒体（B2-b）：OCR / TTS / ASR ──
+        // 三个接口同源同 key：地址与旋钮来自 ai 配置节，key 走全局 provider（问题记录 06 §5）。
+        // HttpClient 在这里定超时：OCR 一页 PDF 可能要几十秒，默认 100 s 太紧。
+        services.AddSingleton(options.Ai);
+        services.AddSingleton(sp =>
+        {
+            var http = sp.GetRequiredService<IHttpClientFactory>()
+                .CreateClient(nameof(OcrClient));
+            http.Timeout = TimeSpan.FromSeconds(Math.Max(10, options.Ai.TimeoutSeconds));
+
+            return new OcrClient(
+                http,
+                sp.GetRequiredService<IDeepSeekKeyProvider>(),
+                options.Ai,
+                sp.GetRequiredService<ILogger>());
+        });
+        services.AddSingleton(sp =>
+        {
+            var http = sp.GetRequiredService<IHttpClientFactory>()
+                .CreateClient(nameof(TtsClient));
+            http.Timeout = TimeSpan.FromSeconds(Math.Max(10, options.Ai.TimeoutSeconds));
+
+            return new TtsClient(
+                http,
+                sp.GetRequiredService<IDeepSeekKeyProvider>(),
+                options.Ai,
+                sp.GetRequiredService<ILogger>());
+        });
+        services.AddSingleton(sp =>
+        {
+            var http = sp.GetRequiredService<IHttpClientFactory>()
+                .CreateClient(nameof(AsrClient));
+            http.Timeout = TimeSpan.FromSeconds(Math.Max(10, options.Ai.TimeoutSeconds));
+
+            return new AsrClient(
+                http,
+                sp.GetRequiredService<IDeepSeekKeyProvider>(),
+                options.Ai,
+                sp.GetRequiredService<ILogger>());
+        });
+        services.AddSingleton<ZipperAIQQ.Agent.Media.IDeepSeekMediaClient, DeepSeekMediaClient>();
+
+        // ── 全家桶用量记账（T2.7）：ToolCalls 表与 CallMetrics 分开，单位是页/字符/秒 ──
+        services.AddSingleton<IToolCallStore, SqliteToolCallStore>();
+        services.AddSingleton<ZipperAIQQ.Agent.Tools.IToolUsageSink, ToolUsageSink>();
+        services.AddSingleton<IApiAction, GetToolUsageAction>();
+
+        // ── 对话增强开关（T2.6）：运行期设置，改完重建 LLM 客户端 ──
+        services.AddSingleton<DialogEnhanceService>();
+        services.AddSingleton<IApiAction, GetDialogEnhanceAction>();
+        services.AddSingleton<IApiAction, SetDialogEnhanceAction>();
+
+        // ── 表达档位（B6）：运行期设置，Agent 每轮读快照；改完即时生效 ──
+        // 同一个实例必须能按 Agent 侧窄接口解析出来 —— 两处各建一个会让「写入的」与「读到的」不是同一份。
+        services.AddSingleton<Express.ExpressOptionsService>();
+        services.AddSingleton<ZipperAIQQ.Agent.Express.IExpressSettingsSource>(
+            sp => sp.GetRequiredService<Express.ExpressOptionsService>());
+        services.AddSingleton<ZipperAIQQ.Storage.Express.IExpressSnapshotStore,
+            ZipperAIQQ.Storage.Express.SqliteExpressSnapshotStore>();
+        services.AddSingleton<IApiAction, GetExpressStatusAction>();
+        services.AddSingleton<IApiAction, SetExpressLevelAction>();
+        services.AddSingleton<IApiAction, RollbackExpressAction>();
+
+        // ── 历史会话迁移（B6.5）：旧私聊的历史搬到官方平台 ──
+        // 群聊不迁（官方没有"群号 ↔ group_openid"映射）：store 里对 qq:g* 一律拒绝。
+        services.AddSingleton<ZipperAIQQ.Storage.Sessions.ISessionMigrationStore,
+            ZipperAIQQ.Storage.Sessions.SqliteSessionMigrationStore>();
+        // 主人绑定成功后的自动迁移（开关 qqbot.autoMigrateOwnerPrivateChat，默认开）。
+        // 它只提供方法，**调用点**在 bindQqBotOwner 的成功路径上（QqBotActions.cs）。
+        services.AddSingleton<Identity.QqBotOwnerMigration>();
+        services.AddSingleton<IApiAction, PreviewSessionMigrationAction>();
+        services.AddSingleton<IApiAction, MigrateSessionAction>();
+        services.AddSingleton<IApiAction, RevertSessionMigrationAction>();
 
         // 图片（问题记录 03 #2）：下载字节 + 真实 MIME + GIF/WebP 首帧转 PNG
         services.AddSingleton<IImageFetcher>(sp =>
@@ -219,6 +307,7 @@ public static partial class ServiceRegistration
         services.AddSingleton<IApiAction, PurgeSessionAction>();
         services.AddSingleton<IApiAction, GetDouyinLoginAction>();
         services.AddSingleton<IApiAction, StartDouyinLoginAction>();
+        services.AddSingleton<IApiAction, SubmitDouyinChallengeAction>();
         services.AddSingleton<IApiAction, LogoutDouyinAction>();
 
         // ── M2-E：回复触发模式（FR-11）：every / mention / jev（判断失败降级 mention）──
@@ -282,14 +371,39 @@ public static partial class ServiceRegistration
 
     private static ChatAgentOptions BuildAgentOptions(ServerOptions options) => new()
     {
-        // 这三个以前**没接**（用了 ChatAgentOptions 的默认 0 / 20）：
-        // 也就是说「发送限速=300ms」只打印在启动日志里，实际根本没生效。
-        MinSendIntervalMs = options.SendIntervalMs,
+        // ⚠️ <b>刻意留 0</b>（P1-10 / A-22 方向性缺口）：<c>ChatAgentOptions</c> 是
+        //    <c>sealed record</c> + <c>init</c> 属性，<c>ChatAgent</c> 每次发送前读的都是**那份快照**
+        //    （<c>ZipperAIQQ.Agent/**</c>，本批次不改）。往这里灌启动值，就等于把运行期参数
+        //    冻在进程启动那一刻：客户端把 1200 调小到 600，Agent 层仍按 1200 卡，
+        //    用户看到的是"改完没反应"；而**调大**却生效 —— 方向相反的两个坑。
+        //
+        //    真正的限速**唯一执行点**是 <c>ThrottledMessageChannel</c>：它每次发送前从
+        //    <see cref="ZipperAIQQ.Channel.Throttling.ISendRateOptionsSource"/> 现取参数，
+        //    调大调小都立即生效。而它是**全局**最短间隔（跨会话），比原来的**会话级**节流更严，
+        //    所以撤掉这一层不会让发得更快 —— 只是把"两个地方各卡一次"收成一个地方卡。
+        //    同理，<c>HotWindowMessages</c> / <c>SelfId</c> 仍是启动值（它们本就是启动口径）。
+        MinSendIntervalMs = 0,
         HotWindowMessages = options.HotWindowMessages,
         SelfId = options.SelfId,
     };
 
-    /// <summary>读取全局人设文件；读不到就用兜底文案。</summary>
+    /// <summary>
+    /// 全局人设的兜底文案：<c>config/persona.md</c> **不存在、为空、或只有空白**时用它。
+    /// </summary>
+    /// <remarks>
+    /// <para>
+    /// 2026-12-13 定：<c>config/persona.md</c> 不再随仓库分发（默认就是"没有这个文件"）。
+    /// 人设是**部署方的口味**，不该由仓库替所有使用者选一个；源码里只留这一串保底，
+    /// 让「什么都没配」的部署也能正常聊天，而不是起不来或者冷冰冰地不说话。
+    /// </para>
+    /// <para>
+    /// 要真正的人设：在客户端「配置 → 人设」里写（会落到 <c>config/persona.md</c>），
+    /// 或直接放一个非空的 <c>config/persona.md</c>。两条路都是"文件优先于这里"。
+    /// </para>
+    /// </remarks>
+    private const string FallbackPersona = "你是一个聊天助手，用简短自然的中文回复。";
+
+    /// <summary>读取全局人设文件；文件缺失或内容为空就用 <see cref="FallbackPersona"/>。</summary>
     private static Persona LoadGlobalPersona(string path)
     {
         var fullPath = Path.GetFullPath(path);
@@ -302,6 +416,6 @@ public static partial class ServiceRegistration
             }
         }
 
-        return new Persona("fallback", "你是一个聊天助手，用简短自然的中文回复。");
+        return new Persona("fallback", FallbackPersona);
     }
 }

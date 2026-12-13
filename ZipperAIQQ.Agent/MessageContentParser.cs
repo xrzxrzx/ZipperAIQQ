@@ -1,11 +1,10 @@
 using System.Text.RegularExpressions;
-using ZipperAIQQ.Agent.Faces;
 using ZipperAIQQ.Channel.Models;
 
 namespace ZipperAIQQ.Agent;
 
 /// <summary>
-/// 把模型输出的**纯文本**变成消息段：解析表情标记，并支持按空行分条。
+/// 把模型输出的**纯文本**变成消息段：解析图库标记，并支持按空行分条。
 /// </summary>
 /// <remarks>
 /// <para>
@@ -14,78 +13,62 @@ namespace ZipperAIQQ.Agent;
 /// </para>
 /// <para>
 /// 兜底曾经自己拼 <c>TextSegment</c>，结果是「<c>[表情:得意]</c> 变成字面量」+
-/// 「几句话被 <c>\n\n</c> 塞进同一条消息」——M1-D 的 30 轮实测就是照出来的。
+/// 「几句话被 <c>\n\n</c> 塞进同一条消息」—— M1-D 的 30 轮实测就是照出来的。
 /// 两条路径各写一份解析，这类偏差会一直复发。
+/// </para>
+/// <para>
+/// <b>表情表已废弃（2026-12-13）</b>：QQ 官方机器人既发不好、也理解不了 QQ 系统表情，
+/// 所以 <c>[表情:名字]</c> 不再是"QQ 表情 id"，而是 <c>[图:名字]</c> 的**历史别名** ——
+/// 历史消息与历史提示词里还有它，解析不动它，只是查到图库里同名的图就发那张图。
 /// </para>
 /// </remarks>
 public static class MessageContentParser
 {
     /// <summary>
-    /// 匹配 <c>[表情:名字]</c> 或裸写的 <c>[名字]</c>（后者更自然，模型经常这么写）。
+    /// 匹配 <c>[图:名字]</c>、旧别名 <c>[表情:名字]</c>、或裸写的 <c>[名字]</c>（后者更自然，模型经常这么写）。
     /// </summary>
     /// <remarks>
-    /// 裸写时**只有能查到表情表的名字才转换** ——
+    /// 裸写时**只有能在图库里查到的名字才转换** ——
     /// 否则 <c>[图片]</c> / <c>[链接]</c> 这类普通方括号会被误伤。
     /// </remarks>
-    private static readonly Regex FaceToken = new(@"\[(?:表情:)?([^\]]+)\]", RegexOptions.Compiled);
+    private static readonly Regex ImageToken = new(
+        @"\[(?:(?<kind>图|表情):)?(?<name>[^\]]+)\]", RegexOptions.Compiled);
 
     /// <summary>空行（含空白行）。只切空行，不切单换行。</summary>
     private static readonly Regex BlankLine = new(@"\r?\n\s*\r?\n", RegexOptions.Compiled);
 
     /// <summary>
-    /// 口语化表情名 → 表情表里的正式名。
+    /// 把文本解析成真实消息段（不需要"为什么没解析出来"时用这个重载）。
     /// </summary>
-    /// <remarks>
-    /// 模型很自然地会写「摊手」「扶额」，但 QQ 官方系统表情里没有这些名字（表里只有 116 个），
-    /// 查不到就会把 `[表情:摊手]` 原样发出去 —— 看起来就像"表情没解析"。
-    /// 这里给最常见的几个兜个近似项：宁可发一个接近的表情，也别发一串方括号。
-    /// </remarks>
-    private static readonly Dictionary<string, string> FaceAliases = new(StringComparer.OrdinalIgnoreCase)
-    {
-        // 无语类 → 捂脸(264) / 无奈(174)
-        ["摊手"] = "捂脸",
-        ["扶额"] = "捂脸",
-        ["无语"] = "捂脸",
-        ["尴尬"] = "尴尬",
-        ["汗"] = "流汗",
-        ["冒汗"] = "流汗",
-        ["冷汗"] = "冷汗",
-        ["擦汗"] = "擦汗",
-
-        // 情绪类（**目标名必须是表情表里真实存在的**，否则等于没映射）
-        ["好笑"] = "坏笑",
-        ["气"] = "生气",
-        ["愤怒"] = "生气",
-        ["火大"] = "生气",
-        ["委屈"] = "委屈",
-        ["呜呜"] = "流泪",
-        ["想哭"] = "泪奔",
-        ["开心"] = "憨笑",
-        ["高兴"] = "憨笑",
-        ["开心死了"] = "笑哭",
-        ["害羞"] = "可爱",
-        ["点头"] = "OK",
-        ["摇头"] = "NO",
-        ["赞"] = "赞",
-        ["大拇指"] = "赞",
-        ["打哈欠"] = "哈欠",
-        ["困"] = "困",
-        ["睡觉"] = "睡",
-        ["疑问"] = "疑问",
-        ["问号"] = "问号脸",
-        ["思考"] = "仔细分析",
-    };
+    public static List<MessageSegment> Parse(string text, Func<string, string?> resolveImage) =>
+        Parse(text, resolveImage, out _);
 
     /// <summary>
-    /// 把文本解析成真实消息段。
+    /// 把文本解析成真实消息段，并说明「显式标记为什么没变成图」。
     /// </summary>
+    /// <param name="text">模型输出的文本。</param>
+    /// <param name="resolveImage">名字 → 图库里的绝对路径（查不到返回 <c>null</c>）。</param>
+    /// <param name="skipReason">
+    /// 查不到的显式标记的可读原因（没有则 <c>null</c>）。上层把它拼进工具返回，
+    /// 模型才知道"是图库里没有这张图"，而不是照着原样再发一遍。
+    /// </param>
     /// <remarks>
-    /// 查不到的表情名**原样保留为文本** —— 静默吞掉会让 AI 以为发出去了，
-    /// 实际对方什么都没看到（那样连"表情没解析"都看不见，更难排查）。
+    /// <para>
+    /// 裸写的 <c>[xxx]</c> 查不到时**原样保留为文本**（可能只是普通方括号）；
+    /// 显式的 <c>[图:xxx]</c> / <c>[表情:xxx]</c> 查不到则丢弃标记 —— 标记是"想发这张图"的意图，
+    /// 把 <c>[图:名字]</c> 原文当话发出去是更严重的错误（BUG-9 生产实测）。
+    /// </para>
+    /// <para>
+    /// 整条消息**只有**显式标记、且全都查不到时返回**空列表**，由上层（工具 / 降级代发）
+    /// 跳过这一条并把 <paramref name="skipReason"/> 告诉模型。
+    /// </para>
     /// </remarks>
-    public static List<MessageSegment> Parse(string text, FaceCatalog catalog)
+    public static List<MessageSegment> Parse(
+        string text, Func<string, string?> resolveImage, out string? skipReason)
     {
-        ArgumentNullException.ThrowIfNull(catalog);
+        ArgumentNullException.ThrowIfNull(resolveImage);
+
+        skipReason = null;
 
         if (string.IsNullOrEmpty(text))
         {
@@ -95,17 +78,22 @@ public static class MessageContentParser
         var result = new List<MessageSegment>();
         var pos = 0;
 
-        foreach (Match m in FaceToken.Matches(text))
+        // 记录了「显式标记了图名、但图库里查不到」的那些名字。
+        // 用来区分"确实没东西可发"与"老路径（空串 / 纯空白 / 纯方括号）"。
+        var missing = new List<string>();
+
+        foreach (Match m in ImageToken.Matches(text))
         {
             if (m.Index > pos)
             {
                 result.Add(new TextSegment(text[pos..m.Index]));
             }
 
-            var name = m.Groups[1].Value.Trim();
+            var name = m.Groups["name"].Value.Trim();
+            var kind = m.Groups["kind"].Success ? m.Groups["kind"].Value : null;
 
             // [表情包:摘要|emoji=123] —— 模型原样复制就能发回同一张表情包
-            if (name.StartsWith("表情包:", StringComparison.Ordinal))
+            if (kind is null && name.StartsWith("表情包:", StringComparison.Ordinal))
             {
                 var body = name["表情包:".Length..];
                 var summary = body;
@@ -131,35 +119,22 @@ public static class MessageContentParser
                 pos = m.Index + m.Length;
                 continue;
             }
-            var entry = catalog.GetByName(name);
 
-            if (entry is null && FaceAliases.TryGetValue(name, out var alias))
-            {
-                // 模型爱写口语化的表情名（"摊手""扶额"），而 QQ 系统表情没有这些名字。
-                // 直接查表查不到 → 以前会原样发出 `[表情:摊手]` 字面量（实测抓到的丑样）。
-                entry = catalog.GetByName(alias);
-            }
+            var path = resolveImage(name);
 
-            if (entry is null)
+            if (path is not null)
             {
-                // `[表情:xxx]` 是明确的"想发表情"意图，查不到就**丢掉标记**（不把字面量发出去）；
-                // 裸写的 `[xxx]` 可能是普通方括号，原样保留更安全。
-                var isExplicit = m.Value.StartsWith("[表情:", StringComparison.Ordinal);
-                if (!isExplicit)
-                {
-                    result.Add(new TextSegment(m.Value));
-                }
+                // 出站图：本地绝对路径交给通道自己上传（历史上面板里的 custom 表情就是这条路）
+                result.Add(new ImageSegment(null, path));
             }
-            else if (entry.Kind == "system" && !string.IsNullOrEmpty(entry.Id))
+            else if (kind is not null)
             {
-                result.Add(new FaceSegment(entry.Id));
-            }
-            else if (!string.IsNullOrEmpty(entry.File))
-            {
-                result.Add(new ImageSegment(entry.File, null));
+                // 显式写了 [图:xxx]/[表情:xxx] 却没这张图 → 丢掉标记（绝不把字面量发出去）
+                missing.Add(name);
             }
             else
             {
+                // 裸写的 [xxx] 可能是普通方括号（[重要] / [1]），原样保留更安全
                 result.Add(new TextSegment(m.Value));
             }
 
@@ -171,7 +146,27 @@ public static class MessageContentParser
             result.Add(new TextSegment(text[pos..]));
         }
 
-        return result.Count > 0 ? result : [new TextSegment(text)];
+        if (missing.Count > 0)
+        {
+            skipReason = "图库里没有这张图：" + string.Join("、", missing.Distinct());
+        }
+
+        if (result.Count > 0)
+        {
+            return result;
+        }
+
+        // 只有标记、且标记全被丢掉 → 一个段都不剩。
+        // 这里**绝不能**把原文整段回吐当文本 —— 那等于把 `[表情:猫猫得意]` 当着主人的面发出去
+        // （BUG-9 生产实测：服务端库里就有这种正文）。
+        // 宁可这条发不出去、由上层把原因告诉模型，也不能把标记原文当话发出去。
+        if (missing.Count > 0)
+        {
+            return [];
+        }
+
+        // 空串 / 纯空白等老路径行为不变：仍然是原文一个文本段（上层据此判断有没有内容可发）。
+        return [new TextSegment(text)];
     }
 
     /// <summary>

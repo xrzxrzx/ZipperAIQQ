@@ -3,7 +3,7 @@ using Microsoft.Extensions.DependencyInjection;
 using Serilog;
 using ZipperAIQQ.Agent;
 using ZipperAIQQ.Agent.Embedding;
-using ZipperAIQQ.Agent.Faces;
+using ZipperAIQQ.Agent.Gallery;
 using ZipperAIQQ.Agent.Llm;
 using ZipperAIQQ.Agent.Memory;
 using ZipperAIQQ.Agent.Security;
@@ -11,10 +11,7 @@ using ZipperAIQQ.Agent.Media;
 using ZipperAIQQ.Agent.Search;
 using ZipperAIQQ.Agent.Tools;
 using ZipperAIQQ.Channel;
-using ZipperAIQQ.Channel.Apis;
-using ZipperAIQQ.Channel.Audio;
 using ZipperAIQQ.Channel.Filtering;
-using ZipperAIQQ.Channel.NapCat;
 using ZipperAIQQ.Channel.Throttling;
 using ZipperAIQQ.Core.Events;
 using ZipperAIQQ.Mail;
@@ -75,13 +72,23 @@ public static partial class ServiceRegistration
             sp.GetRequiredService<IMetricsStore>(),
             sp.GetRequiredService<ILogger>()));
 
-        // ── 表情目录 ──
-        services.AddSingleton(_ => FaceCatalog.Load(Path.GetFullPath(options.FacesPath)));
+        // ── 图库（2026-12-13 起取代 QQ 系统表情表）──
+        // 目录固定在工作区根的 gallery/：部署侧唯一声明的可写目录就是工作区，
+        // 再造一个"图库路径"配置项只会多一处能配错的地方。
+        services.AddSingleton(sp => new ImageGallery(
+            sp.GetRequiredService<WorkspacePathResolver>().Root,
+            sp.GetRequiredService<ILogger>()));
 
         // ── 人设（D4/D12）：全局来自文件，会话级可在运行时覆盖 ──
         var globalPersona = LoadGlobalPersona(options.PersonaPath);
         services.AddSingleton<IPersonaStore>(sp => new DefaultPersonaStore(
             sp.GetRequiredService<ISqliteDatabase>(), globalPersona));
+
+        // ── 回复条数预算（B5）：启动值来自配置，运行期可热改（A-22）──
+        // 为什么是"一个可变单例"而不是"每次 new 一份"：Agent 池构建时就把这份引用捕获走了，
+        // 换对象等于要改 ChatAgent 的取用路径；改值（Apply）才能"改完立即生效"。
+        services.AddSingleton(_ => new ZipperAIQQ.Agent.Length.ReplyLengthOptions(options.ReplyLength));
+        services.AddHostedService<Configuration.ReplyLengthSettingsService>();
 
         // ── 模型：由运行配置驱动，可热替换（FR-8.4）──
         // 具体客户端由 IChatClientProvider 按库里的配置创建（ChatClientProvider），
@@ -103,7 +110,7 @@ public static partial class ServiceRegistration
                 Client = sp.GetRequiredService<IChatClientProvider>(),
                 Channel = sp.GetRequiredService<IMessageChannel>(),
                 Store = sp.GetRequiredService<IMessageStore>(),
-                Faces = sp.GetRequiredService<FaceCatalog>(),
+                Gallery = sp.GetRequiredService<ImageGallery>(),
                 Retriever = sp.GetRequiredService<MemoryRetriever>(),
                 Summaries = sp.GetRequiredService<SummaryService>(),
                 SummaryStore = sp.GetRequiredService<ISummaryStore>(),
@@ -115,6 +122,20 @@ public static partial class ServiceRegistration
                 WebSearch = sp.GetService<IWebSearchProvider>(),
                 ImageFetcher = sp.GetService<IImageFetcher>(),
                 ImageConverter = sp.GetService<IImageConverter>(),
+                // 全家桶媒体（B2-b）：未注册时 OCR / TTS 两个工具不出现
+                Media = sp.GetService<ZipperAIQQ.Agent.Media.IDeepSeekMediaClient>(),
+                // 媒体上传上限跟 ai.maxUploadBytes 走，**不要**用 FileMaxBytes（那个才 256 KiB）
+                MediaUploadMaxBytes = options.Ai.MaxUploadBytes,
+                // 全家桶用量记账（T2.7）：未注册时工具照常工作，只是不记账
+                ToolUsage = sp.GetService<ZipperAIQQ.Agent.Tools.IToolUsageSink>(),
+                // 邮件双通道（B3）：未装配时 mail_render / mail_raw 两个工具不出现
+                MailReader = sp.GetService<ZipperAIQQ.Agent.Mail.IMailReader>(),
+                // 抖音视频理解（B4）：未装配（或底座没连上）时两个视频工具不出现
+                VideoReader = sp.GetService<ZipperAIQQ.Agent.Media.IVideoReader>(),
+                // 抖音评论区（B5）：未装配（或底座没连上）时读评论工具不出现；
+                // 写开关关着时回评论工具不出现
+                CommentReader = sp.GetService<ZipperAIQQ.Agent.Comments.ICommentReader>(),
+                CommentReplier = sp.GetService<ZipperAIQQ.Agent.Comments.ICommentReplier>(),
                 Roles = sp.GetRequiredService<IRoleResolver>(),
                 OwnerLookup = sp.GetRequiredService<ZipperAIQQ.Agent.IOwnerLookup>(),
                 Workspace = sp.GetRequiredService<WorkspacePathResolver>(),
@@ -123,8 +144,11 @@ public static partial class ServiceRegistration
                 // 平台专用工具（抖音）靠它按平台取联系人目录
                 PlatformContacts = sp.GetRequiredService<IPlatformContacts>(),
                 ChannelHealth = sp.GetRequiredService<ZipperAIQQ.Agent.IChannelHealthLookup>(),
-                ReplyLength = new ZipperAIQQ.Agent.Length.ReplyLengthOptions(),
+                // B5：条数预算改成可配 + 可热改（同一个实例由 ReplyLengthSettingsService 刷新）
+                ReplyLength = sp.GetRequiredService<ZipperAIQQ.Agent.Length.ReplyLengthOptions>(),
                 ReplyModes = sp.GetRequiredService<ZipperAIQQ.Agent.IReplyModeDecider>(),
+                // 表达档位（B6）：未注册时按日常档 = 与 B6 之前完全一致
+                Express = sp.GetService<ZipperAIQQ.Agent.Express.IExpressSettingsSource>(),
                 SteerQueues = sp.GetRequiredService<Orchestration.TurnCoordinator>().SteerQueueFor,
                 Options = BuildAgentOptions(options),
                 Logger = sp.GetRequiredService<ILogger>(),

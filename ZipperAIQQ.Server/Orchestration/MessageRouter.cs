@@ -1,6 +1,7 @@
 using System.Collections.Concurrent;
 using Microsoft.Extensions.Hosting;
 using Serilog;
+using Serilog.Events;
 using ZipperAIQQ.Agent;
 using ZipperAIQQ.Agent.Memory;
 using ZipperAIQQ.Channel;
@@ -30,6 +31,7 @@ public sealed class MessageRouter : BackgroundService
     private readonly External.ExternalWsHub _external;
     private readonly Configuration.ServerOptions _options;
     private readonly Identity.ISelfIdRegistry _selfIds;
+    private readonly Identity.QqBotOwnerBinding _qqBotClaims;
     private readonly IChatFilter _filter;
     private readonly TurnCoordinator _turns;
     private readonly ILogger _logger;
@@ -46,6 +48,7 @@ public sealed class MessageRouter : BackgroundService
         External.ExternalWsHub external,
         Configuration.ServerOptions options,
         Identity.ISelfIdRegistry selfIds,
+        Identity.QqBotOwnerBinding qqBotClaims,
         IChatFilter filter,
         TurnCoordinator turns,
         ILogger logger)
@@ -61,6 +64,7 @@ public sealed class MessageRouter : BackgroundService
         ArgumentNullException.ThrowIfNull(external);
         ArgumentNullException.ThrowIfNull(options);
         ArgumentNullException.ThrowIfNull(selfIds);
+        ArgumentNullException.ThrowIfNull(qqBotClaims);
         ArgumentNullException.ThrowIfNull(filter);
         ArgumentNullException.ThrowIfNull(turns);
         ArgumentNullException.ThrowIfNull(logger);
@@ -76,6 +80,7 @@ public sealed class MessageRouter : BackgroundService
         _external = external;
         _options = options;
         _selfIds = selfIds;
+        _qqBotClaims = qqBotClaims;
         _filter = filter;
         _turns = turns;
         _logger = logger;
@@ -183,6 +188,9 @@ public sealed class MessageRouter : BackgroundService
             return;
         }
 
+        // B3：记录 qqbot 的第一个私聊发送者（待认领主人；已有主人 / 非 qqbot 时是空操作，内部自己吞异常）
+        await _qqBotClaims.RecordFirstSenderAsync(msg.Sender, msg.Chat, ct).ConfigureAwait(false);
+
         // ② 命令优先（FR-9.1）：命中就执行并回复，**不进 agent**
         //    没命中（比如 "/foo" 这种普通文本）继续走原流程，用户无感知（9.2）
         //
@@ -282,7 +290,10 @@ public sealed class MessageRouter : BackgroundService
             Sender = last.Sender,
             Now = last.OccurredAt,
             UserText = last.PlainText,
-            Segments = last.Segments,
+            // 段必须**合并整批**（BUG-02）：图片 / 语音只在各自那条消息里，
+            // 只取最后一条的段会把先前那条的图彻底丢掉 —— ChatAgent 的 hasImage
+            // 与视觉投喂都看这一份，丢了就等于「读不到图片」。见 BatchSegments。
+            Segments = BatchSegments.Merge(batch),
             Batch = batch,
         }, ct).ConfigureAwait(false);
 
@@ -321,6 +332,22 @@ public sealed class MessageRouter : BackgroundService
                 // K-2：交给轮次协调器 —— 同一会话串行；跑/挂起中到达的批次并入当前轮
                 var preferSteer = chat.Type == ChatType.Private ||
                                   batch.Any(m => m.EventId is { } id && buffer.SteerIds.Remove(id));
+
+                // E（BUG-06）：群聊默认**永不** steer —— 用户看到的就是「插话没反应」。
+                // 这里不改策略（那是产品决定），只把判定现场留下来：
+                // 会话 / 通道类型 / 当前回复模式 / preferSteer 结论 / 这批为什么没 steer。
+                // 只有 Debug 打开时才去读模式（多一次库读，不为关掉的日志买单）。
+                if (!preferSteer && _logger.IsEnabled(LogEventLevel.Debug))
+                {
+                    var mode = await _replyModes
+                        .GetModeAsync(chat.SessionId, ct)
+                        .ConfigureAwait(false);
+
+                    _logger.Debug(
+                        "会话 {Session} 本批不引导当前轮：chat.Type={ChatType}，回复模式 {Mode}，"
+                        + "preferSteer=false（群聊只有 JEV 判 steer_now 才会引导），{Count} 条按排队处理",
+                        chat.SessionId, chat.Type, mode, batch.Count);
+                }
 
                 await _turns.SubmitAsync(
                     chat,

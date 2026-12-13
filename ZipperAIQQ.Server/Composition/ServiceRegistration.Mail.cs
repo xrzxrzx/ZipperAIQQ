@@ -3,7 +3,6 @@ using Microsoft.Extensions.DependencyInjection;
 using Serilog;
 using ZipperAIQQ.Agent;
 using ZipperAIQQ.Agent.Embedding;
-using ZipperAIQQ.Agent.Faces;
 using ZipperAIQQ.Agent.Llm;
 using ZipperAIQQ.Agent.Memory;
 using ZipperAIQQ.Agent.Security;
@@ -11,10 +10,7 @@ using ZipperAIQQ.Agent.Media;
 using ZipperAIQQ.Agent.Search;
 using ZipperAIQQ.Agent.Tools;
 using ZipperAIQQ.Channel;
-using ZipperAIQQ.Channel.Apis;
-using ZipperAIQQ.Channel.Audio;
 using ZipperAIQQ.Channel.Filtering;
-using ZipperAIQQ.Channel.NapCat;
 using ZipperAIQQ.Channel.Throttling;
 using ZipperAIQQ.Core.Events;
 using ZipperAIQQ.Mail;
@@ -79,10 +75,12 @@ public static partial class ServiceRegistration
                 InitialDays = options.Mail.InitialDays,
                 PollIntervalSeconds = options.Mail.PollIntervalSeconds,
                 MaxBodyChars = options.Mail.MaxBodyChars,
+                // HTML 留底上限按 KB 配（B3）：它跟"喂模型的正文字数"不是一回事
+                MaxHtmlChars = Math.Max(1024, options.Mail.RenderMaxBodyHtmlKb * 1024),
             },
             sp.GetRequiredService<ILogger>()));
         // 源**不**注册成 HostedService（实施微调 M12）：由 MailPipeline 在 ExecuteAsync 里
-        // StartAsync / StopAsync，与 MessageRouter 启动 NapCatChannel 完全同构 —— 生命周期只有一处。
+        // StartAsync / StopAsync，与 MessageRouter 启动平台通道完全同构 —— 生命周期只有一处。
         // 邮件策略参数进容器：action 与两个服务都直接注入 MailOptions，不引 IOptions<T>。
         services.AddSingleton(options.Mail);
 
@@ -106,8 +104,32 @@ public static partial class ServiceRegistration
             sp.GetRequiredService<MailOptionsService>(),
             // 汇总先交给人格 agent 去说（用户要求），失败才回落直发
             sp.GetRequiredService<IChatAgentPool>(),
-            sp.GetRequiredService<ILogger>()));
+            sp.GetRequiredService<ILogger>(),
+            // B4：转发平台按 qq.driver 推导（official → qqbot / napcat → qq），不写死默认值
+            options,
+            sp.GetRequiredService<Channels.IProactiveSendGuard>()));
         services.AddHostedService<MailPipeline>();
+
+        // ── 邮件双通道（B3）：渲染画面 / 原文直读的模型工具 ──
+        // 渲染器是**外置进程**（Node + Playwright）：不可用时 CanRender=false，工具不出现，
+        // 服务端照常启动（方案 G4 的降级口径）。
+        services.AddSingleton(sp => new MailRenderService(
+            options.Mail,
+            sp.GetRequiredService<ILogger>()));
+        services.AddSingleton(sp => new MailImapAccess(
+            sp.GetRequiredService<IImapSessionFactory>(),
+            sp.GetRequiredService<IMailRepository>(),
+            sp.GetRequiredService<ICredentialProtector>(),
+            sp.GetRequiredService<ILogger>()));
+        services.AddSingleton(sp => new MailReadService(
+            sp.GetRequiredService<IMailRepository>(),
+            sp.GetRequiredService<MailImapAccess>(),
+            sp.GetRequiredService<MailRenderService>(),
+            options.Mail,
+            sp.GetRequiredService<ILogger>()));
+        // Agent 只认窄接口（IMailReader）：它不知道 IMAP 与 Chromium 的存在
+        services.AddSingleton<ZipperAIQQ.Agent.Mail.IMailReader>(sp =>
+            sp.GetRequiredService<MailReadService>());
         services.AddSingleton<IApiAction, ListMailsAction>();
         services.AddSingleton<IApiAction, GetMailAction>();
         services.AddSingleton<IApiAction, ListMailAccountsAction>();

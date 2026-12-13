@@ -33,6 +33,7 @@ public sealed class OwnerAlertService : IAlertSink
     private readonly AlertOptions _options;
     private readonly ILogger _logger;
     private readonly EventBroadcaster? _events;
+    private readonly IProactiveSendGuard? _proactive;
 
     private int _migrated;
 
@@ -44,7 +45,8 @@ public sealed class OwnerAlertService : IAlertSink
         IRuntimeSettingsStore settings,
         AlertOptions options,
         ILogger logger,
-        EventBroadcaster? events = null)
+        EventBroadcaster? events = null,
+        IProactiveSendGuard? proactive = null)
     {
         ArgumentNullException.ThrowIfNull(alerts);
         ArgumentNullException.ThrowIfNull(owners);
@@ -62,6 +64,7 @@ public sealed class OwnerAlertService : IAlertSink
         _options = options;
         _logger = logger;
         _events = events;
+        _proactive = proactive;
     }
 
     /// <summary>
@@ -77,7 +80,16 @@ public sealed class OwnerAlertService : IAlertSink
             return false;
         }
 
-        var targets = await LoadTargetsAsync(ct).ConfigureAwait(false);
+        // 只投给**当前有通道**的平台（2026-12-13 真机部署发现）：镜像表里可能躺着一行
+        // B6 之前迁移进来的 `qq` 主人 —— 而 LoadTargetsAsync 一旦发现表里有行就不再重新同步
+        // （那是刻意的：不让运行期覆盖人工改过的镜像）。结果就是告警永远先试 `qq`，
+        // 撞 CompositeMessageChannel 的「没有平台 qq 的通道」，每条告警都记一次投递失败。
+        // 与邮件转发那条（审查 P1-2）同类：**退役平台不该被当成可投递目标**。
+        var live = new HashSet<string>(_channel.Platforms, StringComparer.OrdinalIgnoreCase);
+        var targets = (await LoadTargetsAsync(ct).ConfigureAwait(false))
+            .Where(t => live.Contains(t.Platform))
+            .ToList();
+
         if (targets.Count == 0)
         {
             await RecordAsync(alert, null, false, "没有配置跨平台主人账号", ct).ConfigureAwait(false);
@@ -102,6 +114,19 @@ public sealed class OwnerAlertService : IAlertSink
                 continue;
             }
 
+            // B4：告警走的是**主动消息**（没有 msg_id）。官方平台的主动消息开关关着时，
+            // 这一跳必然失败 —— 先在本地判断掉，然后照旧往下一个平台降级（A-17 的三跳链不破）。
+            var gate = await CheckProactiveAsync(chat, ct).ConfigureAwait(false);
+            if (!gate.Allowed)
+            {
+                await RecordAsync(alert, target, false, gate.Reason, ct).ConfigureAwait(false);
+                _logger.Warning(
+                    "告警这一跳被主动消息开关拦下：{Kind} → {Platform}（{Reason}），降级到下一个平台",
+                    alert.Kind, target.Platform, gate.Reason);
+
+                continue;
+            }
+
             try
             {
                 await _channel.SendAsync(
@@ -116,7 +141,9 @@ public sealed class OwnerAlertService : IAlertSink
             }
             catch (Exception ex)
             {
-                await RecordAsync(alert, target, false, ex.Message, ct).ConfigureAwait(false);
+                // 码值留在日志里（ex 原样打），给主人看的是人话（要求 2）
+                await RecordAsync(alert, target, false, ProactiveFailureText.Explain(ex), ct)
+                    .ConfigureAwait(false);
                 _logger.Warning(ex, "告警投递失败：{Kind} → {Platform}", alert.Kind, target.Platform);
             }
         }
@@ -137,6 +164,19 @@ public sealed class OwnerAlertService : IAlertSink
         });
 
         return anyOk;
+    }
+
+    /// <summary>主动消息预检（B4）；没有守卫时一律放行（<c>qq</c> / <c>douyin</c> 与单测）。</summary>
+    private async Task<ProactiveSendCheck> CheckProactiveAsync(ChatRef chat, CancellationToken ct)
+    {
+        if (_proactive is null)
+        {
+            return ProactiveSendCheck.Ok;
+        }
+
+        return await _proactive
+            .CheckAsync(chat, SendSemantics.Proactive, ct)
+            .ConfigureAwait(false);
     }
 
     private async Task<bool> IsSuppressedAsync(AlertMessage alert, CancellationToken ct)

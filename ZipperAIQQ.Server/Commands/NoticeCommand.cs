@@ -72,9 +72,11 @@ public sealed class NoticeCommand : ICommand
             return $"不支持的通知类型：{parts[1]}。可选：{string.Join(" / ", Replyable)}";
         }
 
-        // ⚠️ 必须写**平台键**（S3-D / 决策六）：老写法只写 `notice.reply:{type}`，
-        // 一旦客户端保存过 `notice.reply:qq:{type}`，/notice 写老键就会出现
+        // ⚠️ 必须写**现役平台键**（S3-D / 决策六）：老写法只写 `notice.reply:{type}`，
+        // 一旦客户端保存过带平台段的键，/notice 写裸键就会出现
         // 「命令说开了、行为页显示关」的读写分歧 —— 平台化把它变成了真 bug，这里修掉。
+        // 平台取**本会话所在平台**（B6 之后是 `qqbot`），所以命令与客户端改的是同一个键；
+        // 上一代 QQ 键（`notice.reply:qq:{type}`）只作为读回退，不会被这里写。(B7)
         var targetPlatform = GetBehaviorAction.NormalizePlatform(context.Chat.Platform);
 
         await Notices.NoticeSettings

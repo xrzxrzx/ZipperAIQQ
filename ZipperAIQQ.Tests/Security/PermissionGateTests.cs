@@ -44,6 +44,7 @@ public sealed class PermissionGateTests
     [InlineData(ToolCapability.WriteProfile)]
     [InlineData(ToolCapability.SendPoke)]
     [InlineData(ToolCapability.SendToOtherSession)]
+    [InlineData(ToolCapability.MailRead)]
     public void Sensitive_capabilities_require_admin(ToolCapability capability)
     {
         Assert.False(_gate.IsAllowed(capability, Role.Normal));
@@ -52,6 +53,31 @@ public sealed class PermissionGateTests
 
         // **主人自动包含管理员**（role >= floor），不需要单独配
         Assert.True(_gate.IsAllowed(capability, Role.Owner));
+    }
+
+    [Fact]
+    public void MailRaw_is_owner_only_by_default()
+    {
+        // 原文（Received 链 / 验证码 / 账单号）默认只给主人。
+        // ⚠️ 当前**没有**「放开给管理员」的入口：执行期门禁用代码里的 Defaults，
+        // 工具策略页只能收紧可见性。硬底线仍是管理员（将来开这个口子时要守的线）。
+        Assert.False(_gate.IsAllowed(ToolCapability.MailRaw, Role.Admin));
+        Assert.True(_gate.IsAllowed(ToolCapability.MailRaw, Role.Owner));
+        Assert.Equal(Role.Admin, PermissionGate.HardFloorOf(ToolCapability.MailRaw));
+    }
+
+    [Fact]
+    public void Comment_read_and_write_have_different_floors_and_defaults()
+    {
+        // 读评论：公开内容，但读一次要让共享浏览器离开私信页 ⇒ 默认管理员、硬底线白名单
+        Assert.False(_gate.IsAllowed(ToolCapability.CommentRead, Role.Whitelist));
+        Assert.True(_gate.IsAllowed(ToolCapability.CommentRead, Role.Admin));
+        Assert.Equal(Role.Whitelist, PermissionGate.HardFloorOf(ToolCapability.CommentRead));
+
+        // 回评论：代替主人对外发言 ⇒ 默认只给主人（管理员都不默认给）、硬底线管理员
+        Assert.False(_gate.IsAllowed(ToolCapability.CommentWrite, Role.Admin));
+        Assert.True(_gate.IsAllowed(ToolCapability.CommentWrite, Role.Owner));
+        Assert.Equal(Role.Admin, PermissionGate.HardFloorOf(ToolCapability.CommentWrite));
     }
 
     // ─────────────────────────── 硬底线 ───────────────────────────
@@ -84,6 +110,17 @@ public sealed class PermissionGateTests
             [ToolCapability.WriteProfile] = Role.Admin,
             [ToolCapability.SendPoke] = Role.Admin,
             [ToolCapability.SendToOtherSession] = Role.Admin,
+            [ToolCapability.MediaRead] = Role.Normal,
+            [ToolCapability.MediaSpeak] = Role.Normal,
+            // 邮件双通道（B3）：读的是私人信件，两条的硬底线都是管理员
+            [ToolCapability.MailRead] = Role.Admin,
+            [ToolCapability.MailRaw] = Role.Admin,
+            // 视频理解（B4）：下整条视频 + 调 ASR，硬底线同样是管理员
+            [ToolCapability.MediaVideo] = Role.Admin,
+            // 读评论（B5）：公开内容、无对外动作，硬底线是白名单（不放宽到普通成员）
+            [ToolCapability.CommentRead] = Role.Whitelist,
+            // 回评论（B5）：挂在主人账号下的对外发言，硬底线管理员
+            [ToolCapability.CommentWrite] = Role.Admin,
         };
 
         PermissionGate.ValidateHardFloor(ok);

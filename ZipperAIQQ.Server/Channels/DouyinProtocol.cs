@@ -2,6 +2,8 @@ using System.Text.Json;
 using System.Text.Json.Nodes;
 using ZipperAIQQ.Channel;
 using ZipperAIQQ.Channel.Models;
+using ZipperAIQQ.Server.Douyin;
+using ZipperAIQQ.Server.Media;
 
 namespace ZipperAIQQ.Server.Channels;
 
@@ -54,6 +56,48 @@ public static class DouyinFrameTypes
 
     /// <summary>sidecar → Server：登录状态变化（online / waitingQr / loggedOut / error）。</summary>
     public const string LoginState = "login.state";
+
+    // ── 浏览器底座（2026-11-20 B1）：登录挑战与页面体征 ──
+
+    /// <summary>sidecar → Server：登录需要人工介入（短信验证码 / 滑块）。</summary>
+    public const string LoginChallenge = "login.challenge";
+
+    /// <summary>Server → sidecar：用户回填的挑战答案。</summary>
+    public const string LoginChallengeAnswer = "login.challenge.answer";
+
+    /// <summary>sidecar → Server：浏览器页面体征（可用性 / 内存 / 上次动作）。</summary>
+    public const string BrowserState = "browser.state";
+
+    // ── 视频媒体（2026-11-26 B4）：详情 / 抽帧 / 抽音 ──
+
+    /// <summary>Server → sidecar：取视频详情（时长 / 文案 / 播放地址）。</summary>
+    public const string MediaVideo = "media.video";
+
+    /// <summary>Server → sidecar：按时间点抽帧（回 JPEG base64）。</summary>
+    public const string MediaFrames = "media.frames";
+
+    /// <summary>Server → sidecar：取一段音频（回 16 kHz 单声道 WAV base64）。</summary>
+    public const string MediaAudio = "media.audio";
+
+    // ── 评论区（2026-11-26 B5）：读 / 回 ──
+
+    /// <summary>Server → sidecar：读某条作品下的评论（分页由底座滚动完成）。</summary>
+    public const string CommentList = "comment.list";
+
+    /// <summary>Server → sidecar：回一条评论（<c>commit=false</c> 时只填入不提交）。</summary>
+    public const string CommentReply = "comment.reply";
+
+    // ── 评论区通知（BUG-07）：sidecar → Server ──
+
+    /// <summary>
+    /// sidecar → Server：有人在评论区 @ 了我 / 评论了我（<c>service=20003</c> 的互动消息）。
+    /// </summary>
+    /// <remarks>
+    /// 为什么必须有这一帧：<c>service=20003</c> 的帧一直在到达 sidecar，但 B5 只做了**拉模式**
+    /// （<c>comment.list</c> / <c>comment.reply</c> 要人先在私信里让它去读），
+    /// 「被 @ 就进上下文」没有任何入口 —— 这就是 BUG-07「评论区 @ 机器人没响应」的根因。
+    /// </remarks>
+    public const string CommentNotice = "comment.notice";
 }
 
 /// <summary>抖音登录状态（字符串常量，进 JSON 也进 API 响应）。</summary>
@@ -79,6 +123,39 @@ public static class DouyinLoginState
 /// <param name="QrCodeBase64">PNG 的 base64（无 data: 前缀）。</param>
 public sealed record DouyinLoginQr(string QrCodeBase64);
 
+/// <summary>登录挑战的两种形态（<c>login.challenge</c> 的 <c>kind</c>）。</summary>
+public static class DouyinChallengeKind
+{
+    /// <summary>短信验证码：用户在客户端输入 6 位码。</summary>
+    public const string Sms = "sms";
+
+    /// <summary>滑块：用户给缺口水平偏移（px）。</summary>
+    public const string Slider = "slider";
+
+    /// <summary>是否认得（不认得的挑战**不假装能处理**，交回人工）。</summary>
+    public static bool IsKnown(string? kind) =>
+        string.Equals(kind, Sms, StringComparison.OrdinalIgnoreCase)
+        || string.Equals(kind, Slider, StringComparison.OrdinalIgnoreCase);
+}
+
+/// <summary>登录挑战帧体（<c>login.challenge</c>）。</summary>
+/// <param name="Kind">见 <see cref="DouyinChallengeKind"/>。</param>
+/// <param name="Hint">给用户看的提示（如「输入手机收到的 6 位验证码」）。</param>
+/// <param name="BgBase64">滑块背景图（PNG base64，可空）。</param>
+/// <param name="PieceBase64">滑块拼图块（PNG base64，可空）。</param>
+public sealed record DouyinLoginChallenge(
+    string Kind,
+    string? Hint,
+    string? BgBase64,
+    string? PieceBase64);
+
+/// <summary>浏览器体征帧体（<c>browser.state</c>）。</summary>
+/// <param name="Page"><c>ok</c> / <c>recycling</c> / <c>crashed</c> / <c>closed</c> / <c>unknown</c>。</param>
+/// <param name="MemoryMb">渲染堆占用（MB）；0 = 未测到。</param>
+/// <param name="LastAction">上一个动作（人话，便于对照日志）。</param>
+/// <param name="Note">补充说明（回收 / 崩溃原因）。</param>
+public sealed record DouyinBrowserState(string? Page, int MemoryMb, string? LastAction, string? Note);
+
 /// <summary>登录状态帧体（<c>login.state</c>）。</summary>
 /// <param name="State">见 <see cref="DouyinLoginState"/>。</param>
 /// <param name="SelfId">登录成功后的 uid。</param>
@@ -91,22 +168,59 @@ public sealed record DouyinLoginStateFrame(string State, string? SelfId, string?
 /// <param name="Data">帧体；缺 <c>data</c> 时是空对象（不是 null，省掉调用方判空）。</param>
 public sealed record DouyinFrame(string Type, JsonObject Data);
 
+/// <summary>评论区通知帧体（<c>comment.notice</c>，BUG-07）。</summary>
+/// <param name="CommentId">被 @ / 被评论的那条评论 id（回评论要靠它定位）。</param>
+/// <param name="ItemId">作品 id（读 / 回评论区都要它）。</param>
+/// <param name="Kind">
+/// 语义：<c>at</c>（提到了你，<c>notice_type=45</c>）/ <c>comment</c>（评论了你，<c>31</c>）/
+/// <c>other</c>（不认识的 notice_type，仍留档）。
+/// </param>
+/// <param name="Text">已剥掉 <c>&lt;b&gt;</c> 等标签的正文。</param>
+/// <param name="FromUid">触发者 uid（是不是自己由上层按 selfId 判）。</param>
+/// <param name="FromNickname">触发者昵称（sidecar 的 <c>title</c> 字段）。</param>
+/// <param name="NoticeId">平台通知 id（<c>notice_id_str</c>，有则用于去重 / 排查）。</param>
+public sealed record DouyinCommentNotice(
+    string CommentId,
+    string ItemId,
+    string Kind,
+    string Text,
+    string? FromUid,
+    string? FromNickname,
+    string? NoticeId);
+
 /// <summary>握手帧（<c>hello</c>）。</summary>
 /// <param name="Version">sidecar 声明的协议版本。</param>
 /// <param name="Platform">sidecar 声明的平台标识（应为 <c>douyin</c>）。</param>
 /// <param name="SelfId">当前登录的抖音账号 uid；未登录时为 <c>null</c>。</param>
 /// <param name="Capabilities">sidecar 支持的能力（<c>text</c> / <c>image</c> / <c>mention</c> / <c>reply</c>）。</param>
+/// <param name="Driver">
+/// 底座驱动（<c>im</c> / <c>web</c>）；老 sidecar 不带这个字段 → <c>null</c>（按 <c>im</c> 处理）。
+/// </param>
 public sealed record DouyinHello(
     string? Version,
     string? Platform,
     string? SelfId,
-    IReadOnlyList<string> Capabilities);
+    IReadOnlyList<string> Capabilities,
+    string? Driver = null);
 
 /// <summary>出站结果帧（<c>ack</c>）。</summary>
 /// <param name="RequestId">配对键；缺了就没法配对（会被丢弃）。</param>
 /// <param name="Ok">是否成功。</param>
 /// <param name="Error">失败原因（sidecar 给的原文，如 <c>conversation-risk</c> 拒绝）。</param>
-public sealed record DouyinAck(string? RequestId, bool Ok, string? Error);
+/// <param name="Code">
+/// 失败码（<c>auth</c> / <c>risk</c> / <c>not_found</c> / <c>timeout</c> / <c>readback</c> / <c>page</c> / <c>unknown</c>）。
+/// 浏览器底座才有；老 sidecar 不带 → <c>null</c>。用于让日志与模型区分「该不该重试」。
+/// </param>
+/// <param name="Degraded">降级项（如 <c>reply_to</c>）：**发出去了但没原样还原**，必须让上层知道。</param>
+public sealed record DouyinAck(
+    string? RequestId,
+    bool Ok,
+    string? Error,
+    string? Code = null,
+    string? Degraded = null,
+    string? Via = null,
+    int? Status = null,
+    int? Images = null);
 
 /// <summary>查询结果帧（<c>result</c>）。</summary>
 /// <param name="RequestId">配对键。</param>
@@ -119,14 +233,24 @@ public sealed record DouyinQueryResult(
     bool Ok,
     string? Error,
     IReadOnlyList<ContactInfo> Contacts,
-    IReadOnlyList<GroupInfo> Groups);
+    IReadOnlyList<GroupInfo> Groups)
+{
+    /// <summary>
+    /// 原始 <c>result</c> 帧的 data（媒体查询用：<c>video</c> / <c>frames</c> / <c>wav</c> 都在里面）。
+    /// </summary>
+    /// <remarks>
+    /// 做成属性而不是构造参数：好友 / 群那两条路**不需要**它，多一个位置参数会让所有构造点
+    /// 都得写一个恒为 <c>null</c> 的实参。解析仍然集中在 <see cref="DouyinProtocol"/>。
+    /// </remarks>
+    public JsonObject? Data { get; init; }
+}
 
 /// <summary>
 /// 抖音帧的解析与序列化（**纯函数、无副作用**）。
 /// </summary>
 /// <remarks>
 /// <para>
-/// 和 <c>OneBotEventMapper</c> 同一定位：只做协议翻译。区别是这里多一个方向（出站序列化），
+/// 和已归档的 OneBot 映射器同一定位：只做协议翻译。区别是这里多一个方向（出站序列化），
 /// 因为抖音的出站帧要拼 <c>segments</c> 并支持超长文本分段。
 /// </para>
 /// <para>
@@ -224,7 +348,8 @@ public static class DouyinProtocol
             Version: GetNonEmpty(data, "version"),
             Platform: GetNonEmpty(data, "platform"),
             SelfId: GetNonEmpty(data, "selfId"),
-            Capabilities: capabilities);
+            Capabilities: capabilities,
+            Driver: GetNonEmpty(data, "driver"));
     }
 
     /// <summary>
@@ -326,7 +451,21 @@ public static class DouyinProtocol
         // 缺 ok 视为成功：只在明确 false 时才算失败，别让老 sidecar 的不完整帧全变失败。
         var ok = GetBool(data, "ok") ?? true;
 
-        return new DouyinAck(requestId, ok, GetNonEmpty(data, "error"));
+        return new DouyinAck(
+            requestId,
+            ok,
+            GetNonEmpty(data, "error"),
+            GetNonEmpty(data, "code"),
+            GetNonEmpty(data, "degraded"),
+            GetNonEmpty(data, "via"),
+            GetInt(data, "status"),
+            GetInt(data, "images"));
+    }
+
+    /// <summary>取整数（缺失/非数字 → <c>null</c>）。</summary>
+    private static int? GetInt(JsonObject data, string name)
+    {
+        return data[name] is JsonValue value && value.TryGetValue<int>(out var number) ? number : null;
     }
 
     /// <summary>解析 <c>result</c> 帧体；缺 <c>requestId</c> 无法配对，返回 <c>null</c>。</summary>
@@ -349,10 +488,328 @@ public static class DouyinProtocol
             Ok: GetBool(data, "ok") ?? true,
             Error: GetNonEmpty(data, "error"),
             Contacts: ParseContacts(data),
-            Groups: ParseGroups(data));
+            Groups: ParseGroups(data))
+        {
+            Data = data,
+        };
+    }
+
+    // ─────────────────────────── 解析：媒体结果（B4） ───────────────────────────
+
+    /// <summary>解析 <c>media.video</c> 的结果；缺 <c>video</c> 或缺 id 返回 <c>null</c>。</summary>
+    /// <param name="data"><c>result</c> 帧的 data。</param>
+    /// <remarks>
+    /// `playUrls` 允许为空（有些作品只有图片或已下架），此时**不算解析失败**：
+    /// 调用方要能用「时长取到了、但没地址」这种中间状态说人话，而不是一律「查询失败」。
+    /// </remarks>
+    public static DouyinVideoInfo? ParseMediaVideo(JsonObject? data)
+    {
+        if (data?["video"] is not JsonObject video)
+        {
+            return null;
+        }
+
+        var itemId = GetNonEmpty(video, "itemId");
+        if (itemId is null)
+        {
+            return null;
+        }
+
+        var urls = new List<string>();
+        if (video["playUrls"] is JsonArray array)
+        {
+            foreach (var node in array)
+            {
+                if (node is JsonValue value && value.TryGetValue<string>(out var url) && !string.IsNullOrWhiteSpace(url))
+                {
+                    urls.Add(url);
+                }
+            }
+        }
+
+        return new DouyinVideoInfo(
+            itemId,
+            GetNonEmpty(video, "title") ?? string.Empty,
+            GetLong(video, "durationMs") ?? 0,
+            urls);
+    }
+
+    /// <summary>解析 <c>media.frames</c> 的结果；有任何一帧解不出来就整体 <c>null</c>。</summary>
+    /// <param name="data"><c>result</c> 帧的 data。</param>
+    /// <remarks>
+    /// 为什么坏一帧就整体失败：少一张的批次会被上层当成"这段视频就这样"，
+    /// 而时间戳与张数的不一致最难被发现（模型会说「第 3 张是…」然后指向不存在的图）。
+    /// </remarks>
+    public static DouyinVideoFrames? ParseMediaFrames(JsonObject? data)
+    {
+        if (data?["frames"] is not JsonArray array || array.Count == 0)
+        {
+            return null;
+        }
+
+        var frames = new List<DouyinVideoFrame>(array.Count);
+        foreach (var node in array)
+        {
+            if (node is not JsonObject frame)
+            {
+                return null;
+            }
+
+            var base64 = GetNonEmpty(frame, "jpegBase64") ?? GetNonEmpty(frame, "jpeg");
+            if (base64 is null)
+            {
+                return null;
+            }
+
+            byte[] bytes;
+            try
+            {
+                bytes = Convert.FromBase64String(base64);
+            }
+            catch (FormatException)
+            {
+                return null;
+            }
+
+            if (bytes.Length == 0)
+            {
+                return null;
+            }
+
+            frames.Add(new DouyinVideoFrame(frames.Count, GetLong(frame, "atMs") ?? 0, bytes));
+        }
+
+        return new DouyinVideoFrames(
+            GetLong(data, "durationMs") ?? 0,
+            (int)(GetLong(data, "width") ?? 0),
+            (int)(GetLong(data, "height") ?? 0),
+            frames);
+    }
+
+    /// <summary>解析 <c>media.audio</c> 的结果；缺 WAV 或缺时间区间返回 <c>null</c>。</summary>
+    /// <param name="data"><c>result</c> 帧的 data。</param>
+    public static DouyinAudioSlice? ParseMediaAudio(JsonObject? data)
+    {
+        var base64 = GetNonEmpty(data, "wav");
+        if (base64 is null)
+        {
+            return null;
+        }
+
+        byte[] wav;
+        try
+        {
+            wav = Convert.FromBase64String(base64);
+        }
+        catch (FormatException)
+        {
+            return null;
+        }
+
+        // 44 字节是 RIFF 头本身：比它还短就不可能是音频
+        if (wav.Length <= 44)
+        {
+            return null;
+        }
+
+        var startMs = GetLong(data, "startMs") ?? 0;
+        var endMs = GetLong(data, "endMs") ?? 0;
+        if (endMs <= startMs)
+        {
+            return null;
+        }
+
+        var sampleRate = (int)(GetLong(data, "sampleRate") ?? 0);
+
+        return new DouyinAudioSlice(
+            wav,
+            sampleRate > 0 ? sampleRate : 16_000,
+            startMs,
+            endMs,
+            GetLong(data, "durationMs") ?? 0);
+    }
+
+    // ─────────────────────────── 解析：评论结果（B5） ───────────────────────────
+
+    /// <summary>解析 <c>comment.list</c> 的结果；缺 <c>itemId</c> 返回 <c>null</c>。</summary>
+    /// <param name="data"><c>result</c> 帧的 data。</param>
+    /// <remarks>
+    /// 单条评语解析不出来**只跳过那一条**（不整包失败）：评论区里混进一条结构异常的块
+    /// 不该让「读评论」整个变成「读不到」，否则模型只会重试到超时。
+    /// </remarks>
+    public static DouyinCommentList? ParseCommentList(JsonObject? data)
+    {
+        if (data is null)
+        {
+            return null;
+        }
+
+        var itemId = GetNonEmpty(data, "itemId");
+        if (itemId is null)
+        {
+            return null;
+        }
+
+        var comments = new List<DouyinCommentItem>();
+        if (data["comments"] is JsonArray array)
+        {
+            foreach (var node in array)
+            {
+                if (ParseCommentItem(node) is { } comment)
+                {
+                    comments.Add(comment);
+                }
+            }
+        }
+
+        var pages = GetInt(data, "pages") ?? 1;
+
+        return new DouyinCommentList(
+            ItemId: itemId,
+            Comments: comments,
+            Pages: Math.Max(1, pages),
+            Truncated: GetBool(data, "truncated") ?? false,
+            Note: GetNonEmpty(data, "note"));
+    }
+
+    /// <summary>解析 <c>comment.reply</c> 的结果；缺 <c>itemId</c> 返回 <c>null</c>。</summary>
+    /// <param name="data"><c>result</c> 帧的 data。</param>
+    public static DouyinCommentReplyResult? ParseCommentReply(JsonObject? data)
+    {
+        if (data is null)
+        {
+            return null;
+        }
+
+        var itemId = GetNonEmpty(data, "itemId");
+        if (itemId is null)
+        {
+            return null;
+        }
+
+        return new DouyinCommentReplyResult(
+            ItemId: itemId,
+            DryRun: GetBool(data, "dryRun") ?? false,
+            MatchedBy: GetNonEmpty(data, "matchedBy"),
+            Readback: GetBool(data, "readback") ?? false,
+            Note: GetNonEmpty(data, "note"));
+    }
+
+    /// <summary>
+    /// 解析 <c>comment.notice</c> 帧体（BUG-07）；缺 <c>commentId</c> 或缺 <c>itemId</c> 返回 <c>null</c>。
+    /// </summary>
+    /// <param name="data">帧体。</param>
+    /// <remarks>
+    /// 与 <see cref="ParseCommentList"/> 同口径：**缺 id 就是不可用** ——
+    /// 回不了评论（定位不到那一条）、也读不了评论区（不知道哪条作品），
+    /// 留着只会让上层拿着一串没用的字段去猜。正文允许为空（空评论确实存在）。
+    /// </remarks>
+    public static DouyinCommentNotice? ParseCommentNotice(JsonObject? data)
+    {
+        if (data is null)
+        {
+            return null;
+        }
+
+        var commentId = GetNonEmpty(data, "commentId");
+        var itemId = GetNonEmpty(data, "itemId");
+        if (commentId is null || itemId is null)
+        {
+            return null;
+        }
+
+        return new DouyinCommentNotice(
+            CommentId: commentId,
+            ItemId: itemId,
+            Kind: GetNonEmpty(data, "kind") ?? "other",
+            Text: GetNonEmpty(data, "text") ?? string.Empty,
+            FromUid: GetNonEmpty(data, "fromUid"),
+            FromNickname: GetNonEmpty(data, "fromNickname"),
+            NoticeId: GetNonEmpty(data, "noticeId"));
+    }
+
+    /// <summary>解析评论数组里的一条；缺正文返回 <c>null</c>（正文是唯一不可省的字段）。</summary>
+    private static DouyinCommentItem? ParseCommentItem(JsonNode? node)
+    {
+        if (node is not JsonObject obj)
+        {
+            return null;
+        }
+
+        var text = GetNonEmpty(obj, "text");
+        if (text is null)
+        {
+            return null;
+        }
+
+        return new DouyinCommentItem(
+            Id: GetNonEmpty(obj, "id"),
+            Author: GetNonEmpty(obj, "author") ?? "unknown",
+            AuthorId: GetNonEmpty(obj, "authorId"),
+            Text: text,
+            Time: GetNonEmpty(obj, "time"),
+            Likes: GetInt(obj, "likes"),
+            ReplyCount: GetInt(obj, "replyCount"),
+            Pinned: GetBool(obj, "pinned") ?? false,
+            Mentions: ParseStringArray(obj["mentions"]));
+    }
+
+    /// <summary>把 JSON 数组读成字符串列表（非字符串 / 空白一律丢弃）。</summary>
+    private static IReadOnlyList<string> ParseStringArray(JsonNode? node)
+    {
+        if (node is not JsonArray array)
+        {
+            return [];
+        }
+
+        var values = new List<string>(array.Count);
+        foreach (var item in array)
+        {
+            if (item is JsonValue value && value.TryGetValue<string>(out var text)
+                && !string.IsNullOrWhiteSpace(text))
+            {
+                values.Add(text);
+            }
+        }
+
+        return values;
     }
 
     // ─────────────────────────── 序列化：出站 / 查询 ───────────────────────────
+
+    /// <summary>
+    /// 本地图片 → base64（不含 `data:` 前缀），供出站 `data` 段直接上传。
+    /// </summary>
+    /// <remarks>
+    /// 为什么需要它：表情目录里的 `file` 允许写**本地路径**（QQ 侧就把路径直接交给 NapCat），
+    /// 但 sidecar 在服务器上不保证能访问同一个路径 —— 所以由服务端把字节读出来内联。
+    /// 只在「确实存在、且 ≤20 MB」时返回；URL / base64 / 不存在的路径一律 <c>null</c>，
+    /// 让调用方走原来的分支，不猜、不吞。
+    /// </remarks>
+    private static string? TryReadLocalImage(string? candidate)
+    {
+        if (string.IsNullOrWhiteSpace(candidate)
+            || candidate.StartsWith("base64://", StringComparison.Ordinal)
+            || candidate.Contains("://", StringComparison.Ordinal))
+        {
+            return null;
+        }
+
+        try
+        {
+            var info = new FileInfo(candidate);
+            if (!info.Exists || info.Length == 0 || info.Length > 20L * 1024 * 1024)
+            {
+                return null;
+            }
+
+            return Convert.ToBase64String(File.ReadAllBytes(candidate));
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or NotSupportedException)
+        {
+            return null;
+        }
+    }
 
     /// <summary>
     /// 从 <see cref="ImageSegment.FileId"/> 里取出服务器内联的 base64。
@@ -409,7 +866,19 @@ public static class DouyinProtocol
                     break;
 
                 case ImageSegment image:
-                    if (!string.IsNullOrEmpty(image.Url))
+                    // 本地路径（表情目录里的 `file`、或 `/status` 生成的临时图）：
+                    // QQ 那边直接把路径交给 NapCat；抖音这边必须**把字节读出来**内联成 base64，
+                    // 因为 sidecar 在服务器上不保证能访问同一个路径（2026-11-22）。
+                    var localInline = TryReadLocalImage(image.Url) ?? TryReadLocalImage(image.FileId);
+                    if (localInline is { Length: > 0 })
+                    {
+                        array.Add(new JsonObject
+                        {
+                            ["type"] = "image",
+                            ["data"] = localInline,
+                        });
+                    }
+                    else if (!string.IsNullOrEmpty(image.Url))
                     {
                         array.Add(Segment("image", "url", image.Url));
                     }
@@ -434,6 +903,14 @@ public static class DouyinProtocol
 
                 case ReplySegment:
                     // 引用由帧级 replyTo 承载，不再单独进 segments（避免 sidecar 里重复表达）。
+                    break;
+
+                case FaceSegment:
+                case MfaceSegment:
+                    // 抖音底座没有表情发送能力（sidecar 的 CAPABILITIES 只有 text / image）。
+                    // 以前这两类段落到 default 分支，被拼成「[表情]」「[表情包]」**当文字发出去**（BUG-4）。
+                    // 现在直接跳过、什么都不加；由上层按能力回告模型怎么改
+                    // （见 SendMessageTool 的能力感知描述 —— 没 Face 的平台教它别写 [表情:名字]）。
                     break;
 
                 default:
@@ -466,6 +943,31 @@ public static class DouyinProtocol
         ArgumentException.ThrowIfNullOrWhiteSpace(requestId);
 
         return Frame(type, new JsonObject { ["requestId"] = requestId });
+    }
+
+    /// <summary>
+    /// 拼一帧媒体请求（<c>media.video</c> / <c>media.frames</c> / <c>media.audio</c>）。
+    /// </summary>
+    /// <param name="type">帧类型（见 <see cref="DouyinFrameTypes.MediaVideo"/> 等）。</param>
+    /// <param name="requestId">配对键。</param>
+    /// <param name="payload">业务参数（<c>itemId</c> / <c>timesMs</c> / <c>startMs</c> …）。</param>
+    /// <remarks>
+    /// 与 <see cref="BuildQuery"/> 的差别只有「带不带参数」；合并成一个方法会让好友/群那两个调用点
+    /// 平白多传一个空对象，所以保持两条。参数节点**先克隆**：直接挂到新对象上会因"已有父节点"抛出。
+    /// </remarks>
+    public static string BuildMediaRequest(string type, string requestId, JsonObject payload)
+    {
+        ArgumentException.ThrowIfNullOrWhiteSpace(type);
+        ArgumentException.ThrowIfNullOrWhiteSpace(requestId);
+        ArgumentNullException.ThrowIfNull(payload);
+
+        var data = new JsonObject { ["requestId"] = requestId };
+        foreach (var (key, value) in payload)
+        {
+            data[key] = value?.DeepClone();
+        }
+
+        return Frame(type, data);
     }
 
     /// <summary>拼一帧 <c>ping</c>（MVP 用 WS 层心跳，保留给需要应用层心跳时）。</summary>
@@ -558,6 +1060,24 @@ public static class DouyinProtocol
                     ?? GetNonEmpty(content, "imageUrl");
                 segments.Add(new ImageSegment(Url: url, FileId: null));
                 break;
+
+            // 语音（BUG-03）：**只把地址递上来，转写不在协议层做** ——
+            // FR-1.5 的口径是「转写在通道层完成，上层只读 RecordSegment.Text」，
+            // 协议层是个纯函数，它拿不到 ISpeechTranscriber，也不该等一次网络调用。
+            case "audio":
+            case "record":
+            case "voice":
+            {
+                var voiceUrl = GetNonEmpty(content, "url")
+                    ?? GetNonEmpty(content, "uri")
+                    ?? GetNonEmpty(content, "audioUrl");
+                segments.Add(voiceUrl is null
+                    // 没有地址：与今天一致，退化成占位（至少让模型知道"对方发了条语音"）
+                    ? new TextSegment("[语音]")
+                    // FileId 留 null：抖音没有 OneBot 那种 record.file，别伪造一个
+                    : new RecordSegment(FileId: null, Url: voiceUrl, Text: null, Transcriber: null));
+                break;
+            }
 
             // 第一版不解析这几种（设计 §1.2 / §4.1）：降级**可读占位**，别让 AI 以为什么都没发。
             case "video":
@@ -658,6 +1178,18 @@ public static class DouyinProtocol
                         Url: GetNonEmpty(segment, "url"),
                         FileId: GetNonEmpty(segment, "fileId") ?? GetNonEmpty(segment, "file")));
                     break;
+
+                // 语音（BUG-03）：sidecar 现在会把语音地址翻成 `{type:"audio", url}`，
+                // 这里同样只产出 RecordSegment —— 转写交给通道层（见 DouyinChannel.TranscribeVoiceAsync）。
+                case "audio":
+                case "record":
+                {
+                    var voiceUrl = GetNonEmpty(segment, "url");
+                    segments.Add(voiceUrl is null
+                        ? new TextSegment("[语音]")
+                        : new RecordSegment(FileId: null, Url: voiceUrl, Text: null, Transcriber: null));
+                    break;
+                }
 
                 case "reply":
                     // 引用已由帧级 replyTo 表达；这里只补齐缺失的 ID。
@@ -885,6 +1417,57 @@ public static class DouyinProtocol
     {
         var base64 = GetNonEmpty(data, "qrcodeBase64") ?? GetNonEmpty(data, "qrCodeBase64");
         return base64 is null ? null : new DouyinLoginQr(base64);
+    }
+
+    /// <summary>
+    /// 解析登录挑战帧（<c>login.challenge</c>）。
+    /// 缺 <c>kind</c> 或 kind 认不出 → <c>null</c>（**不假装能处理**不认识的挑战）。
+    /// </summary>
+    public static DouyinLoginChallenge? ParseChallenge(JsonObject? data)
+    {
+        var kind = GetNonEmpty(data, "kind");
+        if (kind is null || !DouyinChallengeKind.IsKnown(kind))
+        {
+            return null;
+        }
+
+        return new DouyinLoginChallenge(
+            kind.Trim().ToLowerInvariant(),
+            GetNonEmpty(data, "hint"),
+            GetNonEmpty(data, "bgBase64"),
+            GetNonEmpty(data, "pieceBase64"));
+    }
+
+    /// <summary>拼一帧 <c>login.challenge.answer</c>（Server → sidecar）。</summary>
+    /// <param name="kind">挑战类型（<see cref="DouyinChallengeKind"/>）。</param>
+    /// <param name="value">用户答案（短信码 / 滑块偏移像素）。</param>
+    public static string BuildChallengeAnswer(string kind, string value)
+    {
+        ArgumentException.ThrowIfNullOrWhiteSpace(kind);
+        ArgumentException.ThrowIfNullOrWhiteSpace(value);
+
+        return Frame(DouyinFrameTypes.LoginChallengeAnswer, new JsonObject
+        {
+            ["kind"] = kind,
+            ["value"] = value,
+        });
+    }
+
+    /// <summary>解析浏览器体征帧（<c>browser.state</c>）。缺 page 时返回 <c>null</c>。</summary>
+    public static DouyinBrowserState? ParseBrowserState(JsonObject? data)
+    {
+        var page = GetNonEmpty(data, "page");
+        if (page is null)
+        {
+            return null;
+        }
+
+        var memory = GetLong(data, "memoryMb") ?? 0;
+        return new DouyinBrowserState(
+            Page: page,
+            MemoryMb: (int)Math.Clamp(memory, 0, int.MaxValue),
+            LastAction: GetNonEmpty(data, "lastAction"),
+            Note: GetNonEmpty(data, "note"));
     }
 
     /// <summary>解析登录状态帧（<c>login.state</c>）。缺 state 时返回 null。</summary>

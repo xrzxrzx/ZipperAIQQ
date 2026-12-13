@@ -65,6 +65,23 @@ public interface IMessageChannel
     ChannelCapabilities Capabilities { get; }
 
     /// <summary>
+    /// **指定平台**那条通道的能力（复合通道必须按平台返回，不要返回并集）。
+    /// </summary>
+    /// <remarks>
+    /// <para>
+    /// 为什么需要它（2026-12-12，独立审查 P1-7）：<see cref="Capabilities"/> 在复合通道上是
+    /// **各子通道的并集**。同时接了 NapCat（支持表情）与官方平台（不支持表情）时，
+    /// 并集里就有 <see cref="ChannelCapabilities.Face"/> —— 于是"按能力过滤工具"会失效：
+    /// 官方会话里照样看得到表情工具，模型调了才发现发不出去（A-8 等于白修）。
+    /// </para>
+    /// <para>
+    /// 写成**带默认实现的接口方法**是为了保持加性：单平台通道沿用
+    /// <see cref="Capabilities"/>，一行都不用改。
+    /// </para>
+    /// </remarks>
+    ChannelCapabilities CapabilitiesFor(string platform) => Capabilities;
+
+    /// <summary>
     /// 持续接收**入站事件**（消息与通知）。
     /// </summary>
     /// <remarks>

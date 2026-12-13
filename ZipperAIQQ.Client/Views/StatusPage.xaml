@@ -47,6 +47,54 @@
                 </StackPanel>
             </Border>
 
+            <!-- QQ 官方平台凭据（B8）：QQ 是**核心平台**，所以入口在这里，不在「第三方平台」页。
+                 两个输入框都是「留空 = 不改」：换 secret 时不必重打 AppID，反之亦然。 -->
+            <Border Style="{StaticResource CardStyle}">
+                <StackPanel Spacing="12">
+                    <StackPanel Spacing="4">
+                        <TextBlock Text="QQ 官方平台" Style="{StaticResource SectionHeaderStyle}" />
+                        <TextBlock Style="{StaticResource CaptionStyle}" TextWrapping="Wrap"
+                                   Text="AppID / AppSecret 在这里配：AppSecret 加密后落库、永不回显；保存后需要重启服务端生效。" />
+                    </StackPanel>
+
+                    <Grid ColumnSpacing="12" RowSpacing="8">
+                        <Grid.ColumnDefinitions>
+                            <ColumnDefinition Width="Auto" />
+                            <ColumnDefinition Width="*" />
+                        </Grid.ColumnDefinitions>
+                        <TextBox Grid.Column="0" Width="280"
+                                 Header="AppID（留空 = 不改）"
+                                 PlaceholderText="10201234567"
+                                 Text="{x:Bind Vm.QqBotAppId, Mode=TwoWay}" />
+                        <PasswordBox Grid.Column="1" Width="280" HorizontalAlignment="Left"
+                                     x:Name="QqBotSecretBox"
+                                     Header="AppSecret（留空 = 不改）"
+                                     PasswordChanged="QqBotSecret_PasswordChanged" />
+                    </Grid>
+
+                    <StackPanel Spacing="4">
+                        <TextBlock Text="{x:Bind Vm.QqBotSecretHint, Mode=OneWay}"
+                                   Style="{StaticResource CaptionStyle}" TextWrapping="Wrap" />
+                        <TextBlock Text="{x:Bind Vm.QqBotSourceText, Mode=OneWay}"
+                                   Style="{StaticResource CaptionStyle}" TextWrapping="Wrap" />
+                        <TextBlock Text="{x:Bind Vm.QqBotCurrentText, Mode=OneWay}"
+                                   Style="{StaticResource CaptionStyle}" TextWrapping="Wrap"
+                                   IsTextSelectionEnabled="True" />
+                    </StackPanel>
+
+                    <StackPanel Orientation="Horizontal" Spacing="12">
+                        <Button Content="保存 QQ 凭据" Style="{StaticResource JpAccentButtonStyle}"
+                                Click="SaveQqBot_Click" />
+                        <TextBlock Text="保存后需要重启服务端（见上面那张卡的「重启服务端」）"
+                                   Style="{StaticResource CaptionStyle}"
+                                   VerticalAlignment="Center" TextWrapping="Wrap" />
+                    </StackPanel>
+
+                    <TextBlock Text="{x:Bind Vm.QqBotStatusLine, Mode=OneWay}"
+                               Style="{StaticResource CaptionStyle}" TextWrapping="Wrap" />
+                </StackPanel>
+            </Border>
+
             <TextBlock Text="{x:Bind Vm.StatusLine, Mode=OneWay}"
                        Style="{StaticResource CaptionStyle}" TextWrapping="Wrap" />
         </StackPanel>

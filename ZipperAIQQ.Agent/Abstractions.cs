@@ -98,7 +98,10 @@ public sealed record ChatAgentDependencies
     public required Llm.IChatClientProvider Client { get; init; }
     public required IMessageChannel Channel { get; init; }
     public required Storage.Messages.IMessageStore Store { get; init; }
-    public required Faces.FaceCatalog Faces { get; init; }
+    /// <summary>
+    /// 图库（2026-12-13 起取代 FaceCatalog）：AI 能列、能发、能把入站图片存进来。
+    /// </summary>
+    public required Gallery.ImageGallery Gallery { get; init; }
     public required Memory.MemoryRetriever Retriever { get; init; }
     public required Memory.SummaryService Summaries { get; init; }
     public required Storage.Summaries.ISummaryStore SummaryStore { get; init; }
@@ -134,6 +137,15 @@ public sealed record ChatAgentDependencies
     /// <summary>JEV 模式（判长度场景用；只读模式，不触发模型调用）。</summary>
     public IReplyModeDecider? ReplyModes { get; init; }
 
+    /// <summary>
+    /// 表达档位（B6）：规则段注入 / 长度联动 / 免拒绝校准都靠它。
+    /// </summary>
+    /// <remarks>
+    /// 未注册（单测或精简装配）时按**日常档**处理 —— 也就是「与 B6 之前完全一致」的行为，
+    /// 新能力缺失不该让老部署变样。
+    /// </remarks>
+    public Express.IExpressSettingsSource? Express { get; init; }
+
     /// <summary>取某会话的引导队列（K-3）；未注册时不做 steer 注入。</summary>
     public Func<string, Steering.SteerQueue>? SteerQueues { get; init; }
 
@@ -145,6 +157,59 @@ public sealed record ChatAgentDependencies
 
     /// <summary>GIF/WebP 首帧转 PNG；未注册时按原格式投喂。</summary>
     public Media.IImageConverter? ImageConverter { get; init; }
+
+    /// <summary>全家桶媒体接口（OCR / TTS / ASR）；未注册时这两个工具不出现。</summary>
+    public Media.IDeepSeekMediaClient? Media { get; init; }
+
+    /// <summary>
+    /// 媒体上传上限（字节）。与 <c>FileMaxBytes</c> **分开**：那个是「读写文本文件」的旋钮（默认 256 KiB），
+    /// 拿它卡图片会把一张正常的 1080p 截图直接拒掉。
+    /// </summary>
+    /// <remarks>
+    /// **不给默认值**：唯一真相是服务端的 <c>ai.maxUploadBytes</c>（由组合根注入）。
+    /// 这里再写一份 20 MiB，两个默认值迟早漂移；为 0 时 <see cref="ChatAgent"/> 按服务端的保守值兜底。
+    /// </remarks>
+    public int MediaUploadMaxBytes { get; init; }
+
+    /// <summary>全家桶用量记账（T2.7）；未注册时工具照常工作，只是不记账。</summary>
+    public Tools.IToolUsageSink? ToolUsage { get; init; }
+
+    /// <summary>
+    /// 邮件双通道（B3）：渲染画面 / 原文直读。
+    /// </summary>
+    /// <remarks>
+    /// 未注册（邮件接入没开、或组合根没装配）时这两个工具**不出现** ——
+    /// 与 web_search / OCR 同口径：宁可少让它试，也别让它反复撞一个不存在的能力。
+    /// </remarks>
+    public Mail.IMailReader? MailReader { get; init; }
+
+    /// <summary>
+    /// 抖音视频理解（B4）：抽帧 / 人声转写。
+    /// </summary>
+    /// <remarks>
+    /// 未注册（浏览器底座没连上、或服务端没装配）时那两个工具**不出现**；
+    /// 转写还要额外的 <c>AsrAvailable</c>，缺 ASR 时只给抽帧那一个。
+    /// </remarks>
+    public Media.IVideoReader? VideoReader { get; init; }
+
+    /// <summary>
+    /// 抖音评论区（B5）：读评论。
+    /// </summary>
+    /// <remarks>
+    /// 未注册（浏览器底座没连上、或服务端没装配）时读评论工具**不出现**。
+    /// 写回复走另一个接口（<c>ICommentReplier</c>），因为它默认是关的 ——
+    /// 两个能力分开报，才不会出现「读得动就以为写得了」。
+    /// </remarks>
+    public Comments.ICommentReader? CommentReader { get; init; }
+
+    /// <summary>
+    /// 抖音评论区（B5）：回评论。
+    /// </summary>
+    /// <remarks>
+    /// 与 <see cref="CommentReader"/> 分开装配：写能力默认关（<c>douyin.commentWriteEnabled</c>），
+    /// 关了就只有读工具，模型连"能不能回"都看不见 —— 它不会去试一个不存在的工具。
+    /// </remarks>
+    public Comments.ICommentReplier? CommentReplier { get; init; }
 
     /// <summary>角色解析（管理员 / 工具白名单 / 普通）。</summary>
     public required Security.IRoleResolver Roles { get; init; }

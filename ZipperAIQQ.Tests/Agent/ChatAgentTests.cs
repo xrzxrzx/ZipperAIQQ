@@ -81,7 +81,7 @@ public sealed class ChatAgentTests
             Client = null!,
             Channel = null!,
             Store = null!,
-            Faces = null!,
+            Gallery = null!,
             Retriever = null!,
             Summaries = null!,
             SummaryStore = null!,

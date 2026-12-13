@@ -11,7 +11,9 @@ public class ZipperConfig : IZipperConfig
 
     private static readonly IZipperOptions[] OptionTemplates =
     {
-        new NapCatOptions(),
+    // ⚠️ NapCatOptions 已于 2026-12-12（B6 下线 NapCat）移除：
+    //    Core 里那份是重复定义（真正实现在 Channel 侧，也一并删了）。
+    //    整套 ZipperConfig 目前没有任何 Core 之外的消费者（2026-12-12 全仓检查），属可疑遗留，另案清理。
         new StorageOptions(),
         new AgentOptions(),
         new ServerOptions(),

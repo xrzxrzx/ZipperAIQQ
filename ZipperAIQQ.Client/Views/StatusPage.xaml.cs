@@ -22,6 +22,36 @@ public sealed partial class StatusPage : Page
         Vm.Token = ((PasswordBox)sender).Password;
     }
 
+    /// <summary>
+    /// QQ AppSecret 的密码框（B8）：<see cref="PasswordBox"/> 的 <c>Password</c> 不是依赖属性，
+    /// 没法 <c>x:Bind</c> 双向，所以与上面的 Token 一样用事件回填 VM。
+    /// </summary>
+    private void QqBotSecret_PasswordChanged(object sender, RoutedEventArgs e)
+    {
+        Vm.QqBotSecret = ((PasswordBox)sender).Password;
+    }
+
+    /// <summary>
+    /// 保存 QQ 官方平台的凭据：走 VM 的命令（那里有"留空 = 不改"与错误提示），
+    /// 成功后**把密码框擦掉** —— 明文没有留在界面上的理由，VM 那边清的是自己的字段。
+    /// </summary>
+    private async void SaveQqBot_Click(object sender, RoutedEventArgs e)
+    {
+        try
+        {
+            await Vm.SaveQqBotConfigCommand.ExecuteAsync(null);
+
+            if (string.IsNullOrEmpty(Vm.QqBotSecret))
+            {
+                QqBotSecretBox.Password = string.Empty;
+            }
+        }
+        catch (Exception ex)
+        {
+            System.Diagnostics.Debug.WriteLine($"保存 QQ 凭据失败：{ex}");
+        }
+    }
+
     /// <summary>重启服务端（#36）：二次确认后发命令；真正重新拉起靠外部守护脚本。</summary>
     private async void Restart_Click(object sender, RoutedEventArgs e)
     {
@@ -50,4 +80,3 @@ public sealed partial class StatusPage : Page
         }
     }
 }
-

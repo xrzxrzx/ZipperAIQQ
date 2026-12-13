@@ -6,10 +6,11 @@ using Microsoft.Extensions.Hosting;
 using Microsoft.Extensions.Logging;
 using Serilog;
 using ZipperAIQQ.Agent.Events;
-using ZipperAIQQ.Agent.Faces;
+using ZipperAIQQ.Agent.Gallery;
 using ZipperAIQQ.Agent.Llm;
 using ZipperAIQQ.Core.Events;
 using ZipperAIQQ.Server.Api;
+using ZipperAIQQ.Server.Ai;
 using ZipperAIQQ.Server.External;
 using ZipperAIQQ.Server.Search;
 using ZipperAIQQ.Server.Composition;
@@ -30,8 +31,10 @@ builder.AddZipperLogging();
 ServerOptions options;
 try
 {
-    // 只解析一次：缺配置就在这里一次性说清，不带半个配置继续跑
-    options = ServerConfigLoader.Load(logger: Log.Logger);
+    // 只解析一次：缺配置就在这里一次性说清，不带半个配置继续跑。
+    // QQ 官方平台凭据**推迟到建库之后**再判（deferQqBotCredentials）：它还能由客户端配、加密落库，
+    // 而"库里到底有没有"要等 DatabaseInitializer 跑完才知道（见下方回读）。
+    options = ServerConfigLoader.Load(logger: Log.Logger, deferQqBotCredentials: true);
 }
 catch (InvalidOperationException ex)
 {
@@ -71,6 +74,15 @@ static async Task<int> RunAsync(WebApplicationBuilder builder, ServerOptions opt
 
     // M2-E：库里的数值参数覆盖引导配置（发送限速 / 热窗 / 文件上限），改完重启生效
     options = await RuntimeSettingsOverrides.ApplyAsync(options, connectionString, Log.Logger);
+
+    // 2026-12-13：QQ 官方平台凭据（客户端「状态」页可配）回读到引导配置。
+    // 优先级：**库 > 环境变量 > YAML** —— 库里的值是用户当场在界面上改的，它压过部署时写的值
+    // 才谈得上"界面能配"。**必须早于 AddZipperServices**：QqBotChannel 拿的是这里这份快照。
+    options = await QqBotCredentials.ApplyStoredAsync(options, connectionString, Log.Logger);
+
+    // 回读之后的**完整**校验：库 / 环境变量 / YAML 三处都没有凭据时照样拒绝启动
+    // （加载器那一次把凭据这一项跳过了，不能就这么带着半套配置往下跑）。
+    options.ValidateRequired();
 
     builder.Services.AddZipperServices(options, connectionString);
 
@@ -208,6 +220,16 @@ static async Task<int> RunAsync(WebApplicationBuilder builder, ServerOptions opt
     var runtimeConfig = app.Services.GetRequiredService<RuntimeConfigService>();
     await runtimeConfig.SeedFromEnvironmentAsync(options);
 
+    // 密钥收敛（问题记录 06 §5）：先把 legacy 端点密文提升进全局槽位，下游（对话 / 搜索）才有 key 可读。
+    // 顺序不能挪到 ReloadAsync 之后 —— 否则首轮会用「一把 key 都没有」的状态建客户端。
+    await app.Services.GetRequiredService<IDeepSeekKeyProvider>().InitializeAsync();
+
+    // 对话增强开关（T2.6）：必须在 ReloadAsync 之前读回，否则首轮客户端拿到的是"全关"快照。
+    await app.Services.GetRequiredService<ZipperAIQQ.Server.Ai.DialogEnhanceService>().InitializeAsync();
+
+    // 表达档位（B6）：Agent 每轮读它的快照；不读回就一直是默认的「日常」档
+    await app.Services.GetRequiredService<ZipperAIQQ.Server.Express.ExpressOptionsService>().InitializeAsync();
+
     // 外部 WS 配置（客户端可改）先读回 RuntimeSettings
     await app.Services.GetRequiredService<ExternalOptionsService>().InitializeAsync();
 
@@ -264,15 +286,22 @@ static void SubscribeAgentEvents(IServiceProvider services)
 static async Task LogStartupSummaryAsync(
     IServiceProvider services, ServerOptions options, string databasePath)
 {
-    var faces = services.GetRequiredService<FaceCatalog>();
+    var gallery = services.GetRequiredService<ImageGallery>();
     var mode = options.Whitelist.Count > 0 ? "Whitelist" : "Blacklist（空=全放行）";
 
-    Log.Information("通道={Ws} 模型={Model}", options.NapCatWebSocketUrl, options.LlmModel);
+    // B6：NapCat 下线后不再有"通道地址"这回事 —— 打的是**驱动与平台**（官方通道的网关地址要
+    // 靠 /gateway/bot 现取，不是配置项）。日志口径与 /status 的 platforms 一致：qqbot + douyin。
+    Log.Information("QQ 通道=qq.driver:{Driver}（平台 {Platform}）模型={Model}",
+        options.QqDriver, ZipperAIQQ.Channel.QqBot.QqBotChannel.PlatformName, options.LlmModel);
     Log.Information("数据库={Db}", databasePath);
-    Log.Information("过滤={Mode}（{Count} 条）", mode, options.Whitelist.Count);
+    // 日志要说真话（2026-12-12 独立审查 P1-1）：这份名单现在种进**现役平台桶**
+    // （qqbot；退役的 qq 也种一份，但那边已不收消息）。以前它种进 qq 桶 ——
+    // 配了也不生效，而这条日志照样宣称在过滤，"配了不生效且无人报错"就是这么来的。
+    Log.Information("过滤={Mode}（{Count} 条，作用于平台 {Platform}）",
+        mode, options.Whitelist.Count, ZipperAIQQ.Channel.QqBot.QqBotChannel.PlatformName);
     Log.Information("发送限速={Interval} ms，连发 {Max} 条后冷却 {Cooldown} ms",
         options.SendIntervalMs, options.MaxConsecutive, options.CooldownMs);
-    Log.Information("表情目录={Count} 个（{Path}）", faces.Count, options.FacesPath);
+    Log.Information("图库={Path}（发图用 [图:名字]，见 gallery_list）", gallery.DirectoryPath);
     Log.Information("人设文件={Path}", Path.GetFullPath(options.PersonaPath));
     Log.Information("权限：管理员 {Admins} 人 / 工具白名单 {Whitelist} 人；工作区={Workspace}；单文件上限 {Max} 字节",
         options.Admins.Count, options.ToolWhitelist.Count,
