@@ -20,8 +20,12 @@ import type { BrowserLogger } from "./browser.js";
 import {
   IdLru,
   normalizePrivateMessage,
+  noticeDedupeKey,
+  parseInteractionNotice,
+  toCommentNoticeFrame,
   toInboundFrame,
   type Frame as ChannelFrame,
+  type InteractionNotice,
   type ProtoMessageBody,
 } from "./protocol.js";
 import type { ConversationRegistry } from "./send-api.js";
@@ -72,6 +76,15 @@ export class InboundListener {
 
   /** 幂等窗口（平台消息 id）。 */
   private readonly seen = new IdLru(800);
+
+  /**
+   * 互动通知（评论 / @）的幂等窗口。
+   *
+   * 单开一个而不是复用 `seen`：两种键的命名空间不同（消息 id vs 通知 / 评论 id），
+   * 混在一个 LRU 里会让"消息风暴"把通知的去重记录挤掉，于是同一条 @ 被转发两遍。
+   * 容量固定 200 —— 通知是低频事件，200 条足够覆盖重连窗口，也不会无限涨。
+   */
+  private readonly noticeSeen = new IdLru(200);
 
   /** 已挂过的页面（避免重复挂监听）。 */
   private readonly attached = new WeakSet<Page>();
@@ -215,6 +228,29 @@ export class InboundListener {
     }
   }
 
+  /**
+   * 把一条互动通知转发成一帧 `comment.notice`；重复的返回 `false`。
+   *
+   * 为什么是公开方法而不是藏在 `handleFrame` 里：单测要能直接喂解析结果，
+   * 不必伪造 WS 帧、也不必编码 protobuf（去重逻辑正是最该被钉住的那一段）。
+   */
+  publishInteractionNotice(notice: InteractionNotice): boolean {
+    const key = noticeDedupeKey(notice);
+    if (!this.noticeSeen.admit(key)) {
+      this.log.debug(`重复的互动通知已丢弃：${key}`);
+      return false;
+    }
+
+    // 正文只打前 60 字：完整 content 是别人写的内容，排障不需要全文
+    this.log.info(
+      `互动通知：kind=${notice.kind} comment=${notice.commentId} item=${notice.itemId} ` +
+        `正文=${notice.text.slice(0, 60)}`,
+    );
+
+    this.emit(toCommentNoticeFrame(notice));
+    return true;
+  }
+
   // ─────────────────────────── 内部 ───────────────────────────
 
   private handleFrame(payload: unknown): void {
@@ -250,13 +286,18 @@ export class InboundListener {
         return;
 
       case SERVICE.interaction: {
-        // 评论 / @ / 回复：B5 才做业务响应，B1 只计数 + debug（别当成私信回出去）
+        // 评论 / @ / 回复（BUG-07）：以前只计数 + debug，等于把「有人 @ 了机器人」扔了。
+        // 现在解析成一条 `comment.notice` 帧交给服务端 —— 是不是自己、要不要回，由上层判。
         this.stats.interactions += 1;
         const text = decoded.payload ? Buffer.from(decoded.payload).toString("utf8") : "";
-        const parsed = safeJson(text);
-        this.log.debug(
-          `互动消息（评论/@，B5 处理）：${String(parsed?.content ?? "").slice(0, 60)}`,
-        );
+        const notice = parseInteractionNotice(text);
+        if (!notice) {
+          // 缺 comment_id / item_id：回不了、也定位不到作品，产帧只会给上层一串没用的字段
+          this.log.debug(`互动消息缺 comment_id / item_id，未转发：${text.slice(0, 60)}`);
+          return;
+        }
+
+        this.publishInteractionNotice(notice);
         return;
       }
 
@@ -394,15 +435,6 @@ function toBuffer(payload: unknown): Buffer | null {
 
 function headerOf(headers: { key: string; value: string }[] | undefined, key: string): string | undefined {
   return headers?.find((header) => header.key === key)?.value;
-}
-
-function safeJson(text: string): Record<string, unknown> | null {
-  try {
-    const parsed: unknown = JSON.parse(text);
-    return typeof parsed === "object" && parsed !== null ? (parsed as Record<string, unknown>) : null;
-  } catch {
-    return null;
-  }
 }
 
 /** 稳定的短哈希（DOM 兜底的幂等键用；不需要抗碰撞，只要同文本同值）。 */

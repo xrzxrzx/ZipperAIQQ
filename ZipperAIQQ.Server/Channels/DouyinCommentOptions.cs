@@ -16,6 +16,11 @@ namespace ZipperAIQQ.Server.Channels;
 /// **写能力默认关**（方案 D-08 / Q-05）：读评论是只读动作，写回复是**代替主人对外发言** ——
 /// 前者开箱可用，后者必须显式打开，且打开后还受 <c>WriteGate</c> 的日配额与间隔约束。
 /// </para>
+/// <para>
+/// **通知驱动的两个开关也默认关**（BUG-07）：<see cref="NoticeEnabled"/>（记录 / 发布 @ 通知）与
+/// <see cref="NoticeAutoReplyEnabled"/>（把 @ 投给 Agent）。理由同上：留别人的话、替主人回话，
+/// 都是要主人点头的事。
+/// </para>
 /// </remarks>
 public sealed record DouyinCommentOptions
 {
@@ -66,4 +71,42 @@ public sealed record DouyinCommentOptions
     /// <summary>同一个人只回一次（默认开）。</summary>
     /// <remarks>按「作者 id」计数；拿不到作者 id 时退化成「同一条评论只回一次」。</remarks>
     public bool ReplyOncePerTarget { get; init; } = true;
+
+    // ── 通知驱动（BUG-07）：有人在评论区 @ 了我 ──
+
+    /// <summary>
+    /// 是否记录 / 发布「评论 @ 了我」通知（**默认关**：关着只打 debug）。
+    /// </summary>
+    /// <remarks>
+    /// <para>
+    /// 为什么默认关：打开之后每一条 @ 都会进通知表、进通知流、上前端。
+    /// 只跑私信的实例根本不需要它，而**通知里带的是别人的原话**（正文会被落库），
+    /// 属于"要不要留这份数据"需要主人点头的事，不能升级时替他打开。
+    /// </para>
+    /// <para>
+    /// 它只管「记录 / 发布」；要不要**回**是下面 <see cref="NoticeAutoReplyEnabled"/> 的事，
+    /// 两个开关刻意分开：只记录不回复是最常见的用法。
+    /// </para>
+    /// </remarks>
+    public bool NoticeEnabled { get; init; }
+
+    /// <summary>
+    /// 是否把「被 @」当成一条入站消息投给 Agent（**默认关**）。
+    /// </summary>
+    /// <remarks>
+    /// <para>
+    /// 打开后模型会看到一条带 <c>itemId</c> / <c>commentId</c> 的入站文本，
+    /// 从而可以用现成的 <c>douyin_comment_reply</c> 去回 —— 这是"被 @ 就有响应"的最后一公里。
+    /// </para>
+    /// <para>
+    /// ⚠️ **必须同时满足 <see cref="WriteEnabled"/> 才真的会回**：写能力是独立的一道闸门
+    /// （<c>WriteGate</c> 的日配额 / 间隔 / 同人一次 / 24 小时窗口都在它后面）。
+    /// 只开这个、不开 <see cref="WriteEnabled"/> ⇒ **只记录不回复**，并在日志里说清原因 ——
+    /// 自动回评论是最容易被判定成机器人的动作（方案 D-08 / Q-05），默认值一个都不许动。
+    /// </para>
+    /// <para>
+    /// 它依赖 <see cref="NoticeEnabled"/>：通知都不记录时，"把 @ 投给 Agent"没有来源。
+    /// </para>
+    /// </remarks>
+    public bool NoticeAutoReplyEnabled { get; init; }
 }

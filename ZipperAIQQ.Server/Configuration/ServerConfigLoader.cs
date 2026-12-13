@@ -180,6 +180,9 @@ public static class ServerConfigLoader
                     ReplyPerDay = s.Int("douyin", "commentReplyPerDay", o.Douyin.Comment.ReplyPerDay),
                     ReplyIntervalSeconds = s.Int("douyin", "commentReplyIntervalSeconds", o.Douyin.Comment.ReplyIntervalSeconds),
                     ReplyOncePerTarget = s.Bool("douyin", "commentReplyOncePerTarget", o.Douyin.Comment.ReplyOncePerTarget),
+                    // 评论 @ 通知（BUG-07）：两个键都默认关 —— 没有绑定的话 YAML 里写死也永远只是 false
+                    NoticeEnabled = s.Bool("douyin", "commentNoticeEnabled", o.Douyin.Comment.NoticeEnabled),
+                    NoticeAutoReplyEnabled = s.Bool("douyin", "commentNoticeAutoReplyEnabled", o.Douyin.Comment.NoticeAutoReplyEnabled),
                 },
             },
 

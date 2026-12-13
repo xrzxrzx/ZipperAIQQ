@@ -1,7 +1,8 @@
 namespace ZipperAIQQ.Channel.Models;
 
 /// <summary>
-/// 通知类型（2026-10-23 扩到 21 类，问题记录 #34；2026-10-27 追加 4 个抖音语义类型，决策六）。
+/// 通知类型（2026-10-23 扩到 21 类，问题记录 #34；2026-10-27 追加 4 个抖音语义类型，决策六；
+/// 2026-12-13 追加 <see cref="NoticeType.DouyinCommentMention"/> 处理 BUG-07）。
 /// </summary>
 /// <remarks>
 /// <para>
@@ -23,6 +24,10 @@ namespace ZipperAIQQ.Channel.Models;
 /// ⚠️ 这 4 个抖音类型的**平台原始类型串（<see cref="IncomingNotice.RawType"/>）不由本仓库决定**：
 /// 真实取值由抖音通道实现（当前为 <c>douyin-web-sidecar</c>）出，S3-E 联调时再对齐映射。在映射层落地之前它们只是
 /// "可配置的语义位"，**不要凭想象写 <c>"friend_request"</c> 之类猜出来的串**。
+/// </para>
+/// <para>
+/// 例外是 <see cref="NoticeType.DouyinCommentMention"/>：它的 RawType 就是帧类型
+/// <c>comment.notice</c>，映射已经落地（BUG-07）。
 /// </para>
 /// </remarks>
 public enum NoticeType
@@ -101,4 +106,14 @@ public enum NoticeType
 
     /// <summary>抖音：会话同步（sidecar 侧的会话列表变更，<b>RawType 待 S3-E 联调对齐</b>）。</summary>
     DouyinSessionSynced,
+
+    /// <summary>
+    /// 抖音：有人在评论区 @ 了我 / 评论了我（<c>comment.notice</c>，BUG-07）。
+    /// </summary>
+    /// <remarks>
+    /// 与上面 4 个不同，它的 <see cref="IncomingNotice.RawType"/> **已经落地**：
+    /// 就是抖音通道的帧类型 <c>comment.notice</c>（由 <c>douyin-web-sidecar</c> 的
+    /// `service=20003` 互动消息翻出来）。作品 id / 评论 id 在 <see cref="IncomingNotice.Extra"/> 里。
+    /// </remarks>
+    DouyinCommentMention,
 }

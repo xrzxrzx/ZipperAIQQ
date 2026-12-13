@@ -67,7 +67,8 @@ public static class NoticeCatalog
         NoticeType.DouyinFriendRequest
             or NoticeType.DouyinGroupRequest
             or NoticeType.DouyinMemberChanged
-            or NoticeType.DouyinSessionSynced => DouyinPlatform,
+            or NoticeType.DouyinSessionSynced
+            or NoticeType.DouyinCommentMention => DouyinPlatform,
 
         _ => QqPlatform,
     };

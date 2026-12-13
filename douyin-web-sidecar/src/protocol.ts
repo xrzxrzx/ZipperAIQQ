@@ -4,11 +4,12 @@
  * 定位与已移除的 `douyin-sidecar/src/bridge.ts`「① 翻译层」一致：不碰网络、不碰浏览器、不碰 Playwright，
  * 只做「帧 ↔ 平台无关模型」的翻译与校验，便于 `node --test` 直接喂假数据（实施方案 §7 单测层）。
  *
- * 分四块：
+ * 分五块：
  *   ① 帧外壳与解析（`{type, time, data}`）
  *   ② 会话 ID、分段、出站计划（含失败分类）
  *   ③ 入站归一化（私信 / 表情 / 图片 / 视频占位）与 `inbound` 帧
  *   ④ 幂等 LRU（平台消息 id 去重）
+ *   ⑤ 互动通知（评论 / @）归一化与 `comment.notice` 帧（BUG-07）
  *
  * ⚠️ 本文件**不只被自己用**：Server 侧 `DouyinProtocol` 也要能解这里吐出的帧。
  * 改字段名 = 改契约，必须两边一起改（实施方案 §6.2）。
@@ -668,6 +669,156 @@ export class IdLru {
 
   get size(): number {
     return this.seen.size;
+  }
+}
+
+// ═══════════════════════════ ⑤ 互动通知（评论 / @） ═══════════════════════════
+
+/**
+ * `comment.notice` 帧类型（与 Server 侧 `DouyinFrameTypes.CommentNotice` 一字不差）。
+ *
+ * 为什么要有这一帧：`service=20003` 一直在到达，但以前只 `stats.interactions += 1` 就扔了，
+ * 于是"有人在评论区 @ 了机器人"这件事**从来没有进过服务端**（BUG-07 的根因）。
+ */
+export const COMMENT_NOTICE_FRAME_TYPE = "comment.notice";
+
+/**
+ * `service=20003` 的 `notice_type`（真机实测：`docs/06-调研/抖音网页版底座实测.md` §5.3.2）。
+ */
+export const INTERACTION_NOTICE_TYPE = {
+  /** 45：在评论里提到了你（`label=comment_at`）。 */
+  mention: 45,
+  /** 31：评论了你。 */
+  comment: 31,
+} as const;
+
+/** 互动通知的语义（`comment.notice` 的 `data.kind`）。 */
+export type InteractionNoticeKind = "at" | "comment" | "other";
+
+/** 一条互动通知（归一化后的形状，也是单测的输入）。 */
+export interface InteractionNotice {
+  /** `at` = 提到了你（45）/ `comment` = 评论了你（31）/ `other` = 不认识的 notice_type。 */
+  kind: InteractionNoticeKind;
+  /** 评论 id：回评论要靠它定位那一条。 */
+  commentId: string;
+  /** 作品 id：读 / 回评论区都要它。 */
+  itemId: string;
+  /** 触发者 uid（**是不是自己交给上层判**：sidecar 不替服务端做这个决定）。 */
+  fromUid?: string;
+  /** 触发者昵称（实测字段名是 `title`）。 */
+  title?: string;
+  /** 已剥掉 `<b>` 等标签的正文。 */
+  text: string;
+  /** `notice_id_str`：有它就用它去重（比 comment_id 更精确）。 */
+  noticeId?: string;
+}
+
+/**
+ * `service=20003` 的 payload → 互动通知。
+ *
+ * @param raw 帧体：JSON 文本或已 `JSON.parse` 过的对象（两种都收，单测好写）
+ * @returns 缺 `comment_id` 或缺 `item_id` 时返回 `null` —— 帧里缺 id 就是**不可用**：
+ *   回不了评论、也定位不到作品，产出去只会让服务端拿着一串没用的字段
+ */
+export function parseInteractionNotice(raw: unknown): InteractionNotice | null {
+  const record = typeof raw === "string" ? parseJsonRecord(raw) : asRecord(raw);
+  if (!record) {
+    return null;
+  }
+
+  // 平台字段是 snake_case；camelCase 一并收（与既有 media / comment 的容错口径一致）
+  const commentId = str(record.comment_id) ?? str(record.commentId);
+  const itemId = str(record.item_id) ?? str(record.itemId);
+  if (!commentId || !itemId) {
+    return null;
+  }
+
+  const noticeType = num(record.notice_type) ?? num(record.noticeType);
+  const kind: InteractionNoticeKind =
+    noticeType === INTERACTION_NOTICE_TYPE.mention
+      ? "at"
+      : noticeType === INTERACTION_NOTICE_TYPE.comment
+        ? "comment"
+        : "other";
+
+  return {
+    kind,
+    commentId,
+    itemId,
+    fromUid: str(record.from_uid) ?? str(record.fromUid),
+    title: str(record.title),
+    // 实测 content 形如 `<b>提到了你：</b>@某人 测试`：标签必须在入库 / 进上下文前剥掉
+    text: stripTags(str(record.content) ?? ""),
+    noticeId: str(record.notice_id_str) ?? str(record.notice_id) ?? str(record.noticeId),
+  };
+}
+
+/**
+ * 互动通知的幂等键（页面重连 / 多次回调会把同一条重推一遍）。
+ *
+ * 优先级 `notice_id` → `comment_id` → `from_uid + 正文前 8 字`：
+ * 前两个是平台自己的唯一 id，最后那条只是"别把明显重复的两条都转发"，
+ * **宁可少去一次重**，也不要因为正文开头相同就把两条不同通知吃掉。
+ */
+export function noticeDedupeKey(notice: InteractionNotice): string {
+  if (notice.noticeId) {
+    return `n:${notice.noticeId}`;
+  }
+
+  if (notice.commentId) {
+    return `c:${notice.commentId}`;
+  }
+
+  return `f:${notice.fromUid ?? "-"}:${notice.text.slice(0, 8)}`;
+}
+
+/** 互动通知 → `comment.notice` 帧（Server 侧 `DouyinProtocol.ParseCommentNotice` 解它）。 */
+export function toCommentNoticeFrame(notice: InteractionNotice): Frame {
+  return frame(COMMENT_NOTICE_FRAME_TYPE, {
+    kind: notice.kind,
+    commentId: notice.commentId,
+    itemId: notice.itemId,
+    fromUid: notice.fromUid,
+    fromNickname: notice.title,
+    text: notice.text,
+    noticeId: notice.noticeId,
+  });
+}
+
+/**
+ * 剥掉正文里的 HTML 标签（实测只有 `<b>`，但改成 `<em>` / `<span>` 同样会来）。
+ *
+ * 同时把连续空白压成一个空格：标签被替换掉之后常留下多余空格。
+ */
+function stripTags(text: string): string {
+  if (!text) {
+    return "";
+  }
+
+  return decodeEntities(text.replace(/<[^>]*>/g, ""))
+    .replace(/\s+/g, " ")
+    .trim();
+}
+
+/** 少数几个实体会出现在平台文案里；认不出的原样留着（不猜）。 */
+const HTML_ENTITIES: Record<string, string> = {
+  "&nbsp;": " ",
+  "&amp;": "&",
+  "&lt;": "<",
+  "&gt;": ">",
+  "&quot;": '"',
+  "&#39;": "'",
+};
+
+function decodeEntities(text: string): string {
+  return text.replace(/&(nbsp|amp|lt|gt|quot|#39);/g, (entity) => HTML_ENTITIES[entity] ?? entity);
+}
+
+function parseJsonRecord(text: string): Record<string, unknown> | null {
+  try {
+    return asRecord(JSON.parse(text));
+  } catch {
+    return null;
   }
 }
 
