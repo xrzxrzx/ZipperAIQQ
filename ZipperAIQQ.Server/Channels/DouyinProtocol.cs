@@ -86,6 +86,18 @@ public static class DouyinFrameTypes
 
     /// <summary>Server → sidecar：回一条评论（<c>commit=false</c> 时只填入不提交）。</summary>
     public const string CommentReply = "comment.reply";
+
+    // ── 评论区通知（BUG-07）：sidecar → Server ──
+
+    /// <summary>
+    /// sidecar → Server：有人在评论区 @ 了我 / 评论了我（<c>service=20003</c> 的互动消息）。
+    /// </summary>
+    /// <remarks>
+    /// 为什么必须有这一帧：<c>service=20003</c> 的帧一直在到达 sidecar，但 B5 只做了**拉模式**
+    /// （<c>comment.list</c> / <c>comment.reply</c> 要人先在私信里让它去读），
+    /// 「被 @ 就进上下文」没有任何入口 —— 这就是 BUG-07「评论区 @ 机器人没响应」的根因。
+    /// </remarks>
+    public const string CommentNotice = "comment.notice";
 }
 
 /// <summary>抖音登录状态（字符串常量，进 JSON 也进 API 响应）。</summary>
@@ -155,6 +167,26 @@ public sealed record DouyinLoginStateFrame(string State, string? SelfId, string?
 /// <param name="Type">帧类型，见 <see cref="DouyinFrameTypes"/>。</param>
 /// <param name="Data">帧体；缺 <c>data</c> 时是空对象（不是 null，省掉调用方判空）。</param>
 public sealed record DouyinFrame(string Type, JsonObject Data);
+
+/// <summary>评论区通知帧体（<c>comment.notice</c>，BUG-07）。</summary>
+/// <param name="CommentId">被 @ / 被评论的那条评论 id（回评论要靠它定位）。</param>
+/// <param name="ItemId">作品 id（读 / 回评论区都要它）。</param>
+/// <param name="Kind">
+/// 语义：<c>at</c>（提到了你，<c>notice_type=45</c>）/ <c>comment</c>（评论了你，<c>31</c>）/
+/// <c>other</c>（不认识的 notice_type，仍留档）。
+/// </param>
+/// <param name="Text">已剥掉 <c>&lt;b&gt;</c> 等标签的正文。</param>
+/// <param name="FromUid">触发者 uid（是不是自己由上层按 selfId 判）。</param>
+/// <param name="FromNickname">触发者昵称（sidecar 的 <c>title</c> 字段）。</param>
+/// <param name="NoticeId">平台通知 id（<c>notice_id_str</c>，有则用于去重 / 排查）。</param>
+public sealed record DouyinCommentNotice(
+    string CommentId,
+    string ItemId,
+    string Kind,
+    string Text,
+    string? FromUid,
+    string? FromNickname,
+    string? NoticeId);
 
 /// <summary>握手帧（<c>hello</c>）。</summary>
 /// <param name="Version">sidecar 声明的协议版本。</param>
@@ -661,6 +693,39 @@ public static class DouyinProtocol
             MatchedBy: GetNonEmpty(data, "matchedBy"),
             Readback: GetBool(data, "readback") ?? false,
             Note: GetNonEmpty(data, "note"));
+    }
+
+    /// <summary>
+    /// 解析 <c>comment.notice</c> 帧体（BUG-07）；缺 <c>commentId</c> 或缺 <c>itemId</c> 返回 <c>null</c>。
+    /// </summary>
+    /// <param name="data">帧体。</param>
+    /// <remarks>
+    /// 与 <see cref="ParseCommentList"/> 同口径：**缺 id 就是不可用** ——
+    /// 回不了评论（定位不到那一条）、也读不了评论区（不知道哪条作品），
+    /// 留着只会让上层拿着一串没用的字段去猜。正文允许为空（空评论确实存在）。
+    /// </remarks>
+    public static DouyinCommentNotice? ParseCommentNotice(JsonObject? data)
+    {
+        if (data is null)
+        {
+            return null;
+        }
+
+        var commentId = GetNonEmpty(data, "commentId");
+        var itemId = GetNonEmpty(data, "itemId");
+        if (commentId is null || itemId is null)
+        {
+            return null;
+        }
+
+        return new DouyinCommentNotice(
+            CommentId: commentId,
+            ItemId: itemId,
+            Kind: GetNonEmpty(data, "kind") ?? "other",
+            Text: GetNonEmpty(data, "text") ?? string.Empty,
+            FromUid: GetNonEmpty(data, "fromUid"),
+            FromNickname: GetNonEmpty(data, "fromNickname"),
+            NoticeId: GetNonEmpty(data, "noticeId"));
     }
 
     /// <summary>解析评论数组里的一条；缺正文返回 <c>null</c>（正文是唯一不可省的字段）。</summary>

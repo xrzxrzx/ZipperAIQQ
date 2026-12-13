@@ -142,6 +142,122 @@ public sealed class DouyinChannelTests
         Assert.Contains("已停用", ex.Message, StringComparison.Ordinal);
     }
 
+    // ─────────────────────────── 评论通知（BUG-07） ───────────────────────────
+
+    /// <summary>
+    /// 握手之后送到 <c>comment.notice</c>：必须变成一条通知事件（这是"被 @ 有响应"的入口）。
+    /// </summary>
+    [Fact]
+    public async Task ReceiveAsync_CommentNoticeAfterHandshake_PublishesMentionNotice()
+    {
+        await using var channel = CreateChannel(
+            comment: new DouyinCommentOptions { NoticeEnabled = true });
+        var connection = new FakeDouyinConnection();
+        await AttachWithHandshakeAsync(channel, connection);
+
+        connection.Push(CommentNoticeFrame());
+
+        var notice = Assert.IsType<IncomingNotice>(
+            await ReadEventAsync(channel, TimeSpan.FromSeconds(5)));
+
+        Assert.Equal(NoticeType.DouyinCommentMention, notice.Type);
+        Assert.Equal(DouyinFrameTypes.CommentNotice, notice.RawType);
+        Assert.Equal("c-1", notice.RelatedMessageId);
+        Assert.Equal("1234567890", notice.Actor?.UserId);
+        Assert.Equal("小红", notice.Actor?.Nickname);
+
+        // 作品 id / 评论 id 必须留在 Extra 里：否则通知只是个"有人提到了你"的哑提示
+        Assert.NotNull(notice.Extra);
+        Assert.Equal("i-1", notice.Extra["itemId"]);
+        Assert.Equal("at", notice.Extra["kind"]);
+
+        // 没开自动回：通知之后不许再有一条入站消息（那会让模型直接对着评论者回私信）
+        await Assert.ThrowsAsync<TimeoutException>(
+            () => ReadEventAsync(channel, TimeSpan.FromMilliseconds(300)));
+    }
+
+    /// <summary>没握手（driver 未确认）的连接发来的通知一律丢 —— 与入站消息同一道闸门。</summary>
+    [Fact]
+    public async Task ReceiveAsync_CommentNoticeWithoutHandshake_IsDropped()
+    {
+        await using var channel = CreateChannel(
+            comment: new DouyinCommentOptions { NoticeEnabled = true });
+        var connection = new FakeDouyinConnection();
+        await channel.AttachAsync(connection);   // 刻意不发 hello
+
+        connection.Push(CommentNoticeFrame());
+
+        await Assert.ThrowsAsync<TimeoutException>(
+            () => ReadEventAsync(channel, TimeSpan.FromMilliseconds(300)));
+    }
+
+    /// <summary>默认关：通知只打 debug，不进通知流（也不落库）。</summary>
+    [Fact]
+    public async Task ReceiveAsync_CommentNoticeWhenNoticeDisabled_IsNotPublished()
+    {
+        await using var channel = CreateChannel();   // Comment.NoticeEnabled 默认 false
+        var connection = new FakeDouyinConnection();
+        await AttachWithHandshakeAsync(channel, connection);
+
+        connection.Push(CommentNoticeFrame());
+
+        await Assert.ThrowsAsync<TimeoutException>(
+            () => ReadEventAsync(channel, TimeSpan.FromMilliseconds(300)));
+    }
+
+    /// <summary>
+    /// 开了「投给 Agent」但没开写能力：**只记录不回复**（写闸门没开就不许代替主人发言）。
+    /// </summary>
+    [Fact]
+    public async Task ReceiveAsync_CommentNoticeAutoReplyWithoutWriteEnabled_RecordsOnly()
+    {
+        await using var channel = CreateChannel(comment: new DouyinCommentOptions
+        {
+            NoticeEnabled = true,
+            NoticeAutoReplyEnabled = true,
+            WriteEnabled = false,
+        });
+        var connection = new FakeDouyinConnection();
+        await AttachWithHandshakeAsync(channel, connection);
+
+        connection.Push(CommentNoticeFrame());
+
+        Assert.IsType<IncomingNotice>(await ReadEventAsync(channel, TimeSpan.FromSeconds(5)));
+
+        // 禁止：不能因为"打开了投递开关"就绕过写闸门
+        await Assert.ThrowsAsync<TimeoutException>(
+            () => ReadEventAsync(channel, TimeSpan.FromMilliseconds(300)));
+    }
+
+    /// <summary>两个开关都开：通知之后再来一条入站消息，正文里带作品 id（模型据此调 douyin_comment_reply）。</summary>
+    [Fact]
+    public async Task ReceiveAsync_CommentNoticeAutoReplyWithWriteEnabled_DeliversInboundMessage()
+    {
+        await using var channel = CreateChannel(comment: new DouyinCommentOptions
+        {
+            NoticeEnabled = true,
+            NoticeAutoReplyEnabled = true,
+            WriteEnabled = true,
+        });
+        var connection = new FakeDouyinConnection();
+        await AttachWithHandshakeAsync(channel, connection);
+
+        connection.Push(CommentNoticeFrame(itemId: "7400000000000000001", commentId: "7300000000000000001"));
+
+        Assert.IsType<IncomingNotice>(await ReadEventAsync(channel, TimeSpan.FromSeconds(5)));
+
+        var message = Assert.IsType<IncomingMessage>(
+            await ReadEventAsync(channel, TimeSpan.FromSeconds(5)));
+
+        Assert.Equal("douyin", message.Chat.Platform);
+        Assert.Equal("1234567890", message.Chat.Id);
+        Assert.Equal("1234567890", message.Sender.UserId);
+        Assert.Contains("7400000000000000001", message.PlainText, StringComparison.Ordinal);
+        Assert.Contains("7300000000000000001", message.PlainText, StringComparison.Ordinal);
+        // 事件 id 派生自评论 id：同一条评论重复到达时靠唯一索引兜住，不对同一条回两次
+        Assert.Equal("comment-notice:7300000000000000001", message.EventId);
+    }
+
     [Fact]
     public async Task UpdateOptions_EnableAtRuntime_TakesEffectImmediately()
     {
@@ -852,7 +968,8 @@ public sealed class DouyinChannelTests
         int sendTimeoutMs = 2_000,
         int queryTimeoutMs = 1_000,
         int maxTextLength = 16_000,
-        ISpeechTranscriber? speech = null) =>
+        ISpeechTranscriber? speech = null,
+        DouyinCommentOptions? comment = null) =>
         new(
             new DouyinOptions
             {
@@ -860,6 +977,8 @@ public sealed class DouyinChannelTests
                 SendTimeoutMs = sendTimeoutMs,
                 QueryTimeoutMs = queryTimeoutMs,
                 MaxTextLength = maxTextLength,
+                // 评论通知的两个开关默认关（BUG-07）：用例按需显式打开，别让默认值偷偷变
+                Comment = comment ?? new DouyinCommentOptions(),
             },
             // 会话过滤与 QQ 同一套：空名单 = 全部放行（各用例默认走放行分支）
             new ChatFilter(new ChatFilterOptions(), DouyinChannel.PlatformName),
@@ -920,6 +1039,24 @@ public sealed class DouyinChannelTests
             senderUid = "u-1",
             senderNickname = "小明",
             content = new { kind = "text", text },
+        });
+
+    /// <summary>一条 <c>comment.notice</c> 帧（形状与 sidecar 的 <c>toCommentNoticeFrame</c> 一致）。</summary>
+    private static string CommentNoticeFrame(
+        string commentId = "c-1",
+        string itemId = "i-1",
+        string kind = "at",
+        string text = "提到了你：@机器人 测试",
+        string? fromUid = "1234567890") =>
+        Frame(DouyinFrameTypes.CommentNotice, new
+        {
+            kind,
+            commentId,
+            itemId,
+            fromUid,
+            fromNickname = "小红",
+            text,
+            noticeId = "n-1",
         });
 
     /// <summary>原生形状的语音入站帧（<c>content.kind = "audio"</c> + 地址）。</summary>
@@ -991,6 +1128,31 @@ public sealed class DouyinChannelTests
         }
 
         throw new InvalidOperationException("抖音事件流已结束，等不到消息。");
+    }
+
+    /// <summary>
+    /// 从通道路的事件流里读下一条**任意**入站事件（消息或通知；超时即失败）。
+    /// </summary>
+    /// <remarks>
+    /// 通知类用例不能用 <see cref="ReadMessageAsync"/>：它会把通知跳过继续等，
+    /// 于是"通知有没有发出来"永远测不到（超时与丢弃长得一模一样）。
+    /// </remarks>
+    private static async Task<InboundEvent> ReadEventAsync(DouyinChannel channel, TimeSpan timeout)
+    {
+        using var cts = new CancellationTokenSource(timeout);
+        try
+        {
+            await foreach (var inboundEvent in channel.ReceiveAsync(cts.Token))
+            {
+                return inboundEvent;
+            }
+        }
+        catch (OperationCanceledException)
+        {
+            throw new TimeoutException($"等待抖音入站事件超时（{timeout.TotalSeconds:0.#}s）。");
+        }
+
+        throw new InvalidOperationException("抖音事件流已结束，等不到事件。");
     }
 
     /// <summary>假的 sidecar 连接：内存双向队列 + 可编程应答。</summary>

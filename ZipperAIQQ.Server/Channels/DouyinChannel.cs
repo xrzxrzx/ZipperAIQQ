@@ -37,6 +37,9 @@ public sealed class DouyinChannel
     /// <summary>平台标识，与 <see cref="ChatRef.Platform"/>、<c>session</c> 前缀一致。</summary>
     public const string PlatformName = "douyin";
 
+    /// <summary>缺 uid 时的占位（与 <c>DouyinProtocol.UnknownUser</c> 同一个口径）。</summary>
+    private const string UnknownUser = "unknown";
+
     /// <summary>等旧接收循环收尾的上限：换连接/停服不能因为一条倔强的连接而挂住。</summary>
     private static readonly TimeSpan ReceiveLoopExitTimeout = TimeSpan.FromSeconds(2);
 
@@ -884,17 +887,9 @@ public sealed class DouyinChannel
             {
                 // 没过驱动闸门（还没握手 / 已因驱动不符被拒）的连接，一律不许投递入站：
                 // 否则"闸门"只挡住了出站，冒名的 sidecar 抢在 hello 之前发一帧就能进模型（审查 N-6）。
-                if (_driver is null)
+                // 运行时开关（S3-F 补）同理：停用时直接丢，不进库、不进模型。
+                if (!IsInboundEventAllowed("入站"))
                 {
-                    _logger.Debug("丢弃未完成握手的连接发来的入站帧（driver 未确认）");
-                    break;
-                }
-
-                // 运行时开关（S3-F 补）：停用时直接丢，不进库、不进模型。
-                // 为什么在通道层：与接收过滤同口径（FR-17.3），且关掉之后连"占存储"都不该发生。
-                if (!_options.Enabled)
-                {
-                    _logger.Debug("抖音接入已停用，丢弃入站帧");
                     break;
                 }
 
@@ -912,6 +907,67 @@ public sealed class DouyinChannel
 
                 // H-5：名单判定上移到路由层；通道一律投递，路由负责留档与"是否处理"。
                 await _inbox.Writer.WriteAsync(message, ct).ConfigureAwait(false);
+                break;
+            }
+
+            case DouyinFrameTypes.CommentNotice:
+            {
+                // 与 inbound 同一道闸门（BUG-07）：没握手 / 接入停用时一律丢 ——
+                // 通知能落地就意味着"别人的话被写进库"，闸门不能只管消息。
+                if (!IsInboundEventAllowed("评论通知"))
+                {
+                    break;
+                }
+
+                var notice = DouyinProtocol.ParseCommentNotice(frame.Data);
+                if (notice is null)
+                {
+                    _logger.Debug("抖音 comment.notice 帧体缺 commentId / itemId，已丢弃");
+                    break;
+                }
+
+                // 关着的时候只留 debug 痕迹：能看出"帧确实到了"，但不占库、不进通知流
+                if (!_options.Comment.NoticeEnabled)
+                {
+                    _logger.Debug(
+                        "抖音收到评论通知但未开启记录（douyin.commentNoticeEnabled）：kind={Kind} 评论={CommentId} 作品={ItemId} 正文={Text}",
+                        notice.Kind,
+                        notice.CommentId,
+                        notice.ItemId,
+                        Truncate(notice.Text, 60));
+                    break;
+                }
+
+                // 一律记一条可读日志：谁、在哪条作品、说了什么（正文截断，不落全文）
+                _logger.Information(
+                    "抖音评论通知：kind={Kind} 作品={ItemId} 评论={CommentId} 来自={Who}（{FromUid}）正文={Text}",
+                    notice.Kind,
+                    notice.ItemId,
+                    notice.CommentId,
+                    notice.FromNickname ?? "-",
+                    notice.FromUid ?? "-",
+                    Truncate(notice.Text, 60));
+
+                // 发布成通知事件（与 QQ 通道同一个入口：写 _inbox，由路由层落库 + 按开关响应）
+                await _inbox.Writer.WriteAsync(CreateCommentNotice(notice), ct).ConfigureAwait(false);
+
+                // 是否把 @ 当成一条入站消息投给 Agent：**两道关都要开**（见 DouyinCommentOptions 的注释）
+                if (!_options.Comment.NoticeAutoReplyEnabled)
+                {
+                    break;
+                }
+
+                if (!_options.Comment.WriteEnabled)
+                {
+                    // 说清"为什么没回"：只开投递不开写，用户看到的会是"有记录但不回"，得能在日志里找到原因
+                    _logger.Warning(
+                        "抖音评论通知不自动回：已开 douyin.commentNoticeAutoReplyEnabled，但 douyin.commentWriteEnabled 关着（写闸门未开）；评论={CommentId} 作品={ItemId}",
+                        notice.CommentId,
+                        notice.ItemId);
+                    break;
+                }
+
+                await _inbox.Writer.WriteAsync(CreateCommentMentionMessage(notice), ct).ConfigureAwait(false);
                 break;
             }
 
@@ -1449,6 +1505,140 @@ public sealed class DouyinChannel
     }
 
     // ─────────────────────────── 内部工具 ───────────────────────────
+
+    // ─────────────────────────── 评论通知（BUG-07） ───────────────────────────
+
+    /// <summary>
+    /// 入站类帧的共用闸门（握手未确认 / 接入停用 ⇒ 丢弃）。
+    /// </summary>
+    /// <param name="label">日志里怎么叫这类帧（「入站」/「评论通知」）。</param>
+    /// <remarks>
+    /// 抽出来是因为 BUG-07 又加了一条入站路径：闸门抄两遍，迟早只改一边 ——
+    /// 而漏掉的这一边意味着"冒名的 sidecar 抢在 hello 之前发一帧就能进模型"（审查 N-6）。
+    /// </remarks>
+    private bool IsInboundEventAllowed(string label)
+    {
+        if (_driver is null)
+        {
+            _logger.Debug("丢弃未完成握手的连接发来的{Label}帧（driver 未确认）", label);
+            return false;
+        }
+
+        if (!_options.Enabled)
+        {
+            _logger.Debug("抖音接入已停用，丢弃{Label}帧", label);
+            return false;
+        }
+
+        return true;
+    }
+
+    /// <summary>
+    /// 评论通知 → 平台无关的通知事件（发到既有通知通道）。
+    /// </summary>
+    /// <remarks>
+    /// <para>
+    /// 会话用「评论者 ↔ 我的私聊」，因为 <see cref="ChatRef"/> 没有"评论区"这种类型：
+    /// 通知的落库 / 开关 / 前端展示都按会话走，挂在私聊上至少能说清"是谁"。
+    /// </para>
+    /// <para>
+    /// <see cref="IncomingNotice.Extra"/> 里带 <c>itemId</c> / <c>commentId</c>：
+    /// 这两个 id 是唯一能回到那条评论的抓手，丢掉它们通知就只是个"有人提到了你"的哑提示。
+    /// </para>
+    /// </remarks>
+    private IncomingNotice CreateCommentNotice(DouyinCommentNotice notice)
+    {
+        var actor = new SenderInfo
+        {
+            UserId = notice.FromUid ?? UnknownUser,
+            Nickname = notice.FromNickname,
+            // 评论区来的人不一定是好友：**不猜**（埋点用 IsFriend 的地方会看到 false）
+            IsFriend = false,
+        };
+
+        return new IncomingNotice
+        {
+            Chat = new ChatRef
+            {
+                Platform = PlatformName,
+                Type = ChatType.Private,
+                Id = notice.FromUid ?? UnknownUser,
+            },
+            // 平台没给通知时间（帧里只有 content 与 id）：如实取当前时间，别假装是平台时间戳
+            OccurredAt = DateTimeOffset.UtcNow,
+            EventId = $"comment-notice:{notice.CommentId}",
+            Type = NoticeType.DouyinCommentMention,
+            RawType = DouyinFrameTypes.CommentNotice,
+            Actor = actor,
+            RelatedMessageId = notice.CommentId,
+            Extra = new Dictionary<string, string>(StringComparer.Ordinal)
+            {
+                ["kind"] = notice.Kind,
+                ["itemId"] = notice.ItemId,
+                ["commentId"] = notice.CommentId,
+                ["text"] = notice.Text,
+                ["noticeId"] = notice.NoticeId ?? string.Empty,
+            },
+        };
+    }
+
+    /// <summary>
+    /// 评论通知 → 一条「入站消息」（投给 Agent，让它用 <c>douyin_comment_reply</c> 去回）。
+    /// </summary>
+    /// <remarks>
+    /// <para>
+    /// 为什么走消息而不是自己发：模型需要 <c>itemId</c> 才能调工具，而工具的参数只能从上下文拿。
+    /// 把 id 写进正文是唯一不需要动 <see cref="IncomingMessage"/> 契约的办法
+    /// （与 sidecar 的 <c>[视频 id=…]</c> 同一思路）。
+    /// </para>
+    /// <para>
+    /// <see cref="InboundEvent.EventId"/> 用评论 id 派生：同一条评论重复到达时靠 Messages 的唯一索引兜住，
+    /// 不会让模型对同一条评论回两次。
+    /// </para>
+    /// </remarks>
+    private IncomingMessage CreateCommentMentionMessage(DouyinCommentNotice notice)
+    {
+        var action = notice.Kind switch
+        {
+            "at" => "在评论里 @ 了你",
+            "comment" => "评论了你",
+            _ => "在评论区提到了你",
+        };
+
+        var text =
+            $"[抖音评论] 有人{action}（作品 id={notice.ItemId}，评论 id={notice.CommentId}，"
+            + $"来自 {notice.FromNickname ?? "某人"}（{notice.FromUid ?? UnknownUser}））：{notice.Text}";
+
+        return new IncomingMessage
+        {
+            Chat = new ChatRef
+            {
+                Platform = PlatformName,
+                Type = ChatType.Private,
+                Id = notice.FromUid ?? UnknownUser,
+            },
+            OccurredAt = DateTimeOffset.UtcNow,
+            EventId = $"comment-notice:{notice.CommentId}",
+            Sender = new SenderInfo
+            {
+                UserId = notice.FromUid ?? UnknownUser,
+                Nickname = notice.FromNickname,
+                IsFriend = false,
+            },
+            Segments = [new TextSegment(text)],
+        };
+    }
+
+    /// <summary>日志用截断（正文不进日志全文：那是别人写的话）。</summary>
+    private static string Truncate(string? text, int max)
+    {
+        if (string.IsNullOrEmpty(text))
+        {
+            return string.Empty;
+        }
+
+        return text.Length <= max ? text : text[..max] + "…";
+    }
 
     // ─────────────────────────── 段落降级 ───────────────────────────
 

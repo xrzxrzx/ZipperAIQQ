@@ -95,6 +95,82 @@ public sealed class DouyinProtocolTests
     private static IncomingMessage? Inbound(object data) =>
         DouyinProtocol.ParseInbound(JsonSerializer.SerializeToNode(data)!.AsObject(), "douyin");
 
+    // ─────────────────────────── 评论通知（BUG-07） ───────────────────────────
+
+    /// <summary>正常帧：两个 id 都要在，kind / 正文原样带出来（正文的标签在 sidecar 侧已剥）。</summary>
+    [Fact]
+    public void Comment_notice_keeps_ids_kind_and_text()
+    {
+        var notice = ParseCommentNotice(new
+        {
+            kind = "at",
+            commentId = "7300000000000000001",
+            itemId = "7400000000000000001",
+            fromUid = "1234567890123456",
+            fromNickname = "小红",
+            text = "提到了你：@机器人 测试",
+            noticeId = "7500000000000000001",
+        });
+
+        Assert.NotNull(notice);
+        Assert.Equal("7300000000000000001", notice.CommentId);
+        Assert.Equal("7400000000000000001", notice.ItemId);
+        Assert.Equal("at", notice.Kind);
+        Assert.Equal("提到了你：@机器人 测试", notice.Text);
+        Assert.Equal("1234567890123456", notice.FromUid);
+        Assert.Equal("小红", notice.FromNickname);
+        Assert.Equal("7500000000000000001", notice.NoticeId);
+    }
+
+    [Fact]
+    public void Comment_notice_without_kind_defaults_to_other()
+    {
+        // 不认识的 notice_type 在 sidecar 侧就是 "other"；帧里缺 kind 时同样按 other 留档
+        var notice = ParseCommentNotice(new { commentId = "c-1", itemId = "i-1" });
+
+        Assert.NotNull(notice);
+        Assert.Equal("other", notice.Kind);
+        // 正文允许为空：空评论确实存在（只有 @ 没有字）
+        Assert.Equal(string.Empty, notice.Text);
+    }
+
+    /// <summary>缺任一 id 就是不可用：回不了那一条、也读不了那条作品。</summary>
+    [Theory]
+    [InlineData(null, "i-1")]
+    [InlineData("c-1", null)]
+    public void Comment_notice_without_ids_is_null(string? commentId, string? itemId)
+    {
+        var data = new JsonObject
+        {
+            ["kind"] = "at",
+            ["text"] = "提到了你",
+        };
+
+        if (commentId is not null)
+        {
+            data["commentId"] = commentId;
+        }
+
+        if (itemId is not null)
+        {
+            data["itemId"] = itemId;
+        }
+
+        Assert.Null(DouyinProtocol.ParseCommentNotice(data));
+    }
+
+    [Fact]
+    public void Comment_notice_malformed_data_is_null()
+    {
+        Assert.Null(DouyinProtocol.ParseCommentNotice(null));
+
+        // 空白 id 等同于缺字段（`GetNonEmpty` 的口径）：不能拿一串空格当评论 id 去定位
+        Assert.Null(DouyinProtocol.ParseCommentNotice(new JsonObject { ["commentId"] = "   ", ["itemId"] = "i-1" }));
+    }
+
+    private static DouyinCommentNotice? ParseCommentNotice(object data) =>
+        DouyinProtocol.ParseCommentNotice(JsonSerializer.SerializeToNode(data)!.AsObject());
+
     private static JsonObject Outbound(params MessageSegment[] segments)
     {
         var json = DouyinProtocol.BuildOutbound("douyin:p123", segments, replyTo: null, requestId: "r1");

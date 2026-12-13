@@ -77,6 +77,9 @@ public sealed class GetBehaviorAction : IApiAction
         NoticeType.DouyinGroupRequest,
         NoticeType.DouyinMemberChanged,
         NoticeType.DouyinSessionSynced,
+
+        // BUG-07：评论区 @ 了我 / 评论了我（`comment.notice`，RawType 已落地）
+        NoticeType.DouyinCommentMention,
     ];
 
     /// <summary>「常用」的 6 类（界面上单独一组）。</summary>
@@ -225,6 +228,7 @@ public sealed class GetBehaviorAction : IApiAction
         NoticeType.DouyinGroupRequest => "入群申请",
         NoticeType.DouyinMemberChanged => "成员变化",
         NoticeType.DouyinSessionSynced => "会话同步",
+        NoticeType.DouyinCommentMention => "评论@我",
 
         _ => type.ToString(),
     };
