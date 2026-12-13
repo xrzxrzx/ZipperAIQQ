@@ -38,6 +38,21 @@ public sealed class SteeringChatClient(IChatClient inner) : DelegatingChatClient
         }
     }
 
+    /// <summary>
+    /// 取走本轮插话并追加成一条 user 消息。
+    /// </summary>
+    /// <remarks>
+    /// <para>
+    /// <c>Drain()</c> 会把文本记进 <see cref="SteerQueue"/> 的 in-flight（语义见那边的类型注释），
+    /// 所以这里**不需要**再存一份状态：本类只负责「注进模型消息」。
+    /// </para>
+    /// <para>
+    /// ⚠️ <b>注入 ≠ 生效</b>：这次调用之后模型可能什么都没发出去（空输出 / 工具失败 / 超时）。
+    /// 生效的判据是「之后有没有一条消息真的发出去了」，由上层（<c>ChatAgent</c>）在发送成功时
+    /// 调 <see cref="SteerQueue.Commit"/> 确认；没确认的那些会被
+    /// <see cref="SteerQueue.RollbackInFlight"/> 退回，交给下一轮真正回复（BUG-06）。
+    /// </para>
+    /// </remarks>
     private static List<ChatMessage> Inject(IEnumerable<ChatMessage> messages)
     {
         var list = messages as List<ChatMessage> ?? messages.ToList();

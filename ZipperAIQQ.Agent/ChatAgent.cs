@@ -215,17 +215,56 @@ public sealed class ChatAgent : IChatAgent
 
         await _lock.WaitAsync(ct).ConfigureAwait(false);
         var turn = Stopwatch.StartNew();
+
+        // BUG-06：本轮绑定会话的引导队列。它是「插话有没有落地」的唯一记账处：
+        // 发送成功 → Commit（生效）；轮末（含异常 / 超时提前返回）→ 把没落地的退回队列。
+        var steerQueue = _steerQueues?.Invoke(SessionId);
+
         try
         {
-            return await RunCoreAsync(request, ct).ConfigureAwait(false);
+            return await RunCoreAsync(request, steerQueue, ct).ConfigureAwait(false);
         }
         finally
         {
+            // 放在释放锁之前：让退回的插话在下一轮开始前就已经在队列里
+            RollbackUnusedSteer(steerQueue);
             turn.Stop();
             _lock.Release();
             await RecordTurnAsync(turn.Elapsed).ConfigureAwait(false);
             TriggerCompressionInBackground();
         }
+    }
+
+    /// <summary>
+    /// 轮末兜底（BUG-06）：把「注入进去了、却一条消息都没发出去」的插话退回队列。
+    /// </summary>
+    /// <remarks>
+    /// <para>
+    /// 退回而**不是**在这里代发：一条插话变成两条回复就是重复，用户会看到同一句话两遍。
+    /// 退回队列后由轮次协调器（<c>TurnCoordinator</c>）收轮时并进 pending，
+    /// 下一轮作为一条正常消息被真正回复 —— 这才是用户能看见的「插话有反应」。
+    /// </para>
+    /// <para>
+    /// <see cref="SteerQueue.RollbackInFlight"/> 幂等：同一条插话只退一次，重复调返回空。
+    /// 没绑定队列（测试 / 旧调用点）时整个方法是空操作。
+    /// </para>
+    /// </remarks>
+    private void RollbackUnusedSteer(SteerQueue? steerQueue)
+    {
+        if (steerQueue is null)
+        {
+            return;
+        }
+
+        var unused = steerQueue.RollbackInFlight();
+        if (unused.Count == 0)
+        {
+            return;
+        }
+
+        _logger.Information(
+            "会话 {SessionId} 有 {Count} 条插话注入后没发出任何消息，已退回队列等下一轮回复",
+            SessionId, unused.Count);
     }
 
     /// <summary>
@@ -304,10 +343,11 @@ public sealed class ChatAgent : IChatAgent
         }, CancellationToken.None);
     }
 
-    private async Task<AgentRunResult> RunCoreAsync(AgentRunRequest request, CancellationToken ct)
+    private async Task<AgentRunResult> RunCoreAsync(
+        AgentRunRequest request, SteerQueue? steerQueue, CancellationToken ct)
     {
         // K-3：本轮从引导队列取「运行中插进来的消息」
-        using var steerScope = SteerContext.Bind(_steerQueues?.Invoke(SessionId));
+        using var steerScope = SteerContext.Bind(steerQueue);
 
         using var activity = AgentTelemetry.Source.StartActivity("agent.run");
         activity?.SetTag("session.id", SessionId);
@@ -571,7 +611,17 @@ public sealed class ChatAgent : IChatAgent
             ct => _sendThrottle.WaitAsync(_options.MinSendIntervalMs, ct),
             _faces,
             _metrics,
-            n => sent += n,
+            n =>
+            {
+                sent += n;
+
+                // BUG-06：工具路径的生效判据 —— 注入发生在模型调用**开头**，
+                // 之后任何一次成功发送都说明模型看见并回应了那条插话。
+                if (n > 0)
+                {
+                    steerQueue?.Commit();
+                }
+            },
             kind => _lastSendFailure = kind,
             lengthBudget,
             lengthBudget is null
@@ -716,6 +766,9 @@ public sealed class ChatAgent : IChatAgent
                 if (await TrySendAsync(request.Chat, segments, ct).ConfigureAwait(false))
                 {
                     sent++;
+
+                    // BUG-06：代发路径同样算落地 —— 这条代发文本是在注入之后生成的
+                    steerQueue?.Commit();
                 }
             }
 
