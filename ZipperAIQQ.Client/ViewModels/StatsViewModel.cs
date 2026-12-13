@@ -23,6 +23,26 @@ public sealed partial class StatsViewModel : ObservableObject
     /// <summary>正在同步下拉选项时，不要把 SelectedSession 的变化当成用户操作。</summary>
     private bool _applying;
 
+    /// <summary>
+    /// 保存成功后状态行保留「已保存并生效」的时长：这段时间内心跳不许拿用量口径把它顶掉（BUG-08）。
+    /// </summary>
+    private static readonly TimeSpan QuotaSavedFeedbackWindow = TimeSpan.FromSeconds(10);
+
+    /// <summary>
+    /// 正在把服务端快照写回额度可编辑字段。此时属性的变化来自我们自己，
+    /// 不能记成用户编辑——否则「拉一次配置」自己把自己标脏，心跳再也拉不动配置（BUG-08）。
+    /// </summary>
+    private bool _applyingQuotaConfig;
+
+    /// <summary>
+    /// 用户改过额度配置但还没保存：心跳只更新用量数字，
+    /// 绝不覆盖 4 个可编辑字段与状态行，否则用户拨开的开关会在 ≤500ms 内被弹回去（BUG-08）。
+    /// </summary>
+    private bool _quotaDirty;
+
+    /// <summary>最近一次保存成功的时刻（UTC）；配合 <see cref="QuotaSavedFeedbackWindow"/> 护住状态行。</summary>
+    private DateTimeOffset? _quotaSavedAt;
+
     public StatsViewModel(ServerApiClient api)
     {
         ArgumentNullException.ThrowIfNull(api);
@@ -139,6 +159,16 @@ public sealed partial class StatsViewModel : ObservableObject
     /// <summary>是否已经拉过一次（心跳靠它判断要不要后台刷新）。</summary>
     public bool Loaded => Stats is not null;
 
+    // ── 额度可编辑字段：用户编辑 → 标脏（BUG-08）──
+
+    partial void OnQuotaEnabledChanged(bool value) => MarkQuotaDirty();
+
+    partial void OnQuotaWindowChanged(string value) => MarkQuotaDirty();
+
+    partial void OnQuotaLimitTextChanged(string value) => MarkQuotaDirty();
+
+    partial void OnQuotaWarnTextChanged(string value) => MarkQuotaDirty();
+
     /// <summary>用户切换会话 → 重新拉一次（选项同步期间不触发）。</summary>
     partial void OnSelectedSessionChanged(string value)
     {
@@ -148,6 +178,17 @@ public sealed partial class StatsViewModel : ObservableObject
         }
 
         _ = LoadAsync();
+    }
+
+    /// <summary>我们自己回填配置时不算用户编辑。</summary>
+    private void MarkQuotaDirty()
+    {
+        if (_applyingQuotaConfig)
+        {
+            return;
+        }
+
+        _quotaDirty = true;
     }
 
     [RelayCommand]
@@ -167,7 +208,7 @@ public sealed partial class StatsViewModel : ObservableObject
 
             Apply(stats);
             await LoadAlertsAsync().ConfigureAwait(true);
-            await LoadQuotaAsync().ConfigureAwait(true);
+            await LoadQuotaConfigAsync().ConfigureAwait(true);
             await LoadExecutionsAsync().ConfigureAwait(true);
             await LoadToolUsageAsync().ConfigureAwait(true);
             StatusLine = SelectedSession == AllSessionsLabel
@@ -198,7 +239,7 @@ public sealed partial class StatsViewModel : ObservableObject
             {
                 Apply(stats);
                 await LoadAlertsAsync().ConfigureAwait(true);
-                await LoadQuotaAsync().ConfigureAwait(true);
+                await LoadQuotaUsageAsync().ConfigureAwait(true);
                 await LoadExecutionsAsync().ConfigureAwait(true);
                 await LoadToolUsageAsync().ConfigureAwait(true);
             }
@@ -234,8 +275,12 @@ public sealed partial class StatsViewModel : ObservableObject
         }
     }
 
-    /// <summary>拉额度看板（失败只影响这张卡）。</summary>
-    private async Task LoadQuotaAsync()
+    /// <summary>
+    /// 拉额度**配置 + 用量**并整体回填可编辑字段。
+    /// 只在「首次进页」与「保存成功之后」调用——心跳走 <see cref="LoadQuotaUsageAsync"/>，
+    /// 否则用户正在拨的开关会被服务端旧值顶回去（BUG-08）。
+    /// </summary>
+    private async Task LoadQuotaConfigAsync()
     {
         try
         {
@@ -246,36 +291,103 @@ public sealed partial class StatsViewModel : ObservableObject
                 return;
             }
 
-            QuotaEnabled = quota.Enabled;
-            QuotaWindow = quota.Window;
-            QuotaLimitText = quota.LimitCny.ToString("0.##");
-            QuotaWarnText = quota.WarnRatio.ToString("0.##");
+            ApplyQuotaConfig(quota);
+            _quotaDirty = false;   // 字段已与服务端对齐，没有待保存的编辑了
+            ApplyQuotaUsage(quota);
 
-            QuotaSpentText = quota.HasData
-                ? $"¥{quota.SpentCny:F2} / ¥{quota.LimitCny:F2}"
-                : $"无数据（上限 ¥{quota.LimitCny:F2}）";
-
-            QuotaRemainingText = quota.RemainingCny is { } remaining
-                ? $"¥{remaining:F2}"
-                : "—";
-
-            QuotaProgressPercent = quota.LimitCny <= 0
-                ? 0
-                : Math.Clamp((double)(quota.SpentCny / quota.LimitCny) * 100, 0, 100);
-
-            var source = quota.Source switch
+            // 保存成功后的 10 秒内状态行继续说「已保存并生效」，别被用量口径抢走
+            if (!IsQuotaSavedFeedbackActive())
             {
-                "balance" => "余额差",
-                "estimate" => "token 估算",
-                _ => "无数据",
-            };
-            QuotaStatusLine = $"{quota.Window} 窗口 · 口径：{source}";
+                ApplyQuotaStatusLine(quota);
+            }
         }
         catch (Exception ex)
         {
             QuotaStatusLine = $"额度读取失败：{ex.Message}";
         }
     }
+
+    /// <summary>
+    /// 心跳路径：只刷新用量数字，**绝不**覆盖 4 个可编辑字段（BUG-08）。
+    /// 用户有未保存编辑、或刚保存成功时，连状态行也不动。
+    /// </summary>
+    private async Task LoadQuotaUsageAsync()
+    {
+        try
+        {
+            var quota = await _api.CallAsync<QuotaDto>("getQuota", null).ConfigureAwait(true);
+            if (quota is null)
+            {
+                return;   // 心跳不打扰：读取失败就别在卡上加噪声
+            }
+
+            ApplyQuotaUsage(quota);
+
+            if (!_quotaDirty && !IsQuotaSavedFeedbackActive())
+            {
+                ApplyQuotaStatusLine(quota);
+            }
+        }
+        catch (Exception ex)
+        {
+            System.Diagnostics.Debug.WriteLine($"读取额度用量失败：{ex}");
+
+            // 编辑中 / 刚保存时不改文案，免得把用户正在看的信息顶掉
+            if (!_quotaDirty && !IsQuotaSavedFeedbackActive())
+            {
+                QuotaStatusLine = $"额度读取失败：{ex.Message}";
+            }
+        }
+    }
+
+    /// <summary>把服务端配置写回 4 个可编辑字段；期间的变化不算用户编辑。</summary>
+    private void ApplyQuotaConfig(QuotaDto quota)
+    {
+        _applyingQuotaConfig = true;
+        try
+        {
+            QuotaEnabled = quota.Enabled;
+            QuotaWindow = quota.Window;
+            QuotaLimitText = quota.LimitCny.ToString("0.##");
+            QuotaWarnText = quota.WarnRatio.ToString("0.##");
+        }
+        finally
+        {
+            _applyingQuotaConfig = false;
+        }
+    }
+
+    /// <summary>只写用量类字段（已用 / 余额 / 进度），与配置字段完全分开。</summary>
+    private void ApplyQuotaUsage(QuotaDto quota)
+    {
+        QuotaSpentText = quota.HasData
+            ? $"¥{quota.SpentCny:F2} / ¥{quota.LimitCny:F2}"
+            : $"无数据（上限 ¥{quota.LimitCny:F2}）";
+
+        QuotaRemainingText = quota.RemainingCny is { } remaining
+            ? $"¥{remaining:F2}"
+            : "—";
+
+        QuotaProgressPercent = quota.LimitCny <= 0
+            ? 0
+            : Math.Clamp((double)(quota.SpentCny / quota.LimitCny) * 100, 0, 100);
+    }
+
+    /// <summary>用量口径状态行（原文保持不变）。</summary>
+    private void ApplyQuotaStatusLine(QuotaDto quota)
+    {
+        var source = quota.Source switch
+        {
+            "balance" => "余额差",
+            "estimate" => "token 估算",
+            _ => "无数据",
+        };
+        QuotaStatusLine = $"{quota.Window} 窗口 · 口径：{source}";
+    }
+
+    /// <summary>是否还在「刚保存成功」的反馈窗口内。</summary>
+    private bool IsQuotaSavedFeedbackActive() =>
+        _quotaSavedAt is { } savedAt && DateTimeOffset.UtcNow - savedAt < QuotaSavedFeedbackWindow;
 
     /// <summary>保存额度配置（服务端热更新，不用重启）。</summary>
     [RelayCommand]
@@ -309,8 +421,11 @@ public sealed partial class StatsViewModel : ObservableObject
                 return;
             }
 
+            // 先记下保存时刻与文案，再回读配置：回读期间的心跳不许把这句话顶掉
+            _quotaSavedAt = DateTimeOffset.UtcNow;
+            _quotaDirty = false;
             QuotaStatusLine = $"已保存并生效：{saved.Window} 窗口 / ¥{saved.LimitCny:F2} / 预警 {saved.WarnRatio:P0}";
-            await LoadQuotaAsync().ConfigureAwait(true);
+            await LoadQuotaConfigAsync().ConfigureAwait(true);
         }
         catch (Exception ex)
         {
@@ -458,4 +573,3 @@ public sealed partial class StatsViewModel : ObservableObject
         }
     }
 }
-
