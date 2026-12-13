@@ -19,8 +19,12 @@ public sealed partial class EndpointsPage : Page
         Vm = App.Services.GetRequiredService<EndpointsViewModel>();
         InitializeComponent();
 
-        // 页面与 VM 都是单例生命周期，这里不需要退订
+        // VM 是单例，**页面不是**：Frame 导航每次都会 new 一个 Page。
+        // 不退订的话，每进一次「模型配置」就多挂一个指向旧页面的处理器
+        // （旧页面既回收不掉，事件触发时还会往已卸载的 PasswordBox 里写明文）——
+        // Copilot 在 PR #19 上点的就是这个。所以 Unloaded 必须退订。
         Vm.PropertyChanged += OnVmPropertyChanged;
+        Unloaded += (_, _) => Vm.PropertyChanged -= OnVmPropertyChanged;
 
         _ = Vm.LoadCommand.ExecuteAsync(null);
     }
