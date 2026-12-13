@@ -330,6 +330,14 @@ export interface NormalizedInbound {
   /** 视频 / 表情 / 文件等降级占位（与既有 sidecar 同口径，AI 至少知道"发了个视频"）。 */
   placeholders: string[];
   imageUrls: string[];
+  /**
+   * 语音地址（BUG-03）。
+   *
+   * 为什么必须递出去：以前 audio 分支只 push 一句 `[语音]`，服务端拿不到任何地址，
+   * 于是模型永远只看到两个字 `[语音]`、什么内容都读不到。
+   * 取不到地址时**仍然退回 `[语音]` 占位**（不静默丢事件）。
+   */
+  audioUrls: string[];
   mentions: { uid: string; name?: string }[];
   replyTo?: string;
   occurredAtMs: number;
@@ -391,6 +399,7 @@ export function normalizePrivateMessage(
   const content = parseContentJson(body.content);
   const placeholders: string[] = [];
   const imageUrls: string[] = [];
+  const audioUrls: string[] = [];
   const mentions: { uid: string; name?: string }[] = [];
   let text: string | undefined;
   let sharedItemId: string | undefined;
@@ -407,7 +416,7 @@ export function normalizePrivateMessage(
 
     case MESSAGE_TYPE.image:
     case MESSAGE_TYPE.legacyImage: {
-      const urls = collectImageUrls(content);
+      const urls = collectMediaUrls(content);
       if (urls.length > 0) {
         imageUrls.push(...urls);
       } else {
@@ -447,7 +456,17 @@ export function normalizePrivateMessage(
 
     case MESSAGE_TYPE.audio:
     case MESSAGE_TYPE.legacyAudio: {
-      placeholders.push("[语音]");
+      // BUG-03：语音既不走 CDN 直链下载也不在 sidecar 侧转码 —— 这里只负责**把地址递到服务端**，
+      // 转写由服务端通道层做（FR-1.5：上层只读 RecordSegment.Text）。
+      const urls = collectMediaUrls(content);
+      if (urls.length > 0) {
+        audioUrls.push(...urls);
+      } else {
+        // 取不到地址时形状同样是未知的：只打**键名 + 类型 + 数组长度**（真实 URL 带签名参数，
+        // 仓库 CI 有真实账号守卫），这条 warn 就是下次真机抓包时的定形依据。
+        warn(`语音消息无法提取 url：type=${messageType} ${describeContentShape(content)}`);
+        placeholders.push("[语音]");
+      }
       break;
     }
 
@@ -489,6 +508,7 @@ export function normalizePrivateMessage(
     text,
     placeholders,
     imageUrls,
+    audioUrls,
     mentions,
     replyTo: body.referenceInfo?.referencedMessageId || undefined,
     occurredAtMs,
@@ -516,6 +536,11 @@ export function toInboundFrame(event: NormalizedInbound): Frame {
 
   for (const url of event.imageUrls) {
     segments.push({ type: "image", url });
+  }
+
+  // 语音与图片同一种走法：地址进段，转写交给服务端通道层（BUG-03）
+  for (const url of event.audioUrls) {
+    segments.push({ type: "audio", url });
   }
 
   for (const mention of event.mentions) {
@@ -802,8 +827,15 @@ function parseContentJson(raw: string | undefined): Record<string, unknown> {
   }
 }
 
-/** 图片 URL：`content.url.url_list` / `content.url_list` / `content.url.uri` 都试一遍。 */
-function collectImageUrls(content: Record<string, unknown>): string[] {
+/**
+ * 媒体 URL（图片 / 语音共用）：`content.url.url_list` / `content.url_list` /
+ * `content.url.uri` / `content.url` 四种形状都试一遍。
+ *
+ * 为什么合成一个：BUG-03 的修法就是"语音照图片那样把地址递出去"，
+ * 复制一份一模一样的提取逻辑等于给以后留一个"只改了一边"的坑。
+ * 抖音语音的真实 content 形状同样没有抓包样本，所以两边共用同一套形状猜测。
+ */
+function collectMediaUrls(content: Record<string, unknown>): string[] {
   const urls: string[] = [];
 
   const pushList = (value: unknown): void => {

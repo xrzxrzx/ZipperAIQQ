@@ -1,3 +1,4 @@
+using System.Text.Json;
 using System.Text.Json.Nodes;
 using ZipperAIQQ.Channel.Models;
 using ZipperAIQQ.Server.Channels;
@@ -5,7 +6,7 @@ using ZipperAIQQ.Server.Channels;
 namespace ZipperAIQQ.Tests.Channels;
 
 /// <summary>
-/// 抖音出站帧：图片段的两种来源（URL / 服务器内联 base64）。
+/// 抖音协议层：出站帧（图片段的两种来源）与入站语音段（BUG-03）。
 /// </summary>
 /// <remarks>
 /// 服务器自己生成的图（<c>/status</c>、<c>/help</c>）没有 URL，字节放在
@@ -14,6 +15,86 @@ namespace ZipperAIQQ.Tests.Channels;
 /// </remarks>
 public sealed class DouyinProtocolTests
 {
+    // ─────────────────────────── 入站语音（BUG-03） ───────────────────────────
+
+    /// <summary>原生形状：<c>content.kind</c> 是 audio / record / voice 且带地址。</summary>
+    [Theory]
+    [InlineData("audio")]
+    [InlineData("record")]
+    [InlineData("voice")]
+    public void Native_voice_with_url_becomes_record_segment(string kind)
+    {
+        var message = Inbound(new
+        {
+            type = "message.private",
+            threadId = "10086",
+            serverMessageId = "m-voice",
+            content = new { kind, url = "https://v3-web.douyinvod.com/v.m4a" },
+        });
+
+        Assert.NotNull(message);
+        var record = Assert.IsType<RecordSegment>(Assert.Single(message.Segments));
+        Assert.Equal("https://v3-web.douyinvod.com/v.m4a", record.Url);
+        // 转写不在协议层做（FR-1.5）：这里只把地址递上来
+        Assert.Null(record.Text);
+        Assert.Null(record.Transcriber);
+        // 抖音没有 OneBot 那种 record.file：不许伪造
+        Assert.Null(record.FileId);
+        Assert.False(record.TranscriptionFailed);
+    }
+
+    [Fact]
+    public void Native_voice_without_url_keeps_placeholder()
+    {
+        var message = Inbound(new
+        {
+            type = "message.private",
+            threadId = "10086",
+            content = new { kind = "audio" },
+        });
+
+        Assert.NotNull(message);
+        Assert.Equal("[语音]", Assert.IsType<TextSegment>(Assert.Single(message.Segments)).Text);
+    }
+
+    [Fact]
+    public void Translated_voice_segment_becomes_record_segment()
+    {
+        // sidecar 侧现在把语音地址翻成 `{type:"audio", url}`（与 image 段同一种走法）
+        var message = Inbound(new
+        {
+            type = "message.private",
+            threadId = "10086",
+            serverMessageId = "m-voice",
+            segments = new object[]
+            {
+                new { type = "audio", url = "https://v3-web.douyinvod.com/v.m4a" },
+            },
+        });
+
+        Assert.NotNull(message);
+        var record = Assert.IsType<RecordSegment>(Assert.Single(message.Segments));
+        Assert.Equal("https://v3-web.douyinvod.com/v.m4a", record.Url);
+        Assert.Null(record.Text);
+    }
+
+    [Fact]
+    public void Translated_voice_segment_without_url_keeps_placeholder()
+    {
+        var message = Inbound(new
+        {
+            type = "message.private",
+            threadId = "10086",
+            segments = new object[] { new { type = "audio" } },
+        });
+
+        Assert.NotNull(message);
+        Assert.Equal("[语音]", Assert.IsType<TextSegment>(Assert.Single(message.Segments)).Text);
+    }
+
+    private static IncomingMessage? Inbound(object data) =>
+        DouyinProtocol.ParseInbound(JsonSerializer.SerializeToNode(data)!.AsObject(), "douyin");
+
     private static JsonObject Outbound(params MessageSegment[] segments)
     {
         var json = DouyinProtocol.BuildOutbound("douyin:p123", segments, replyTo: null, requestId: "r1");

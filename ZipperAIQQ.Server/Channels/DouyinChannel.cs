@@ -3,6 +3,7 @@ using System.Runtime.CompilerServices;
 using System.Threading.Channels;
 using Serilog;
 using ZipperAIQQ.Channel;
+using ZipperAIQQ.Channel.Audio;
 using ZipperAIQQ.Channel.Failures;
 using ZipperAIQQ.Channel.Reliability;
 using ZipperAIQQ.Channel.Filtering;
@@ -50,11 +51,39 @@ public sealed class DouyinChannel
     private const int MediaGraceMs = 15_000;
 
     /// <summary>
+    /// 单条语音转写的**墙上时间上限**（毫秒）。
+    /// </summary>
+    /// <remarks>
+    /// <para>
+    /// 为什么通道层还要设一道上限：接收循环对同一条连接是**串行**的，
+    /// 一次等不回来的转写会把这条连接上后续所有入站消息一起堵住 ——
+    /// 而 ASR 客户端内部的 HTTP 超时取的是 <c>AiOptions.TimeoutSeconds</c>（默认 120 秒），
+    /// 那个数字是给大文件上传用的，不是给"一条语音"用的。
+    /// </para>
+    /// <para>
+    /// 取 8 秒与 <c>SpeechOptions.TimeoutMs</c> 的默认值一致（成功路径是秒级的）；
+    /// 这里**不做重试、不做更长的等待** —— 超时就如实标 <c>TranscriptionFailed</c>。
+    /// </para>
+    /// </remarks>
+    private const int SpeechTimeoutMs = 8_000;
+
+    /// <summary>转写来源标注（写进 <see cref="RecordSegment.Transcriber"/>，便于排查"这段字是谁转的"）。</summary>
+    private const string SpeechTranscriberLabel = "deepseek-asr";
+
+    /// <summary>
     /// 运行参数。**可热替换**（客户端在「第三方平台接入」页改白名单 / 超时后立即生效）。
     /// </summary>
     private volatile DouyinOptions _options;
     private readonly IChatFilter _filter;
     private readonly ILogger _logger;
+
+    /// <summary>
+    /// 语音转写（FR-1.5）。<c>null</c> = 没接线，语音段原样投递（<c>Text</c> 留 <c>null</c>）。
+    /// </summary>
+    /// <remarks>
+    /// 可选依赖：既有单测与调用点没有转写器也能构造（行为与加这个参数之前完全一致）。
+    /// </remarks>
+    private readonly ISpeechTranscriber? _speech;
 
     /// <summary>
     /// 入站事件缓冲（单读者 = <c>MessageRouter</c> 那一个循环）。
@@ -126,12 +155,20 @@ public sealed class DouyinChannel
     /// 会话过滤（与 QQ 同一套，按 <c>ChatRef.Platform</c> 取 <c>access.douyin.whitelist/blacklist</c>）。
     /// </param>
     /// <param name="logger">日志。</param>
+    /// <param name="speech">
+    /// 语音转写器（可选）。抖音侧只有音频 URL，转写由它把 URL 变成文字；
+    /// 不注入 / 不可用（没 key、熔断中）时语音段保留 <c>Text = null</c>。
+    /// </param>
     /// <remarks>
     /// 2026-10-28：**删掉抖音私有的 <c>allowedSessions</c>**，改用与 QQ 完全一致的
     /// <see cref="IChatFilter"/>（配置入口在「人员与名单」）。同一个概念两处配置必然漂移 ——
     /// 用户实测就问到了"这个不是能在人员与名单里配吗"。
     /// </remarks>
-    public DouyinChannel(DouyinOptions options, IChatFilter filter, ILogger logger)
+    public DouyinChannel(
+        DouyinOptions options,
+        IChatFilter filter,
+        ILogger logger,
+        ISpeechTranscriber? speech = null)
     {
         ArgumentNullException.ThrowIfNull(options);
         ArgumentNullException.ThrowIfNull(filter);
@@ -140,6 +177,7 @@ public sealed class DouyinChannel
         _options = options;
         _filter = filter;
         _logger = logger;
+        _speech = speech;
     }
 
     /// <inheritdoc />
@@ -807,6 +845,10 @@ public sealed class DouyinChannel
                     break;
                 }
 
+                // 语音补文字（FR-1.5 / BUG-03）：在**投递之前**做完，上层只读 RecordSegment.Text。
+                // 转写失败不丢消息、不抛异常（见 TranscribeVoiceAsync 的约定）。
+                message = await TranscribeVoiceAsync(message, ct).ConfigureAwait(false);
+
                 // H-5：名单判定上移到路由层；通道一律投递，路由负责留档与"是否处理"。
                 await _inbox.Writer.WriteAsync(message, ct).ConfigureAwait(false);
                 break;
@@ -862,6 +904,104 @@ public sealed class DouyinChannel
                 _logger.Debug("未知抖音帧类型 {Type}，已忽略", frame.Type);
                 break;
         }
+    }
+
+    /// <summary>
+    /// 入站语音补文字（FR-1.5）：把只有 URL 的 <see cref="RecordSegment"/> 换成带转写文本的形式。
+    /// </summary>
+    /// <remarks>
+    /// <para>
+    /// **为什么在通道层**：转写是平台能力，上层只读 <see cref="RecordSegment.Text"/>
+    /// （FR-1.5 验收口径：模型侧不出现任何语音分支）。
+    /// </para>
+    /// <para>
+    /// **失败不许吞消息**：转写抛异常 / 超时 / 返回 <c>null</c> 时，消息照旧投递，
+    /// 只是把 <see cref="RecordSegment.Text"/> 留 <c>null</c> 并置
+    /// <see cref="RecordSegment.TranscriptionFailed"/> = <c>true</c> ——
+    /// 「没试」与「试了没拿到」对模型的下一步是两件事（后者该追问一句）。
+    /// </para>
+    /// <para>
+    /// 没有转写器 / 转写器不可用（没 key、熔断中）时**原样返回**，与加这个能力之前的行为一致。
+    /// </para>
+    /// </remarks>
+    private async Task<IncomingMessage> TranscribeVoiceAsync(IncomingMessage message, CancellationToken ct)
+    {
+        if (_speech is not { IsAvailable: true } speech)
+        {
+            return message;
+        }
+
+        // 只有「有地址但没文本」的语音段需要动；一条消息里通常只有一段
+        if (!message.Segments.Any(static segment => segment is RecordSegment { Text: null, Url: { Length: > 0 } }))
+        {
+            return message;
+        }
+
+        var segments = message.Segments.ToArray();
+        for (var index = 0; index < segments.Length; index++)
+        {
+            if (segments[index] is RecordSegment { Text: null, Url: { Length: > 0 } url } record)
+            {
+                segments[index] = await TranscribeOneAsync(speech, record, url, ct).ConfigureAwait(false);
+            }
+        }
+
+        return message with { Segments = segments };
+    }
+
+    /// <summary>
+    /// 转写一段语音；**任何失败都只标注、不抛**（取消由上层 ct 触发的除外）。
+    /// </summary>
+    private async Task<MessageSegment> TranscribeOneAsync(
+        ISpeechTranscriber speech,
+        RecordSegment record,
+        string url,
+        CancellationToken ct)
+    {
+        // 只给 URL：MessageId / FilePath 是 NapCat 那套取音频的抓手
+        // （fetch_ptt_text 要 message_id、record.data.path 要本地文件），
+        // 抖音这条链路上两者都不存在 —— 传一个假值会让转写器去查一个不存在的东西。
+        var clip = new AudioClip(FileId: null, Url: url);
+
+        using var deadline = CancellationTokenSource.CreateLinkedTokenSource(ct);
+        deadline.CancelAfter(SpeechTimeoutMs);
+
+        try
+        {
+            var text = await speech.TranscribeAsync(clip, deadline.Token).ConfigureAwait(false);
+
+            if (!string.IsNullOrWhiteSpace(text))
+            {
+                return record with { Text = text.Trim(), Transcriber = SpeechTranscriberLabel };
+            }
+
+            if (deadline.IsCancellationRequested && !ct.IsCancellationRequested)
+            {
+                _logger.Warning("抖音语音转写超时（{Ms}ms），已按失败标注", SpeechTimeoutMs);
+            }
+            else
+            {
+                // 转写器自己已经把原因写进日志（取音频失败 / 接口失败 / 空文本），这里不重复刷屏
+                _logger.Debug("抖音语音转写没拿到文本，已按失败标注");
+            }
+        }
+        catch (OperationCanceledException) when (ct.IsCancellationRequested)
+        {
+            // 停服 / 换连接：不是转写的错，交给上层收尾
+            throw;
+        }
+        catch (OperationCanceledException)
+        {
+            _logger.Warning("抖音语音转写被取消（超时 {Ms}ms），已按失败标注", SpeechTimeoutMs);
+        }
+        catch (Exception ex)
+        {
+            // 转写器按契约应该自己吞异常；这里兜一层是为了"一个坏的实现不许拖垮接收循环"
+            _logger.Warning(ex, "抖音语音转写异常，已按失败标注（消息照旧投递）");
+        }
+
+        // 如实标注：试过了，但没拿到（区别于"没试"）
+        return record with { TranscriptionFailed = true };
     }
 
     /// <summary>hello 驱动 SelfId：值变了才触发事件（避免每次重连都刷一遍持久化）。</summary>

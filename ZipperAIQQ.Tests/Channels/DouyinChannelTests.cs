@@ -3,6 +3,7 @@ using System.Text.Json;
 using System.Text.Json.Nodes;
 using Serilog;
 using ZipperAIQQ.Channel;
+using ZipperAIQQ.Channel.Audio;
 using ZipperAIQQ.Channel.Failures;
 using ZipperAIQQ.Channel.Filtering;
 using ZipperAIQQ.Channel.Models;
@@ -277,6 +278,93 @@ public sealed class DouyinChannelTests
         var message = await ReadMessageAsync(channel, TimeSpan.FromSeconds(5));
 
         Assert.Equal("m-friend", message.EventId);
+    }
+
+    // ─────────────────────────── BUG-03：入站语音转写 ───────────────────────────
+
+    [Fact]
+    public async Task ReceiveAsync_VoiceWithTranscriber_ReplacesSegmentText()
+    {
+        var speech = new FakeSpeechTranscriber(_ => "明天下午三点见");
+        await using var channel = CreateChannel(speech: speech);
+        var connection = new FakeDouyinConnection();
+        await AttachWithHandshakeAsync(channel, connection);
+
+        connection.Push(AudioInboundFrame("m-voice", "https://v3-web.douyinvod.com/v.m4a"));
+
+        var message = await ReadMessageAsync(channel, TimeSpan.FromSeconds(5));
+
+        var record = Assert.IsType<RecordSegment>(Assert.Single(message.Segments));
+        Assert.Equal("https://v3-web.douyinvod.com/v.m4a", record.Url);
+        Assert.Equal("明天下午三点见", record.Text);
+        Assert.False(string.IsNullOrEmpty(record.Transcriber), "转写成功必须标注来源");
+        Assert.False(record.TranscriptionFailed);
+
+        // 只给 URL：MessageId / FilePath 是 NapCat 那套的抓手，抖音没有
+        var clip = Assert.IsType<AudioClip>(speech.LastClip);
+        Assert.Equal("https://v3-web.douyinvod.com/v.m4a", clip.Url);
+        Assert.Null(clip.FileId);
+        Assert.Null(clip.MessageId);
+        Assert.Null(clip.FilePath);
+    }
+
+    [Fact]
+    public async Task ReceiveAsync_TranscriberReturnsNull_MarksFailedButStillDelivers()
+    {
+        var speech = new FakeSpeechTranscriber(_ => null);
+        await using var channel = CreateChannel(speech: speech);
+        var connection = new FakeDouyinConnection();
+        await AttachWithHandshakeAsync(channel, connection);
+
+        connection.Push(AudioInboundFrame("m-voice", "https://v3-web.douyinvod.com/v.m4a"));
+
+        var message = await ReadMessageAsync(channel, TimeSpan.FromSeconds(5));
+
+        var record = Assert.IsType<RecordSegment>(Assert.Single(message.Segments));
+        Assert.Null(record.Text);
+        // 「试了没拿到」必须与「没试」区分开：模型据此追问一句
+        Assert.True(record.TranscriptionFailed);
+    }
+
+    [Fact]
+    public async Task ReceiveAsync_TranscriberThrows_MessageSurvivesAndIsMarkedFailed()
+    {
+        var speech = new FakeSpeechTranscriber(_ => throw new InvalidOperationException("ASR 挂了"));
+        await using var channel = CreateChannel(speech: speech);
+        var connection = new FakeDouyinConnection();
+        await AttachWithHandshakeAsync(channel, connection);
+
+        connection.Push(AudioInboundFrame("m-voice", "https://v3-web.douyinvod.com/v.m4a"));
+        // 后续消息照旧能进：转写异常**不许**把接收循环带走
+        connection.Push(PrivateInboundFrame(threadId: "10086", messageId: "m-after", text: "还在吗"));
+
+        var voice = await ReadMessageAsync(channel, TimeSpan.FromSeconds(5));
+        var after = await ReadMessageAsync(channel, TimeSpan.FromSeconds(5));
+
+        var record = Assert.IsType<RecordSegment>(Assert.Single(voice.Segments));
+        Assert.Null(record.Text);
+        Assert.True(record.TranscriptionFailed);
+
+        Assert.Equal("m-after", after.EventId);
+        Assert.Equal("还在吗", Assert.IsType<TextSegment>(Assert.Single(after.Segments)).Text);
+    }
+
+    [Fact]
+    public async Task ReceiveAsync_WithoutTranscriber_KeepsSegmentUntouched()
+    {
+        // 没接线（null）= 今天的行为：语音段照旧投递，Text 留 null 且**不是**失败
+        await using var channel = CreateChannel();
+        var connection = new FakeDouyinConnection();
+        await AttachWithHandshakeAsync(channel, connection);
+
+        connection.Push(AudioInboundFrame("m-voice", "https://v3-web.douyinvod.com/v.m4a"));
+
+        var message = await ReadMessageAsync(channel, TimeSpan.FromSeconds(5));
+
+        var record = Assert.IsType<RecordSegment>(Assert.Single(message.Segments));
+        Assert.Equal("https://v3-web.douyinvod.com/v.m4a", record.Url);
+        Assert.Null(record.Text);
+        Assert.False(record.TranscriptionFailed, "压根没试过，不许标成失败");
     }
 
     // ─────────────────────────── 发送 / ack 配对 ───────────────────────────
@@ -684,7 +772,8 @@ public sealed class DouyinChannelTests
     private static DouyinChannel CreateChannel(
         int sendTimeoutMs = 2_000,
         int queryTimeoutMs = 1_000,
-        int maxTextLength = 16_000) =>
+        int maxTextLength = 16_000,
+        ISpeechTranscriber? speech = null) =>
         new(
             new DouyinOptions
             {
@@ -695,7 +784,8 @@ public sealed class DouyinChannelTests
             },
             // 会话过滤与 QQ 同一套：空名单 = 全部放行（各用例默认走放行分支）
             new ChatFilter(new ChatFilterOptions(), DouyinChannel.PlatformName),
-            Logger);
+            Logger,
+            speech);
 
     /// <summary>
     /// 接入 + 握手。
@@ -752,6 +842,34 @@ public sealed class DouyinChannelTests
             senderNickname = "小明",
             content = new { kind = "text", text },
         });
+
+    /// <summary>原生形状的语音入站帧（<c>content.kind = "audio"</c> + 地址）。</summary>
+    private static string AudioInboundFrame(string messageId, string url) =>
+        Frame(DouyinFrameTypes.Inbound, new
+        {
+            type = "message.private",
+            threadId = "10086",
+            serverMessageId = messageId,
+            time = 1_730_000_000_000L,
+            senderUid = "u-1",
+            senderNickname = "小明",
+            content = new { kind = "audio", url },
+        });
+
+    /// <summary>假的转写器：只按给定函数返回 / 抛，不碰网络。</summary>
+    private sealed class FakeSpeechTranscriber(Func<AudioClip, string?> handler) : ISpeechTranscriber
+    {
+        /// <summary>最近一次收到的片段（断言"只给 URL"用）。</summary>
+        public AudioClip? LastClip { get; private set; }
+
+        public bool IsAvailable { get; init; } = true;
+
+        public Task<string?> TranscribeAsync(AudioClip clip, CancellationToken ct = default)
+        {
+            LastClip = clip;
+            return Task.FromResult(handler(clip));
+        }
+    }
 
     /// <summary>任何 outbound / query 帧都回一个成功 ack。</summary>
     private static IEnumerable<string> AutoAck(string json)

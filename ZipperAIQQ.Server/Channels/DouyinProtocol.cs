@@ -996,6 +996,24 @@ public static class DouyinProtocol
                 segments.Add(new ImageSegment(Url: url, FileId: null));
                 break;
 
+            // 语音（BUG-03）：**只把地址递上来，转写不在协议层做** ——
+            // FR-1.5 的口径是「转写在通道层完成，上层只读 RecordSegment.Text」，
+            // 协议层是个纯函数，它拿不到 ISpeechTranscriber，也不该等一次网络调用。
+            case "audio":
+            case "record":
+            case "voice":
+            {
+                var voiceUrl = GetNonEmpty(content, "url")
+                    ?? GetNonEmpty(content, "uri")
+                    ?? GetNonEmpty(content, "audioUrl");
+                segments.Add(voiceUrl is null
+                    // 没有地址：与今天一致，退化成占位（至少让模型知道"对方发了条语音"）
+                    ? new TextSegment("[语音]")
+                    // FileId 留 null：抖音没有 OneBot 那种 record.file，别伪造一个
+                    : new RecordSegment(FileId: null, Url: voiceUrl, Text: null, Transcriber: null));
+                break;
+            }
+
             // 第一版不解析这几种（设计 §1.2 / §4.1）：降级**可读占位**，别让 AI 以为什么都没发。
             case "video":
                 segments.Add(new TextSegment("[视频]"));
@@ -1095,6 +1113,18 @@ public static class DouyinProtocol
                         Url: GetNonEmpty(segment, "url"),
                         FileId: GetNonEmpty(segment, "fileId") ?? GetNonEmpty(segment, "file")));
                     break;
+
+                // 语音（BUG-03）：sidecar 现在会把语音地址翻成 `{type:"audio", url}`，
+                // 这里同样只产出 RecordSegment —— 转写交给通道层（见 DouyinChannel.TranscribeVoiceAsync）。
+                case "audio":
+                case "record":
+                {
+                    var voiceUrl = GetNonEmpty(segment, "url");
+                    segments.Add(voiceUrl is null
+                        ? new TextSegment("[语音]")
+                        : new RecordSegment(FileId: null, Url: voiceUrl, Text: null, Transcriber: null));
+                    break;
+                }
 
                 case "reply":
                     // 引用已由帧级 replyTo 表达；这里只补齐缺失的 ID。

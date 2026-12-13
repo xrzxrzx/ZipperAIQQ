@@ -177,7 +177,9 @@ public static partial class ServiceRegistration
             sp.GetRequiredService<DouyinOptionsService>().Current.ToOptions(),
             // 会话过滤与 QQ 同一套（access.douyin.whitelist / blacklist，入口在「人员与名单」）
             sp.GetRequiredService<IChatFilter>(),
-            sp.GetRequiredService<ILogger>()));
+            sp.GetRequiredService<ILogger>(),
+            // 语音转写（BUG-03）：不接线也能跑（语音段 Text 留 null），所以取不到就给 null
+            sp.GetService<ZipperAIQQ.Channel.Audio.ISpeechTranscriber>()));
 
         // 登录相关 action 只依赖窄接口，不直接注入具体通道（换实现不用改 action）
         services.AddSingleton<Channels.IChannelLogin>(sp =>
@@ -252,11 +254,25 @@ public static partial class ServiceRegistration
         // 主人查询（Agent 用）：复用 AccessSettings 的每平台口径 + 旧键回退
         services.AddSingleton<ZipperAIQQ.Agent.IOwnerLookup, AccessOwnerLookup>();
 
-        // 语音转写（<c>ISpeechTranscriber</c>）：B6 之前唯一的生产实现是 NapCat 的
-        // <c>fetch_ptt_text</c>，随 NapCat 一起下线。官方平台没有语音转文字能力
-        // （见迁移方案 G2 的"无事件 / 无能力"清单），所以这里**不再注册**实现 ——
-        // 契约与 <c>FallbackSpeechTranscriber</c> / <c>AsrSpeechTranscriber</c> 保留，
-        // 归档代码取回后照旧能接线（NapCat-OneBot通道归档.md §四）。
+        // 语音转写（<c>ISpeechTranscriber</c>，BUG-03）：现役实现是 <c>AsrSpeechTranscriber</c>
+        // —— 它把音频**地址**下载下来、转成 16 kHz WAV，再调 DeepSeek <c>/v1/tools/asr</c>。
+        //
+        // 历史：B6 之前的主路线是 NapCat 的 <c>fetch_ptt_text</c>（免费、走 QQ 侧的现成结果），
+        // 随 NapCat 一起归档；<c>FallbackSpeechTranscriber</c> 是"先便宜后贵"的**两路串联**，
+        // 它要求主 / 备两个实现同时在场 —— 主路线已经没了，硬套它只会得到一条永远走备份的链，
+        // 所以这里直接注册唯一真实实现。
+        //
+        // ⚠️ 抖音语音没有 NapCat 那套"平台文件标识 / 本地原件路径"：
+        //    <c>AudioClip</c> 只带 <c>Url</c>，取字节走 <c>AsrSpeechTranscriber</c> 自己的 HTTP 下载。
+        //    但它的构造依赖里有个 <c>IAudioSource</c>（NapCat 时代"本地 silk 文件优先"的抓手），
+        //    那个接口现在**没有任何生产实现** —— 不给实例整条链就装不起来。
+        //    这里注册一个"永远取不到"的实现（见 <c>DouyinUrlOnlyAudioSource</c>）：
+        //    比伪造一条本地路径诚实，且只在下载失败时才会被问到。
+        services.AddSingleton<ZipperAIQQ.Channel.Audio.SpeechOptions>();
+        services.AddSingleton<ZipperAIQQ.Channel.Audio.IAudioSource, DouyinUrlOnlyAudioSource>();
+        services.AddSingleton<Ai.IAudioTranscoder, Ai.FfmpegAudioTranscoder>();
+        services.AddSingleton<Ai.ISilkDecoder, Ai.NodeSilkDecoder>();
+        services.AddSingleton<ZipperAIQQ.Channel.Audio.ISpeechTranscriber, Ai.AsrSpeechTranscriber>();
 
         // 主人放行范围（私聊 + 主人所在的群）：后台刷新，失败自动重试
         services.AddSingleton<OwnerScopeResolver>();
@@ -335,5 +351,28 @@ public static partial class ServiceRegistration
             useOfficialQq: true,
             sp.GetService<Alerts.IAlertSink>(),
             TimeSpan.FromMinutes(options.QqBotRecvSettingCheckMinutes)));
+    }
+
+    /// <summary>
+    /// 抖音语音的 <see cref="ZipperAIQQ.Channel.Audio.IAudioSource"/>：**永远取不到字节**。
+    /// </summary>
+    /// <remarks>
+    /// <para>
+    /// 这个接口在 NapCat 时代的用途是「按 <c>record.data.file</c> / <c>record.data.path</c>
+    /// 去取本地原件」。抖音侧根本没有这两样：入站的语音只有一个 CDN 地址，
+    /// 取字节走 <c>AsrSpeechTranscriber</c> 自己的 HTTP 下载（URL 优先，这条实现只是兜底）。
+    /// </para>
+    /// <para>
+    /// 所以它返回 <c>null</c> 是**如实回答**，不是偷懒：与其编一个不存在的本地路径让转写器去读，
+    /// 不如让它立刻走"没有备用音频"的分支。
+    /// </para>
+    /// </remarks>
+    private sealed class DouyinUrlOnlyAudioSource : ZipperAIQQ.Channel.Audio.IAudioSource
+    {
+        public Task<ZipperAIQQ.Channel.Audio.AudioBytes?> GetAudioAsync(
+            string? fileId,
+            string? filePath,
+            CancellationToken ct = default) =>
+            Task.FromResult<ZipperAIQQ.Channel.Audio.AudioBytes?>(null);
     }
 }

@@ -202,6 +202,8 @@ export class InboundListener {
         text,
         placeholders: [],
         imageUrls: [],
+        // DOM 兜底只认气泡里的文字：既没有图片也没有语音地址（BUG-03 后字段仍是必填）
+        audioUrls: [],
         mentions: [],
         occurredAtMs: Date.now(),
         timeFromPlatform: false,
