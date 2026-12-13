@@ -213,6 +213,15 @@ public sealed record ServerOptions
     /// <summary>通道可靠性参数（<c>channel</c> 配置节）：巡检 / 退避 / 熔断阈值。</summary>
     public ChannelReliabilityOptions ChannelReliability { get; init; } = new();
 
+    /// <summary>
+    /// 抖音 sidecar 看护参数（<c>channel</c> 节下的 <c>sidecar*</c> 键）：告警阈值 / 重启开关。
+    /// </summary>
+    /// <remarks>
+    /// BUG-11（2026-12-13）：判据从"一根 WS"扩成四态，阈值与「要不要真的去重启进程」都要能配。
+    /// 自动重启**默认关**，动线上进程必须有人显式打开。
+    /// </remarks>
+    public SidecarHealthOptions SidecarHealth { get; init; } = new();
+
     // ── QQ 平台驱动（B1：官方通道底座）──
 
     /// <summary>

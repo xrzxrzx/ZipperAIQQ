@@ -163,6 +163,13 @@ public static partial class ServiceRegistration
         });
 
         // sidecar 卡死看护（进程活着但 /ws/channel 迟迟连不回来）
+        //
+        // BUG-11（2026-12-13）：判据从「一根 WS」扩成四态（断开 / 静默 / 掉登录 / 页面崩），
+        // 所以多喂它两样东西：活性口（静默时长）与重启实现（默认关，只告警）。
+        // 三项都是**可选**注入：漏注册只会让对应那一态 / 动作降级，不会让看护起不来。
+        services.AddSingleton(sp => sp.GetRequiredService<Configuration.ServerOptions>().SidecarHealth);
+        services.AddSingleton<Channels.ISidecarRestarter, Channels.ProcessSidecarRestarter>();
+        services.AddSingleton<Channels.ISidecarLiveness>(sp => sp.GetRequiredService<Channels.DouyinChannel>());
         services.AddHostedService<SidecarHealthMonitor>();
 
         // ── 抖音通道（S3-E / 决策二）：sidecar 连入后由 /ws/channel 调 AttachAsync ──

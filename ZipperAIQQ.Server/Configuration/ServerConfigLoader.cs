@@ -213,6 +213,18 @@ public static class ServerConfigLoader
                 OpenCooldownSeconds = s.Int("channel", "openCooldownSeconds", o.ChannelReliability.OpenCooldownSeconds),
             },
 
+            // ── channel / sidecar 看护（BUG-11：四态判据 + 兜底重启）──
+            // 自动重启**默认关**：它会去动线上进程，先让人显式打开。
+            // 键名摊平成 <c>channel.sidecar*</c>：加载器只认 section → key 两级（与 douyin.video* 同口径）。
+            SidecarHealth = o.SidecarHealth with
+            {
+                AlertAfterSeconds = s.Int("channel", "sidecarAlertAfterSeconds", o.SidecarHealth.AlertAfterSeconds),
+                SilentAlertSeconds = s.Int("channel", "sidecarSilentSeconds", o.SidecarHealth.SilentAlertSeconds),
+                RestartEnabled = s.Bool("channel", "sidecarRestartEnabled", o.SidecarHealth.RestartEnabled),
+                RestartCommand = s.Str("channel", "sidecarRestartCommand", o.SidecarHealth.RestartCommand),
+                RestartCooldownSeconds = s.Int("channel", "sidecarRestartCooldownSeconds", o.SidecarHealth.RestartCooldownSeconds),
+            },
+
             // ── llm ──
             LlmApiKey = s.Str("llm", "apiKey", o.LlmApiKey)!,
             LlmBaseUrl = s.Str("llm", "baseUrl", o.LlmBaseUrl)!,
