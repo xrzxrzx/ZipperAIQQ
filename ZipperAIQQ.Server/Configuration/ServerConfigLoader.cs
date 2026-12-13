@@ -217,13 +217,16 @@ public static class ServerConfigLoader
             },
 
             // ── channel / sidecar 看护（BUG-11：四态判据 + 兜底重启）──
-            // 自动重启**默认关**：它会去动线上进程，先让人显式打开。
+            // 自动重启**默认跟随"有没有重启命令"**（不写这个键 = 配了命令就开），
+            // 显式 false 才关 —— 旧部署只靠环境变量 ZIPPER_SIDECAR_RESTART_CMD，行为不能变。
             // 键名摊平成 <c>channel.sidecar*</c>：加载器只认 section → key 两级（与 douyin.video* 同口径）。
             SidecarHealth = o.SidecarHealth with
             {
                 AlertAfterSeconds = s.Int("channel", "sidecarAlertAfterSeconds", o.SidecarHealth.AlertAfterSeconds),
                 SilentAlertSeconds = s.Int("channel", "sidecarSilentSeconds", o.SidecarHealth.SilentAlertSeconds),
-                RestartEnabled = s.Bool("channel", "sidecarRestartEnabled", o.SidecarHealth.RestartEnabled),
+                // 可空三态：键不存在 = null（跟随命令）；写了 true/false 就用写的那个。
+                // 不能给 Bool() 一个 bool 兜底 —— 那会把"没配"和"配了 false"混成同一件事。
+                RestartEnabled = s.TryBool("channel", "sidecarRestartEnabled"),
                 RestartCommand = s.Str("channel", "sidecarRestartCommand", o.SidecarHealth.RestartCommand),
                 RestartCooldownSeconds = s.Int("channel", "sidecarRestartCooldownSeconds", o.SidecarHealth.RestartCooldownSeconds),
             },
@@ -378,6 +381,24 @@ public static class ServerConfigLoader
                 _ => fallback,
             };
         }
+
+        /// <summary>
+        /// 可空布尔：**键不存在**返回 <c>null</c>，存在则按 <c>true/false/1/0/yes/no</c> 解析。
+        /// </summary>
+        /// <remarks>
+        /// 与 <see cref="Bool"/> 的区别只在"没配"这一种情况：Bool 会把它当成兜底值，
+        /// 于是"没配"与"配了 false"无法区分 —— 而 BUG-11 的自动重启恰好要求区分
+        /// （没配 = 跟随命令、配了 false = 明确关掉）。值写错时仍按 <c>null</c>（= 没配）。
+        /// </remarks>
+        public bool? TryBool(string section, string key) =>
+            Node(section, key) is YamlScalarNode s
+                ? s.Value?.Trim().ToLowerInvariant() switch
+                {
+                    "true" or "1" or "yes" => true,
+                    "false" or "0" or "no" => false,
+                    _ => null,
+                }
+                : null;
 
         public IReadOnlyList<string> List(string section, string key, IReadOnlyList<string> fallback)
         {

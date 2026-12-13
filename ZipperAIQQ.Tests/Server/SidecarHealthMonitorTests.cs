@@ -240,9 +240,43 @@ public sealed class SidecarHealthMonitorTests
     // ─────────────────────────── 重启：开关 / 冷却 ───────────────────────────
 
     [Fact]
-    public void Restart_disabled_by_default_only_alerts()
+    public void Restart_without_command_only_alerts()
     {
-        var rig = Create(withRestarter: true);
+        // 没配命令（也没显式开关）= 只告警、不动手。
+        // 注意别让机器上真实的 ZIPPER_SIDECAR_RESTART_CMD 影响这条用例。
+        var previous = Environment.GetEnvironmentVariable("ZIPPER_SIDECAR_RESTART_CMD");
+        Environment.SetEnvironmentVariable("ZIPPER_SIDECAR_RESTART_CMD", null);
+        try
+        {
+            var rig = Create(withRestarter: true);
+            var t0 = DateTimeOffset.UtcNow;
+
+            rig.Login.BrowserState = new DouyinBrowserState("crashed", 128, "页面崩溃", "page crash");
+
+            rig.Monitor.CheckOnce(t0);
+
+            Assert.Single(rig.Alerts.Sent);
+            Assert.Empty(rig.Restarter.Commands);            // 没命令：哪怕给了重启实现也不动手
+            Assert.False(rig.Monitor.RestartAllowed);
+            Assert.Contains("关闭", rig.Alerts.Sent[0].Text);
+        }
+        finally
+        {
+            Environment.SetEnvironmentVariable("ZIPPER_SIDECAR_RESTART_CMD", previous);
+        }
+    }
+
+    [Fact]
+    public void Restart_follows_command_when_switch_not_configured()
+    {
+        // BUG-11 上线当天的回归锁：旧版只看"有没有命令"，生产 run.cmd 里一直配着
+        // ZIPPER_SIDECAR_RESTART_CMD。开关**没显式配置**时必须跟随命令可用性，
+        // 否则一次发布就静默关掉了本来在工作的自愈。
+        var rig = Create(new SidecarHealthOptions
+        {
+            RestartCommand = "schtasks /end /tn X & schtasks /run /tn X",
+            RestartCooldownSeconds = 600,
+        });
         var t0 = DateTimeOffset.UtcNow;
 
         rig.Login.BrowserState = new DouyinBrowserState("crashed", 128, "页面崩溃", "page crash");
@@ -250,8 +284,28 @@ public sealed class SidecarHealthMonitorTests
         rig.Monitor.CheckOnce(t0);
 
         Assert.Single(rig.Alerts.Sent);
-        Assert.Empty(rig.Restarter.Commands);            // 默认关：哪怕给了重启实现也不动手
-        Assert.Contains("关闭", rig.Alerts.Sent[0].Text);
+        Assert.True(rig.Monitor.RestartAllowed);
+        Assert.Single(rig.Restarter.Commands);           // 没写开关 = 有命令就动手
+    }
+
+    [Fact]
+    public void Restart_explicit_false_wins_over_command()
+    {
+        // 显式关掉是允许的：那是有意为之，不是"默认值撞出来的"。
+        var rig = Create(new SidecarHealthOptions
+        {
+            RestartEnabled = false,
+            RestartCommand = "schtasks /end /tn X & schtasks /run /tn X",
+        }, withRestarter: true);
+        var t0 = DateTimeOffset.UtcNow;
+
+        rig.Login.BrowserState = new DouyinBrowserState("crashed", 128, "页面崩溃", "page crash");
+
+        rig.Monitor.CheckOnce(t0);
+
+        Assert.Single(rig.Alerts.Sent);
+        Assert.False(rig.Monitor.RestartAllowed);
+        Assert.Empty(rig.Restarter.Commands);
     }
 
     [Fact]
