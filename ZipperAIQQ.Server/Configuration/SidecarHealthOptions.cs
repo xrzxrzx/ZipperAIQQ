@@ -29,8 +29,26 @@ public sealed record SidecarHealthOptions
     /// </remarks>
     public int SilentAlertSeconds { get; init; } = 300;
 
-    /// <summary>是否允许自动重启 sidecar 进程。**默认 <c>false</c>**（会影响线上进程，先让人显式打开）。</summary>
-    public bool RestartEnabled { get; init; }
+    /// <summary>
+    /// 是否允许自动重启 sidecar 进程。
+    /// </summary>
+    /// <remarks>
+    /// <para>
+    /// <c>null</c>（默认）= **跟随"有没有重启命令"**：配了命令（配置项或环境变量
+    /// <c>ZIPPER_SIDECAR_RESTART_CMD</c>）就自动重启。
+    /// </para>
+    /// <para>
+    /// 为什么默认不是 <c>false</c>：BUG-11 上线当天就踩到了 —— 旧版只看"有没有命令"，
+    /// 而生产 <c>run.cmd</c> 里早就配了 <c>ZIPPER_SIDECAR_RESTART_CMD</c>，
+    /// 自动重启**一直在工作**（真机日志 14:22:24 就有一条成功的重启）。
+    /// 默认写 <c>false</c> 等于一次发布**静默把已经在用的自愈关掉** ——
+    /// 既违背"既有行为不能变"，也正好是这个 bug 要治的病。
+    /// </para>
+    /// <para>
+    /// 要关就显式写 <c>false</c>；要给未配命令的环境强制开启则写 <c>true</c>（但会因没命令而只告警）。
+    /// </para>
+    /// </remarks>
+    public bool? RestartEnabled { get; init; }
 
     /// <summary>
     /// 重启命令（如 <c>schtasks /end /tn X &amp; schtasks /run /tn X</c>）。

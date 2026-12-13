@@ -43,6 +43,9 @@ public sealed class SidecarHealthMonitor : BackgroundService
     private readonly TimeSpan _silentAfter;
     private readonly TimeSpan _restartCooldown;
     private readonly string? _restartCommand;
+
+    /// <summary>是否允许自动重启（显式开关优先，否则跟随"有没有重启命令"）。</summary>
+    private readonly bool _restartAllowed;
     // 节流用「本次检查的时间」，而不是系统时钟 —— 否则测试与回放时判定不一致
     private DateTimeOffset _now;
     private readonly AlertThrottle _throttle;
@@ -89,11 +92,19 @@ public sealed class SidecarHealthMonitor : BackgroundService
             ? Environment.GetEnvironmentVariable("ZIPPER_SIDECAR_RESTART_CMD")
             : _options.RestartCommand;
 
+        // BUG-11 上线当天的回归：旧实现只看"有没有命令"，而生产 run.cmd 早就配了
+        // ZIPPER_SIDECAR_RESTART_CMD，自动重启**一直在工作**。把开关默认成 false 的话，
+        // 一次发布就会把它静默关掉。所以没显式配置时，跟随"命令是否可用"。
+        _restartAllowed = _options.RestartEnabled ?? !string.IsNullOrWhiteSpace(_restartCommand);
+
         _throttle = new AlertThrottle(TimeSpan.FromMinutes(10), () => _now);
     }
 
     /// <summary>当前生效的重启命令（<c>null</c> = 没配，只告警）。</summary>
     public string? RestartCommand => _restartCommand;
+
+    /// <summary>当前是否允许自动重启（显式开关优先，否则跟随命令是否可用）。</summary>
+    public bool RestartAllowed => _restartAllowed;
 
     protected override async Task ExecuteAsync(CancellationToken stoppingToken)
     {
@@ -237,9 +248,9 @@ public sealed class SidecarHealthMonitor : BackgroundService
 
     private bool CanRestart(DateTimeOffset now, out string note)
     {
-        if (!_options.RestartEnabled)
+        if (!_restartAllowed)
         {
-            note = "关闭（配置 channel.sidecarRestartEnabled 未开启）";
+            note = "关闭（显式配了 channel.sidecarRestartEnabled=false）";
             return false;
         }
 
@@ -293,9 +304,9 @@ public sealed class SidecarHealthMonitor : BackgroundService
 
     private string DescribeRestartState()
     {
-        if (!_options.RestartEnabled)
+        if (!_restartAllowed)
         {
-            return "关闭（默认；要不配 channel.sidecarRestartEnabled 就别指望它动手）";
+            return "关闭（显式配了 channel.sidecarRestartEnabled=false）";
         }
 
         return string.IsNullOrWhiteSpace(_restartCommand)
@@ -424,4 +435,3 @@ public sealed class ProcessSidecarRestarter : ISidecarRestarter
         }
     }
 }
-
