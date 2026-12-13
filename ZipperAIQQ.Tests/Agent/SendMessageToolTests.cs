@@ -1,7 +1,7 @@
 using System.Text.Json;
 using Microsoft.Extensions.AI;
 using ZipperAIQQ.Agent.Cost;
-using ZipperAIQQ.Agent.Faces;
+using ZipperAIQQ.Agent.Gallery;
 using ZipperAIQQ.Agent.Tools;
 using ZipperAIQQ.Channel;
 using ZipperAIQQ.Channel.Failures;
@@ -91,7 +91,7 @@ public sealed class SendMessageToolTests
             new ChatRef { Platform = "qq", Type = ChatType.Private, Id = "10001" },
             maxMessages: 5,
             waitInterval: _ => Task.CompletedTask,
-            faces: FaceCatalog.Empty,
+            resolveImage: _ => null,
             metrics: new NoopMetrics(),
             onSent: _ => { },
             onFailure: kind => kinds.Add(kind));
@@ -159,7 +159,7 @@ public sealed class SendMessageToolTests
             new ChatRef { Platform = "qq", Type = ChatType.Private, Id = "10001" },
             maxMessages: 5,
             waitInterval: _ => Task.CompletedTask,
-            faces: FaceCatalog.Empty,
+            resolveImage: _ => null,
             metrics: metrics,
             onSent: _ => { },
             budget: new ZipperAIQQ.Agent.Length.ReplyLengthBudget(MaxChars: 10, MaxMessages: 2),
@@ -312,105 +312,79 @@ public sealed class SendMessageToolTests
         Assert.Equal(["SKIP"], channel.Sent);
     }
 
-    // ── BUG-4 / BUG-9：表外表情名不再变成字面量，也不再当成"发出去了" ──
+    // ── BUG-9：图名查不到时不再变成字面量，也不再当成"发出去了" ──
 
-    /// <summary>带一枚真实表内表情（「得意」，id 4，取自 <c>config/faces.qq.json</c>）的表情表。</summary>
-    private static readonly FaceCatalog CatalogWithFace = CreateCatalogWithFace();
+    /// <summary>「猫猫头」在图库里对应这张图（纯函数版解析器，不落盘）。</summary>
+    private const string CatImagePath = @"D:\gallery\猫猫头.webp";
 
-    private static FaceCatalog CreateCatalogWithFace()
+    private static string? ResolveCat(string name) =>
+        name is "猫猫头" or "猫猫头.webp" ? CatImagePath : null;
+
+    [Fact]
+    public async Task Gallery_image_marker_is_sent_as_image_segment()
     {
-        var path = Path.Combine(Path.GetTempPath(), $"faces-tool-{Guid.NewGuid():N}.json");
-        File.WriteAllText(path, """
-            {
-              "platform": "qq",
-              "faces": [
-                { "kind": "system", "id": "4", "name": "得意", "tags": [], "common": false }
-              ]
-            }
-            """);
+        var channel = new RecordingChannel(ChannelCapabilities.Text | ChannelCapabilities.Image);
+        var tool = NewTool(channel, resolveImage: ResolveCat);
 
-        try
-        {
-            return FaceCatalog.Load(path);
-        }
-        finally
-        {
-            // Load 是同步读完就建表，文件可以立刻删
-            File.Delete(path);
-        }
+        await tool.InvokeAsync(
+            new AIFunctionArguments { ["messages"] = new[] { "[图:猫猫头]" } },
+            CancellationToken.None);
+
+        var segments = Assert.Single(channel.SentSegments);
+        var image = Assert.IsType<ImageSegment>(Assert.Single(segments));
+        Assert.Equal(CatImagePath, image.FileId);
     }
 
     [Fact]
-    public async Task NoFaceCapability_OutOfTableFaceOnly_SendsNothing_AndExplainsWhy()
+    public async Task Unknown_image_only_sends_nothing_and_explains_why()
     {
-        // 平台发不了系统表情，消息里又只有一枚表外表情标记：
-        // 这条**一个字节都不能发**（发出去就是字面量），而且这不算失败 ——
-        // 通道没坏，是内容本身发不出去，所以 onFailure 也不能被触发。
+        // 消息里只有一枚查不到的图名：这条**一个字节都不能发**（发出去就是字面量），
+        // 而且这不算失败 —— 通道没坏，是内容本身发不出去，所以 onFailure 也不能被触发。
         var channel = new RecordingChannel(ChannelCapabilities.Text);
         var sentCount = 0;
         var failureKinds = new List<FailureKind>();
 
-        var tool = NewTool(channel, onSent: n => sentCount += n, onFailure: failureKinds.Add);
+        var tool = NewTool(
+            channel, resolveImage: ResolveCat, onSent: n => sentCount += n, onFailure: failureKinds.Add);
 
         var result = (await tool.InvokeAsync(
-            new AIFunctionArguments { ["messages"] = new[] { "[表情:猫猫得意]" } },
+            new AIFunctionArguments { ["messages"] = new[] { "[图:猫猫得意]" } },
             CancellationToken.None))?.ToString() ?? string.Empty;
 
         Assert.Empty(channel.Sent);
         Assert.Equal(0, sentCount);
         Assert.Empty(failureKinds);
-        Assert.Contains("发不了系统表情", result);
-        Assert.Contains("emoji", result);
+        Assert.Contains("图库里查不到", result);
+        // 回给模型的必须是"下一步"，不然后它只会换个名字再试
+        Assert.Contains("gallery_list", result);
     }
 
     [Fact]
-    public async Task NoFaceCapability_MixedWithRealText_SendsTheTextAndReportsTheSkip()
+    public async Task Unknown_image_mixed_with_real_text_sends_the_text_and_reports_the_skip()
     {
         var channel = new RecordingChannel(ChannelCapabilities.Text);
-        var tool = NewTool(channel, faces: CatalogWithFace);
+        var tool = NewTool(channel, resolveImage: ResolveCat);
 
         var result = (await tool.InvokeAsync(
-            new AIFunctionArguments { ["messages"] = new[] { "[表情:查不到的表情]", "该起床啦" } },
+            new AIFunctionArguments { ["messages"] = new[] { "[图:查不到的图]", "该起床啦" } },
             CancellationToken.None))?.ToString() ?? string.Empty;
 
         Assert.Equal(["该起床啦"], channel.Sent);
         Assert.Contains("1 条", result);
-        Assert.Contains("发不了系统表情", result);
+        Assert.Contains("查不到的图", result);
     }
 
     [Fact]
-    public async Task FaceCapability_InTableFaceIsSentAsFaceSegment()
+    public void Description_teaches_the_gallery_marker_and_no_longer_the_face_one()
     {
-        var channel = new RecordingChannel(ChannelCapabilities.Text | ChannelCapabilities.Face);
-        var tool = NewTool(channel, faces: CatalogWithFace);
-
-        await tool.InvokeAsync(
-            new AIFunctionArguments { ["messages"] = new[] { "[表情:得意]" } },
-            CancellationToken.None);
-
-        var segments = Assert.Single(channel.SentSegments);
-        Assert.Equal("4", Assert.IsType<FaceSegment>(Assert.Single(segments)).Id);
-    }
-
-    [Fact]
-    public void Description_WithoutFaceCapability_DoesNotTeachFaceMarker()
-    {
-        // 没有 Face 能力的平台：描述里不能教模型写 [表情:名字]（那是 BUG-4/BUG-9 的源头），
-        // 要明确"没有系统表情能力"并指向 emoji 字符。
+        // 表情表已下线：描述里不能还留着 list_faces / [表情:名字]（那是 BUG-4/BUG-9 的源头），
+        // 也不该再按通道能力分叉 —— 图库发的是本地图片，哪个平台都能发。
         var tool = NewTool(new RecordingChannel(ChannelCapabilities.Text));
 
-        Assert.DoesNotContain("把 [表情:名字] 写进消息里", tool.Description);
-        Assert.DoesNotContain("先 list_faces", tool.Description);
-        Assert.Contains("没有", tool.Description);
-        Assert.Contains("emoji", tool.Description);
-    }
-
-    [Fact]
-    public void Description_WithFaceCapability_TeachesFaceMarker()
-    {
-        var tool = NewTool(new RecordingChannel(ChannelCapabilities.Text | ChannelCapabilities.Face));
-
-        Assert.Contains("把 [表情:名字] 写进消息里", tool.Description);
+        Assert.Contains("[图:名字]", tool.Description);
+        Assert.Contains("gallery_list", tool.Description);
+        Assert.DoesNotContain("[表情:名字]", tool.Description);
+        Assert.DoesNotContain("list_faces", tool.Description);
     }
 
     private static AIFunction NewTool(
@@ -418,7 +392,7 @@ public sealed class SendMessageToolTests
         ZipperAIQQ.Agent.Length.ReplyLengthBudget? budget = null,
         Func<string, CancellationToken, Task<string>>? hygiene = null,
         Action<int>? onSent = null,
-        FaceCatalog? faces = null,
+        Func<string, string?>? resolveImage = null,
         Action<FailureKind>? onFailure = null) =>
         SendMessageTool.Create(
             channel,
@@ -427,7 +401,7 @@ public sealed class SendMessageToolTests
             new ChatRef { Platform = "qq", Type = ChatType.Private, Id = "10001" },
             maxMessages: 5,
             waitInterval: _ => Task.CompletedTask,
-            faces: faces ?? FaceCatalog.Empty,
+            resolveImage: resolveImage ?? (_ => null),
             metrics: new NoopMetrics(),
             onSent: onSent ?? (_ => { }),
             onFailure: onFailure,

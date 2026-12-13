@@ -4,7 +4,6 @@ using ZipperAIQQ.Channel;
 using ZipperAIQQ.Channel.Failures;
 using ZipperAIQQ.Channel.Models;
 using ZipperAIQQ.Agent.Cost;
-using ZipperAIQQ.Agent.Faces;
 using ZipperAIQQ.Agent.Length;
 using ZipperAIQQ.Agent.Reply;
 using ZipperAIQQ.Agent.Security;
@@ -36,7 +35,7 @@ public static class SendMessageTool
         ChatRef chat,
         int maxMessages,
         Func<CancellationToken, Task> waitInterval,
-        FaceCatalog faces,
+        Func<string, string?> resolveImage,
         IMetricsStore metrics,
         Action<int> onSent,
         Action<FailureKind>? onFailure = null,
@@ -48,16 +47,12 @@ public static class SendMessageTool
         ArgumentNullException.ThrowIfNull(store);
         ArgumentNullException.ThrowIfNull(chat);
         ArgumentNullException.ThrowIfNull(waitInterval);
+        ArgumentNullException.ThrowIfNull(resolveImage);
         ArgumentNullException.ThrowIfNull(metrics);
         ArgumentNullException.ThrowIfNull(onSent);
 
         // R-11 / J-2：条数取「全局上限」与「本轮预算」的较小值
         var cap = Math.Max(1, budget is null ? maxMessages : Math.Min(maxMessages, budget.MaxMessages));
-
-        // 平台能力（BUG-4 / BUG-9）：qqbot 与 douyin 都**没有**发表情的实现。
-        // 在它们上面教模型写 [表情:名字]，等于教它写一串会被当话发出去的方括号。
-        // 判据只看**本会话所在平台**（复合通道的 Capabilities 是并集，用它会误判）。
-        var hasFace = channel.CapabilitiesFor(chat.Platform).HasFlag(ChannelCapabilities.Face);
 
         return AIFunctionFactory.Create(
             async (string[] messages, CancellationToken ct) =>
@@ -89,10 +84,11 @@ public static class SendMessageTool
                 }
 
                 var sent = 0;
-                // 解析后一个段都不剩的条数（只含表外表情名/表情标记）。
+                // 解析后一个段都不剩的条数（只含图库里查不到的图名）。
                 // **不是失败**：通道没坏，是这条内容本身发不出去，回给模型的建议也完全不同。
                 var emptyCount = 0;
                 var failures = new List<(FailureKind Kind, string Message)>();
+                var skipReasons = new List<string>();
 
                 using var toolActivity = AgentTelemetry.Source.StartActivity("tool.send_message");
                 toolActivity?.SetTag("message.count", toSend.Length);
@@ -129,11 +125,16 @@ public static class SendMessageTool
 
                     // 先解析、再排队：解析结果为空就没什么可发的，
                     // 没必要为一条发不出去的消息白等一个会话间隔。
-                    var segments = MessageContentParser.Parse(finalText, faces);
+                    var segments = MessageContentParser.Parse(finalText, resolveImage, out var skipReason);
+
+                    if (!string.IsNullOrWhiteSpace(skipReason))
+                    {
+                        skipReasons.Add(skipReason!);
+                    }
 
                     if (segments.Count == 0)
                     {
-                        // 只含表外表情名 / 表情标记：标记被丢弃后一个段都不剩（BUG-9）。
+                        // 只含图库里查不到的图名：标记被丢弃后一个段都不剩（BUG-9）。
                         // 这里**不调 SendAsync** —— 发出去只会是字面量，或者一条空消息。
                         emptyCount++;
                         continue;
@@ -184,24 +185,21 @@ public static class SendMessageTool
                 }
 
                 // 跳过的要说清「为什么 + 下一步」，否则模型只会原样重发一遍。
+                var skipDetail = skipReasons.Count == 0
+                    ? "图库里没有这个图名"
+                    : string.Join("；", skipReasons.Distinct());
+
                 var skippedNote = emptyCount == 0
                     ? string.Empty
-                    : hasFace
-                        ? $"有 {emptyCount} 条只含表外表情名，已跳过：{ToolPlatforms.DisplayName(chat.Platform)} 的表情表里查不到这些名字，"
-                          + "请改用文字或直接写 emoji 字符（如 😂）。"
-                        : $"有 {emptyCount} 条只含表外表情名/表情标记，已跳过：{ToolPlatforms.DisplayName(chat.Platform)} 发不了系统表情，"
-                          + "请改说文字或直接写 emoji 字符（如 😂）。";
+                    : $"有 {emptyCount} 条只含图库里查不到的图名，已跳过（{skipDetail}）。"
+                      + "先调 gallery_list 看看图库里有什么，或 gallery_save 把图存进去。";
 
                 if (sent == 0 && failures.Count == 0 && emptyCount > 0)
                 {
-                    // 一条都没发出去，且原因全是表情查不到。
-                    // 没有 Face 能力的平台再补一句"为什么连近似都发不了"，免得它换个表外名字接着试。
-                    var platformHint = hasFace
-                        ? string.Empty
-                        : $"而且{ToolPlatforms.DisplayName(chat.Platform)} 发不了系统表情，";
-                    return "这条消息里的表情名都不在表情表里（发出去只会变成字面量），"
-                           + platformHint
-                           + "请改用文字或直接写 emoji 字符。";
+                    // 一条都没发出去，且原因全是图名查不到。
+                    // 不加"下一步"它只会换个名字接着试，所以把"图库里有什么"这条明路指给它。
+                    return $"这条消息里的图名在图库里查不到（{skipDetail}），发出去只会变成字面量。"
+                           + "先调 gallery_list 看看图库里有什么；没有合适的就用文字说。";
                 }
 
                 if (failures.Count == 0)
@@ -254,12 +252,8 @@ public static class SendMessageTool
                 "向**当前会话**发送消息。只有调用这个工具，你说的话才会真正发出去。" +
                 $"可以一次发送多条（最多 {cap} 条），用于模拟真人把一句话分几条发。" +
                 "不需要也不能指定发给谁 —— 会话是固定的。" +
-                (hasFace
-                    ? "发图片和发文字**用同一个工具**：先 list_faces 查到名字，再把 [表情:名字] 写进消息里即可"
-                      + "（单独一条只写 [表情:名字] 会作为大图发出）。图片的实际发送方式由通道自行处理，你不用管。"
-                    : "⚠️ 本平台**没有**系统表情能力：**不要**写 [表情:名字] —— 写了也不会变成表情，"
-                      + "只会变成一串方括号，或者干脆发不出去。想表达情绪就直接写 emoji 字符（😂🥲）或文字。"
-                      + "发图片仍用这个工具，实际发送方式由通道自行处理，你不用管。"));
+                "发图用同一个工具：先用 gallery_list 看图库里有什么，再把 [图:名字] 写进消息里" +
+                "（例如 `哈哈哈[图:猫猫头]`）。图片的实际发送方式由通道自行处理，你不用管。");
     }
 
     /// <summary>

@@ -1,4 +1,3 @@
-using ZipperAIQQ.Agent.Faces;
 using ZipperAIQQ.Agent.Security;
 using ZipperAIQQ.Agent.Tools;
 using ZipperAIQQ.Channel;
@@ -9,9 +8,15 @@ namespace ZipperAIQQ.Tests.Agent;
 /// P1-7 / A-8：工具可见性要按**通道能力**过滤，而不只是按平台归属过滤。
 /// </summary>
 /// <remarks>
-/// <c>list_faces</c> 是这条的判据：它走统一抽象、平台位怎么标都不对，
+/// <para>
+/// 当年的判据是 <c>list_faces</c>：它走统一抽象、平台位怎么标都不对，
 /// 真正决定"能不能用"的是通道有没有表情表（<see cref="ChannelCapabilities.Face"/>）。
-/// 官方 <c>qqbot</c> 没有 → 不可见；NapCat（<c>qq</c>）有 → 可见。
+/// </para>
+/// <para>
+/// 表情表已下线（2026-12-13 改成图库），**今天没有任何工具要求能力位** —— 图库发的是本地图片文件，
+/// 任何通道都能发。这个接缝仍然要守住：能力位是"这条通道真的做不做得到"的唯一表达方式，
+/// 所以位本身留着，判定逻辑也留着，只是现在没有工具用它。
+/// </para>
 /// </remarks>
 public sealed class ToolCapabilityFilterTests
 {
@@ -29,25 +34,27 @@ public sealed class ToolCapabilityFilterTests
         | ChannelCapabilities.Mention;
 
     [Fact]
-    public void List_faces_requires_the_face_capability()
+    public void Gallery_tools_require_no_capability_bits()
     {
-        Assert.Equal(ChannelCapabilities.Face, ToolCatalog.RequiredCapabilitiesOf(ListFacesTool.ToolName));
+        // 图库不走平台专属 API：能力再少的通道也能发本地图片
+        Assert.Equal(ChannelCapabilities.None, ToolCatalog.RequiredCapabilitiesOf(GalleryTools.ListToolName));
+        Assert.Equal(ChannelCapabilities.None, ToolCatalog.RequiredCapabilitiesOf(GalleryTools.SaveToolName));
+
+        Assert.True(ToolCatalog.IsAvailableOn(GalleryTools.ListToolName, ToolPlatforms.QqBotId, QqBot));
+        Assert.True(ToolCatalog.IsAvailableOn(GalleryTools.SaveToolName, ToolPlatforms.QqBotId, QqBot));
+        Assert.True(ToolCatalog.IsAvailableOn(GalleryTools.ListToolName, ToolPlatforms.QqBotId, ChannelCapabilities.None));
     }
 
     [Fact]
-    public void List_faces_is_visible_when_the_channel_can_send_faces()
+    public void No_tool_requires_a_capability_bit_today()
     {
-        Assert.True(ToolCatalog.IsAvailableOn(ListFacesTool.ToolName, ToolPlatforms.QqId, NapCat));
-    }
+        // 表情表下线后，表里不该还有任何工具要 Face 位 —— 有的话它会永远不可见（没有通道带这一位）
+        var demanding = ToolCatalog.All
+            .Where(i => ToolCatalog.RequiredCapabilitiesOf(i.Key) != ChannelCapabilities.None)
+            .Select(i => i.Key)
+            .ToList();
 
-    [Fact]
-    public void List_faces_is_hidden_on_qqbot_which_has_no_face_catalog()
-    {
-        // A-8 的原始缺陷：平台位是 All、又没有任何能力要求 → 官方会话里照样可见
-        Assert.False(ToolCatalog.IsAvailableOn(ListFacesTool.ToolName, ToolPlatforms.QqBotId, QqBot));
-
-        // 平台位本身仍然放行（All）—— 拦住它的是能力，不是平台
-        Assert.True(ToolCatalog.IsAvailableOn(ListFacesTool.ToolName, ToolPlatforms.QqBotId));
+        Assert.Empty(demanding);
     }
 
     [Fact]
@@ -78,7 +85,7 @@ public sealed class ToolCapabilityFilterTests
     [Fact]
     public void Capability_bits_are_distinct()
     {
-        // Face 是新加的一位：不能和既有位撞（撞了就等于给所有标准通道开了表情）
+        // Face 这一位保留（平台能力描述，不随工具下线），且不能和既有位撞
         Assert.Equal(0, (int)(ChannelCapabilities.Face & ChannelCapabilities.Standard));
         Assert.Equal(1 << 5, (int)ChannelCapabilities.Face);
     }

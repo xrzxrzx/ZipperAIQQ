@@ -2,7 +2,7 @@ using System.Diagnostics;
 using Microsoft.Extensions.AI;
 using Serilog;
 using ZipperAIQQ.Agent.Events;
-using ZipperAIQQ.Agent.Faces;
+using ZipperAIQQ.Agent.Gallery;
 using ZipperAIQQ.Agent.Llm;
 using ZipperAIQQ.Agent.Cost;
 using ZipperAIQQ.Agent.Express;
@@ -42,7 +42,7 @@ public sealed class ChatAgent : IChatAgent
     private readonly IChatClientProvider _clients;
     private readonly IMessageChannel _channel;
     private readonly IMessageStore _store;
-    private readonly FaceCatalog _faces;
+    private readonly ImageGallery _gallery;
 
     /// <summary>会话级发送节流：保证两次真正发出去之间至少隔 MinSendIntervalMs。</summary>
     private readonly SendThrottle _sendThrottle = new();
@@ -107,7 +107,7 @@ public sealed class ChatAgent : IChatAgent
         _clients = deps.Client;
         _channel = deps.Channel;
         _store = deps.Store;
-        _faces = deps.Faces;
+        _gallery = deps.Gallery;
         _retriever = deps.Retriever;
         _summaries = deps.Summaries;
         _summaryStore = deps.SummaryStore;
@@ -609,7 +609,7 @@ public sealed class ChatAgent : IChatAgent
             request.Chat,
             _options.MaxMessagesPerCall,
             ct => _sendThrottle.WaitAsync(_options.MinSendIntervalMs, ct),
-            _faces,
+            _gallery.Resolve,
             _metrics,
             n =>
             {
@@ -749,14 +749,14 @@ public sealed class ChatAgent : IChatAgent
                 // 降级路径同样要过免拒绝校准：它与工具路径是同一个用户可见结果
                 var partText = await HygieneAsync(part, ct).ConfigureAwait(false);
 
-                var segments = MessageContentParser.Parse(partText, _faces);
+                var segments = MessageContentParser.Parse(partText, _gallery.Resolve, out var skipReason);
 
-                // 这一条只含表外表情名 / 表情标记：解析后一个段都不剩。
+                // 这一条只含图库里查不到的图名：解析后一个段都不剩。
                 // 绝不能把标记原文当话发出去（BUG-9），也不能因此影响别的分条 —— 跳过这一条就好。
                 if (segments.Count == 0)
                 {
                     _logger.Debug(
-                        "降级代发跳过一条空解析（会话 {SessionId}）：只含表情表里没有的表情名", SessionId);
+                        "降级代发跳过一条空解析（会话 {SessionId}）：{Reason}", SessionId, skipReason);
                     continue;
                 }
 
@@ -889,13 +889,18 @@ public sealed class ChatAgent : IChatAgent
             Chat = request.Chat,
             Sender = request.Sender,
             Role = _roles.Resolve(request.Sender.UserId, request.Chat.Platform),
+            // 入站段要给工具看：gallery_save 要"存这条消息里最近的那张图"
+            Batch = request.Batch,
+            Segments = request.Segments,
         };
 
         var tools = new List<AITool>
         {
             sendMessage,
-            ListFacesTool.Create(_faces),
         };
+
+        tools.AddRange(GalleryTools.Create(
+            context, _permissionGate, _gallery, _workspace, _imageFetcher, _logger));
 
         tools.AddRange(FileTools.Create(context, _permissionGate, _workspace, _fileMaxBytes));
         tools.AddRange(ScheduleTools.Create(context, _permissionGate, _schedules));
@@ -1552,8 +1557,9 @@ public sealed class ChatAgent : IChatAgent
                     contents.Add(new TextContent(text.Text));
                     break;
 
-                case FaceSegment face:
-                    contents.Add(new TextContent(RenderFace(face)));
+                case FaceSegment:
+                    // 表情表已废弃：查不到名字了，但必须告诉模型"这里是个表情"（见 RenderSegments）
+                    contents.Add(new TextContent("[表情]"));
                     break;
 
                 case RecordSegment record:
@@ -1613,7 +1619,9 @@ public sealed class ChatAgent : IChatAgent
             sb.Append(segment switch
             {
                 TextSegment text => text.Text,
-                FaceSegment face => RenderFace(face),
+                // 入站表情：表情表已废弃（2026-12-13 改图库），查不到名字了，
+                // 但**必须让模型知道"对方发了个表情"** —— 什么都不给，它会把表情当成消息里的空白。
+                FaceSegment => "[表情]",
                 // 语音：**转写已在通道层完成**（FR-1.5），这里只负责呈现结果
                 RecordSegment record => RecordDisplay.Render(record),
                 // 历史里的图片：**当前消息**会把图作为 UriContent 传给模型（多模态），
@@ -1631,24 +1639,6 @@ public sealed class ChatAgent : IChatAgent
 
         var rendered = sb.ToString().Trim();
         return rendered.Length > 0 ? rendered : fallback;
-    }
-
-    /// <summary>
-    /// 把入站表情渲染成**模型能认出来的形式**。
-    /// </summary>
-    /// <remarks>
-    /// ⚠️ 以前输出的是 <c>[笑哭]</c> —— 模型会把它当成普通方括号文字，
-    /// 根本不知道「对方发了个表情」，因此既不会复读、也不会学着用（实测踩到）。
-    /// 现在和出站格式统一成 <c>[表情:名字]</c>：模型看到就知道这是表情，
-    /// 而且**可以直接照抄这个标记发回去**。
-    /// </remarks>
-    private string RenderFace(FaceSegment face)
-    {
-        var entry = _faces.GetById(face.Id);
-
-        // 查不到名字时也要说清"这是个表情"，否则模型会以为消息里有段空白。
-        // 带上 id：模型至少能原样复读同一个表情，排查时也能看出是哪一个（问题记录 #25）。
-        return entry is null ? "[表情:" + face.Id + "]" : "[表情:" + entry.Name + "]";
     }
 
     // 语音段的渲染见 RecordDisplay（三种情形要分开，那段判断自带单测）

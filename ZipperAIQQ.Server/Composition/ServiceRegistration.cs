@@ -3,7 +3,6 @@ using Microsoft.Extensions.DependencyInjection;
 using Serilog;
 using ZipperAIQQ.Agent;
 using ZipperAIQQ.Agent.Embedding;
-using ZipperAIQQ.Agent.Faces;
 using ZipperAIQQ.Agent.Llm;
 using ZipperAIQQ.Agent.Memory;
 using ZipperAIQQ.Agent.Security;
@@ -388,7 +387,23 @@ public static partial class ServiceRegistration
         SelfId = options.SelfId,
     };
 
-    /// <summary>读取全局人设文件；读不到就用兜底文案。</summary>
+    /// <summary>
+    /// 全局人设的兜底文案：<c>config/persona.md</c> **不存在、为空、或只有空白**时用它。
+    /// </summary>
+    /// <remarks>
+    /// <para>
+    /// 2026-12-13 定：<c>config/persona.md</c> 不再随仓库分发（默认就是"没有这个文件"）。
+    /// 人设是**部署方的口味**，不该由仓库替所有使用者选一个；源码里只留这一串保底，
+    /// 让「什么都没配」的部署也能正常聊天，而不是起不来或者冷冰冰地不说话。
+    /// </para>
+    /// <para>
+    /// 要真正的人设：在客户端「配置 → 人设」里写（会落到 <c>config/persona.md</c>），
+    /// 或直接放一个非空的 <c>config/persona.md</c>。两条路都是"文件优先于这里"。
+    /// </para>
+    /// </remarks>
+    private const string FallbackPersona = "你是一个聊天助手，用简短自然的中文回复。";
+
+    /// <summary>读取全局人设文件；文件缺失或内容为空就用 <see cref="FallbackPersona"/>。</summary>
     private static Persona LoadGlobalPersona(string path)
     {
         var fullPath = Path.GetFullPath(path);
@@ -401,6 +416,6 @@ public static partial class ServiceRegistration
             }
         }
 
-        return new Persona("fallback", "你是一个聊天助手，用简短自然的中文回复。");
+        return new Persona("fallback", FallbackPersona);
     }
 }

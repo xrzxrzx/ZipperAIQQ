@@ -1,7 +1,7 @@
 using System.Text.Json;
 using Microsoft.Extensions.AI;
 using Serilog;
-using ZipperAIQQ.Agent.Faces;
+using ZipperAIQQ.Agent.Gallery;
 using ZipperAIQQ.Agent.Tools;
 using ZipperAIQQ.Channel.Models;
 using ZipperAIQQ.Storage;
@@ -158,16 +158,45 @@ public sealed class ToolOptionalParamsTests : IAsyncLifetime
     }
 
     [Fact]
-    public async Task List_faces_works_without_keyword()
+    public async Task List_faces_successor_gallery_list_works_without_keyword()
     {
-        // list_faces 的唯一参数就是可空的 keyword：模型想"看常用的"时不会传参
-        var catalog = FaceCatalog.Load(Path.Combine(AppContext.BaseDirectory, "config", "faces.qq.json"));
-        var function = ListFacesTool.Create(catalog);
+        // 表情表下线后接替它的是图库（gallery_list）：唯一的参数是可空的 keyword，
+        // 模型想"看看有什么"时不会传参 —— 与当年 list_faces 同一个坑。
+        var root = Path.Combine(Path.GetTempPath(), $"zipper-toolopt-gallery-{Guid.NewGuid():N}");
+        try
+        {
+            var gallery = new ImageGallery(root, Logger);
+            var function = GalleryTools.Create(
+                    new ZipperAIQQ.Agent.Security.ToolCallContext
+                    {
+                        Chat = Chat,
+                        Sender = new SenderInfo { UserId = "10001", Nickname = "测试用户" },
+                        Role = ZipperAIQQ.Agent.Security.Role.Whitelist,
+                    },
+                    new ZipperAIQQ.Agent.Security.PermissionGate(),
+                    gallery,
+                    new ZipperAIQQ.Agent.Security.WorkspacePathResolver(root),
+                    imageFetcher: null,
+                    Logger)
+                .OfType<AIFunction>()
+                .Single(t => t.Name == GalleryTools.ListToolName);
 
-        Assert.DoesNotContain("keyword", RequiredOf(function));
+            Assert.DoesNotContain("keyword", RequiredOf(function));
 
-        var result = await function.InvokeAsync(new AIFunctionArguments());
+            var result = await function.InvokeAsync(new AIFunctionArguments());
 
-        Assert.NotNull(result);
+            Assert.NotNull(result);
+        }
+        finally
+        {
+            try
+            {
+                Directory.Delete(root, recursive: true);
+            }
+            catch (IOException)
+            {
+                // 临时目录删不掉不影响结论
+            }
+        }
     }
 }
