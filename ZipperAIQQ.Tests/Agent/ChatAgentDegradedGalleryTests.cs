@@ -24,7 +24,7 @@ using ZipperAIQQ.Storage.Summaries;
 namespace ZipperAIQQ.Tests.Agent;
 
 /// <summary>
-/// BUG-9 的降级代发分支：只含表外表情名的分条不能变成字面量，也不能连累别的分条。
+/// BUG-9 的降级代发分支：只含查不到的图名的分条不能变成字面量，也不能连累别的分条。
 /// </summary>
 /// <remarks>
 /// <para>
@@ -33,18 +33,24 @@ namespace ZipperAIQQ.Tests.Agent;
 /// 与工具走**同一套解析**，所以这里必须同样"解析为空就跳过这一条"。
 /// </para>
 /// <para>
+/// 2026-12-13 起标记换成 <c>[图:名字]</c>（<c>[表情:名字]</c> 只剩历史别名）：
+/// 图名查不到时同样一条字节都不发。
+/// </para>
+/// <para>
 /// 存储用真实 SQLite（临时库）：假 store 只能证明"我写对了假实现"。
 /// </para>
 /// </remarks>
-public sealed class ChatAgentDegradedFaceTests : IAsyncLifetime
+public sealed class ChatAgentDegradedGalleryTests : IAsyncLifetime
 {
     private static readonly ILogger Logger = new LoggerConfiguration().CreateLogger();
 
-    private readonly string _dbPath = Path.Combine(Path.GetTempPath(), $"zipper-face-{Guid.NewGuid():N}.db");
+    private readonly string _dbPath = Path.Combine(Path.GetTempPath(), $"zipper-gallery-{Guid.NewGuid():N}.db");
+    private readonly string _workspaceRoot = Path.Combine(
+        Path.GetTempPath(), $"zipper-gallery-ws-{Guid.NewGuid():N}");
     private readonly string _connectionString;
     private readonly SqliteDatabase _db;
 
-    public ChatAgentDegradedFaceTests()
+    public ChatAgentDegradedGalleryTests()
     {
         _connectionString = $"Data Source={_dbPath}";
         _db = new SqliteDatabase(_connectionString, Logger);
@@ -64,13 +70,22 @@ public sealed class ChatAgentDegradedFaceTests : IAsyncLifetime
         {
             // 连接池可能还持有句柄；临时文件删不掉不影响结论
         }
+
+        try
+        {
+            Directory.Delete(_workspaceRoot, recursive: true);
+        }
+        catch (IOException)
+        {
+            // 临时目录删不掉不算失败
+        }
     }
 
     [Fact]
-    public async Task DegradedSend_SkipsFaceOnlyPart_AndDeliversTheRest()
+    public async Task DegradedSend_SkipsImageOnlyPart_AndDeliversTheRest()
     {
-        // 按空行分成两条：第一条只有一枚查不到的表情标记，第二条是正经话。
-        var client = new FixedTextClient("[表情:完全不存在的表情]\n\n该起床啦");
+        // 按空行分成两条：第一条只有一枚查不到的图标记，第二条是正经话。
+        var client = new FixedTextClient("[图:完全不存在的图]\n\n该起床啦");
 
         var (channel, _, result) = await RunAsync(client);
 
@@ -80,13 +95,25 @@ public sealed class ChatAgentDegradedFaceTests : IAsyncLifetime
     }
 
     [Fact]
-    public async Task DegradedSend_AllPartsAreFaceOnly_SendsNothing()
+    public async Task DegradedSend_AllPartsAreImageOnly_SendsNothing()
     {
-        var client = new FixedTextClient("[表情:完全不存在的表情]");
+        var client = new FixedTextClient("[图:完全不存在的图]");
 
         var (channel, _, result) = await RunAsync(client);
 
         // 一条都发不出去，但也不算发送失败：通道没坏，是内容本身没法发
+        Assert.Empty(channel.Sent);
+        Assert.Equal(0, result.MessagesSent);
+    }
+
+    [Fact]
+    public async Task DegradedSend_LegacyFaceAlias_WithUnknownName_SendsNothing()
+    {
+        // 历史提示词教过 [表情:名字]：图库里查不到时同样一个字节都不发（别名不能变成漏网的口子）
+        var client = new FixedTextClient("[表情:叉腰]");
+
+        var (channel, _, result) = await RunAsync(client);
+
         Assert.Empty(channel.Sent);
         Assert.Equal(0, result.MessagesSent);
     }
@@ -110,7 +137,7 @@ public sealed class ChatAgentDegradedFaceTests : IAsyncLifetime
             Client = new FakeProvider(client),
             Channel = channel,
             Store = messages,
-            Faces = ZipperAIQQ.Agent.Faces.FaceCatalog.Empty,
+            Gallery = new ZipperAIQQ.Agent.Gallery.ImageGallery(_workspaceRoot, Logger),
             Retriever = new MemoryRetriever(new ThrowingEmbedding(), embeddings, messages, metrics, Logger),
             Summaries = new SummaryService(new FakeProvider(client), messages, summaries, metrics, Logger),
             SummaryStore = summaries,
@@ -120,7 +147,7 @@ public sealed class ChatAgentDegradedFaceTests : IAsyncLifetime
             PermissionGate = new PermissionGate(),
             Policy = new ExecutionPolicy(settingsStore, ToolCatalog.All, Logger),
             Roles = new OwnerRoles(),
-            Workspace = new WorkspacePathResolver(Path.Combine(Path.GetTempPath(), "zipper-face-tests")),
+            Workspace = new WorkspacePathResolver(_workspaceRoot),
             Schedules = schedules,
             ReplyLength = new ReplyLengthOptions(),
             Options = new ChatAgentOptions(),

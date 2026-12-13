@@ -318,7 +318,6 @@ public static class ServerConfigLoader
             Whitelist = s.List("access", "whitelist", o.Whitelist),
 
             // ── paths ──
-            FacesPath = s.Str("paths", "faces", o.FacesPath)!,
             PersonaPath = s.Str("paths", "persona", o.PersonaPath)!,
             WorkspacePath = s.Str("paths", "workspace", o.WorkspacePath)!,
             EmbeddingModelDirectory = s.Str("paths", "embeddingModel", o.EmbeddingModelDirectory)!,

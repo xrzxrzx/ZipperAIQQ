@@ -6,7 +6,7 @@ using Microsoft.Extensions.Hosting;
 using Microsoft.Extensions.Logging;
 using Serilog;
 using ZipperAIQQ.Agent.Events;
-using ZipperAIQQ.Agent.Faces;
+using ZipperAIQQ.Agent.Gallery;
 using ZipperAIQQ.Agent.Llm;
 using ZipperAIQQ.Core.Events;
 using ZipperAIQQ.Server.Api;
@@ -286,7 +286,7 @@ static void SubscribeAgentEvents(IServiceProvider services)
 static async Task LogStartupSummaryAsync(
     IServiceProvider services, ServerOptions options, string databasePath)
 {
-    var faces = services.GetRequiredService<FaceCatalog>();
+    var gallery = services.GetRequiredService<ImageGallery>();
     var mode = options.Whitelist.Count > 0 ? "Whitelist" : "Blacklist（空=全放行）";
 
     // B6：NapCat 下线后不再有"通道地址"这回事 —— 打的是**驱动与平台**（官方通道的网关地址要
@@ -301,7 +301,7 @@ static async Task LogStartupSummaryAsync(
         mode, options.Whitelist.Count, ZipperAIQQ.Channel.QqBot.QqBotChannel.PlatformName);
     Log.Information("发送限速={Interval} ms，连发 {Max} 条后冷却 {Cooldown} ms",
         options.SendIntervalMs, options.MaxConsecutive, options.CooldownMs);
-    Log.Information("表情目录={Count} 个（{Path}）", faces.Count, options.FacesPath);
+    Log.Information("图库={Path}（发图用 [图:名字]，见 gallery_list）", gallery.DirectoryPath);
     Log.Information("人设文件={Path}", Path.GetFullPath(options.PersonaPath));
     Log.Information("权限：管理员 {Admins} 人 / 工具白名单 {Whitelist} 人；工作区={Workspace}；单文件上限 {Max} 字节",
         options.Admins.Count, options.ToolWhitelist.Count,

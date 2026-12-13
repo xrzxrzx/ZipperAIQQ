@@ -98,7 +98,10 @@ public sealed record ChatAgentDependencies
     public required Llm.IChatClientProvider Client { get; init; }
     public required IMessageChannel Channel { get; init; }
     public required Storage.Messages.IMessageStore Store { get; init; }
-    public required Faces.FaceCatalog Faces { get; init; }
+    /// <summary>
+    /// 图库（2026-12-13 起取代 FaceCatalog）：AI 能列、能发、能把入站图片存进来。
+    /// </summary>
+    public required Gallery.ImageGallery Gallery { get; init; }
     public required Memory.MemoryRetriever Retriever { get; init; }
     public required Memory.SummaryService Summaries { get; init; }
     public required Storage.Summaries.ISummaryStore SummaryStore { get; init; }

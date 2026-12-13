@@ -1,4 +1,3 @@
-using ZipperAIQQ.Agent.Faces;
 using ZipperAIQQ.Agent.Security;
 using ZipperAIQQ.Channel;
 
@@ -19,7 +18,7 @@ namespace ZipperAIQQ.Agent.Tools;
 /// <para>
 /// **平台归属**（决策五 / S3-D 的 D1）：只有真正"某个平台独有"的工具才标（如抖音的
 /// 好友 / 群 / 视频 / 评论区），其余一律默认 <see cref="ToolPlatform.All"/>。
-/// 发消息 / 表情 / 文件 / 定时 / 历史 / 网页搜索都是**平台无关**的 ——
+/// 发消息 / 图库 / 文件 / 定时 / 历史 / 网页搜索都是**平台无关**的 ——
 /// 它们走统一抽象，不该因为换了平台就消失。
 /// </para>
 /// <para>
@@ -34,7 +33,8 @@ public static class ToolCatalog
     public static readonly IReadOnlyList<PolicyItem> All =
     [
         Item(SendMessageTool.ToolName, "发送消息", null),
-        Item(ListFacesTool.ToolName, "查询表情", null),
+        Item(GalleryTools.ListToolName, "查看图库", ToolCapability.ReadFile),
+        Item(GalleryTools.SaveToolName, "存入图库", ToolCapability.WriteFile),
         Item("file_list", "列目录", ToolCapability.ReadFile),
         Item("file_read", "读文件", ToolCapability.ReadFile),
         Item("file_write", "写文件", ToolCapability.WriteFile),
@@ -131,19 +131,19 @@ public static class ToolCatalog
     /// <remarks>
     /// <para>
     /// A-8 的落地：平台归属（<c>qq</c> / <c>qqbot</c> / <c>douyin</c>）只能表达"这个工具属于哪个平台"，
-    /// 表达不了"这个平台上到底做不做得到"。<c>list_faces</c> 是典型：它不走平台专属 API，
+    /// 表达不了"这个平台上到底做不做得到"。当年的 <c>list_faces</c> 是典型：它不走平台专属 API，
     /// 走的是统一抽象，所以平台位怎么标都不对 —— 它真正需要的是「表情表」这件事本身。
     /// </para>
     /// <para>
-    /// 只有**确实需要**某能力位的工具才登记（今天只有 <c>list_faces</c> 要求
-    /// <see cref="ChannelCapabilities.Face"/>）；未登记的工具在任何通道上都可见，
-    /// 与 <see cref="PlatformsOf"/> 的"未登记默认 All"同一个取向：宁可多给一个选项，
-    /// 也不要在所有平台上把工具静默关掉。
+    /// 表情表已废弃（2026-12-13 改成图库）：图库发的是本地图片文件，任何通道都能发，
+    /// 所以**今天没有任何工具要求能力位**。这个接缝留着 —— 能力位是"这条通道真的做不做得到"的
+    /// 唯一表达方式，将来出现真正平台限定的能力（某平台独有的卡片消息之类）还要用它。
+    /// 未登记的工具在任何通道上都可见，与 <see cref="PlatformsOf"/> 的"未登记默认 All"
+    /// 同一个取向：宁可多给一个选项，也不要在所有平台上把工具静默关掉。
     /// </para>
     /// </remarks>
     public static ChannelCapabilities RequiredCapabilitiesOf(string toolName) => toolName switch
     {
-        ListFacesTool.ToolName => ChannelCapabilities.Face,
         _ => ChannelCapabilities.None,
     };
 
@@ -175,6 +175,8 @@ public static class ToolCatalog
     /// <summary>按工具名查能力等级（没有声明的返回 <c>null</c>）。</summary>
     public static ToolCapability? CapabilityOf(string toolName) => toolName switch
     {
+        GalleryTools.ListToolName => ToolCapability.ReadFile,
+        GalleryTools.SaveToolName => ToolCapability.WriteFile,
         "file_list" or "file_read" => ToolCapability.ReadFile,
         "file_write" or "file_edit" or "file_move" => ToolCapability.WriteFile,
         "file_delete" => ToolCapability.DeleteFile,

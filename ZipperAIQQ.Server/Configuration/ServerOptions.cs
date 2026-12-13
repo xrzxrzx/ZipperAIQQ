@@ -60,7 +60,6 @@ public sealed record ServerOptions
 
     // ── 存储与资源 ──
     public string DatabasePath { get; init; } = "./data/zipperaiqq.db";
-    public string FacesPath { get; init; } = "./config/faces.qq.json";
     public string EmbeddingModelDirectory { get; init; } = "./temp/bge-small-zh-v1.5";
 
     /// <summary>全局人设文件（Markdown）。会话级人设可以在运行时覆盖它。</summary>
@@ -373,7 +372,6 @@ public sealed record ServerOptions
                 : Enum.Parse<LlmApiKind>(apiKindText, ignoreCase: true),
 
             DatabasePath = Optional("ZIPPER_DB") ?? "./data/zipperaiqq.db",
-            FacesPath = Optional("ZIPPER_FACES") ?? "./config/faces.qq.json",
             EmbeddingModelDirectory = Optional("ZIPPER_EMBEDDING_MODEL") ?? "./temp/bge-small-zh-v1.5",
             PersonaPath = Optional("ZIPPER_PERSONA") ?? "./config/persona.md",
 

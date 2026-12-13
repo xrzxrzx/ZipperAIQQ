@@ -138,7 +138,8 @@ public sealed class ChatAgentSilenceTests : IAsyncLifetime
             Client = new FakeProvider(client),
             Channel = channel,
             Store = messages,
-            Faces = ZipperAIQQ.Agent.Faces.FaceCatalog.Empty,
+            Gallery = new ZipperAIQQ.Agent.Gallery.ImageGallery(
+                Path.Combine(Path.GetTempPath(), "zipper-silence-tests"), Logger),
             Retriever = new MemoryRetriever(new ThrowingEmbedding(), embeddings, messages, metrics, Logger),
             Summaries = new SummaryService(new FakeProvider(client), messages, summaries, metrics, Logger),
             SummaryStore = summaries,

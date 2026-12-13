@@ -268,7 +268,8 @@ public sealed class ExpressAssemblyTests : IAsyncLifetime
             Client = provider,
             Channel = channel,
             Store = messages,
-            Faces = ZipperAIQQ.Agent.Faces.FaceCatalog.Empty,
+            Gallery = new ZipperAIQQ.Agent.Gallery.ImageGallery(
+                Path.Combine(Path.GetTempPath(), "zipper-express-tests"), Logger),
             Retriever = new MemoryRetriever(new ThrowingEmbedding(), embeddings, messages, metrics, Logger),
             Summaries = new SummaryService(provider, messages, summaries, metrics, Logger),
             SummaryStore = summaries,

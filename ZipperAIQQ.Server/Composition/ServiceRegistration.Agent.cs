@@ -3,7 +3,7 @@ using Microsoft.Extensions.DependencyInjection;
 using Serilog;
 using ZipperAIQQ.Agent;
 using ZipperAIQQ.Agent.Embedding;
-using ZipperAIQQ.Agent.Faces;
+using ZipperAIQQ.Agent.Gallery;
 using ZipperAIQQ.Agent.Llm;
 using ZipperAIQQ.Agent.Memory;
 using ZipperAIQQ.Agent.Security;
@@ -72,8 +72,12 @@ public static partial class ServiceRegistration
             sp.GetRequiredService<IMetricsStore>(),
             sp.GetRequiredService<ILogger>()));
 
-        // ── 表情目录 ──
-        services.AddSingleton(_ => FaceCatalog.Load(Path.GetFullPath(options.FacesPath)));
+        // ── 图库（2026-12-13 起取代 QQ 系统表情表）──
+        // 目录固定在工作区根的 gallery/：部署侧唯一声明的可写目录就是工作区，
+        // 再造一个"图库路径"配置项只会多一处能配错的地方。
+        services.AddSingleton(sp => new ImageGallery(
+            sp.GetRequiredService<WorkspacePathResolver>().Root,
+            sp.GetRequiredService<ILogger>()));
 
         // ── 人设（D4/D12）：全局来自文件，会话级可在运行时覆盖 ──
         var globalPersona = LoadGlobalPersona(options.PersonaPath);
@@ -106,7 +110,7 @@ public static partial class ServiceRegistration
                 Client = sp.GetRequiredService<IChatClientProvider>(),
                 Channel = sp.GetRequiredService<IMessageChannel>(),
                 Store = sp.GetRequiredService<IMessageStore>(),
-                Faces = sp.GetRequiredService<FaceCatalog>(),
+                Gallery = sp.GetRequiredService<ImageGallery>(),
                 Retriever = sp.GetRequiredService<MemoryRetriever>(),
                 Summaries = sp.GetRequiredService<SummaryService>(),
                 SummaryStore = sp.GetRequiredService<ISummaryStore>(),

@@ -141,7 +141,8 @@ public sealed class ChatAgentSteerTests : IAsyncLifetime
             Client = new FakeProvider(chain),
             Channel = channel,
             Store = messages,
-            Faces = ZipperAIQQ.Agent.Faces.FaceCatalog.Empty,
+            Gallery = new ZipperAIQQ.Agent.Gallery.ImageGallery(
+                Path.Combine(Path.GetTempPath(), "zipper-steer-tests"), Logger),
             Retriever = new MemoryRetriever(new ThrowingEmbedding(), embeddings, messages, metrics, Logger),
             Summaries = new SummaryService(new FakeProvider(chain), messages, summaries, metrics, Logger),
             SummaryStore = summaries,
