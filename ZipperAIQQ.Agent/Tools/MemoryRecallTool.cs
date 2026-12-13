@@ -26,7 +26,7 @@ public static class MemoryRecallTool
         ArgumentNullException.ThrowIfNull(policy);
 
         yield return AIFunctionFactory.Create(
-            async (string query, int? topK, CancellationToken ct) =>
+            async (string query, int? topK = null, CancellationToken ct = default) =>
             {
                 if (!IsEnabled(policy, context.Role, out var denial))
                 {

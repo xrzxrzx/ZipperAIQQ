@@ -37,7 +37,7 @@ public static class CrossPlatformTools
         ArgumentNullException.ThrowIfNull(policy);
 
         yield return AIFunctionFactory.Create(
-            async (string kind, string? platform, string? keyword, CancellationToken ct) =>
+            async (string kind, string? platform = null, string? keyword = null, CancellationToken ct = default) =>
             {
                 if (!IsEnabled(policy, context.Role, out var denial))
                 {

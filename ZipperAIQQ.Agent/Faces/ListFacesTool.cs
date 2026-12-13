@@ -14,7 +14,7 @@ public static class ListFacesTool
         ArgumentNullException.ThrowIfNull(catalog);
 
         return AIFunctionFactory.Create(
-            (string? keyword) =>
+            (string? keyword = null) =>
             {
                 var matches = catalog.Search(keyword, limit: 15);
                 if (matches.Count == 0)
