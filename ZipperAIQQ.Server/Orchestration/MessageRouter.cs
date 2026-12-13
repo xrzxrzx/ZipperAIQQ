@@ -289,7 +289,10 @@ public sealed class MessageRouter : BackgroundService
             Sender = last.Sender,
             Now = last.OccurredAt,
             UserText = last.PlainText,
-            Segments = last.Segments,
+            // 段必须**合并整批**（BUG-02）：图片 / 语音只在各自那条消息里，
+            // 只取最后一条的段会把先前那条的图彻底丢掉 —— ChatAgent 的 hasImage
+            // 与视觉投喂都看这一份，丢了就等于「读不到图片」。见 BatchSegments。
+            Segments = BatchSegments.Merge(batch),
             Batch = batch,
         }, ct).ConfigureAwait(false);
 

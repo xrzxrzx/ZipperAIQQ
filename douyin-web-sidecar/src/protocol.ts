@@ -342,16 +342,34 @@ export interface NormalizedInbound {
 }
 
 /**
+ * 诊断日志出口（当前只服务「图片消息取不到 url」那一条 warn）。
+ *
+ * 为什么是参数而不是 import 一个 logger：本文件是**纯函数翻译层**（规范 §2 禁止 import
+ * 有副作用的模块），而 sidecar 的日志通道 `Logger` 在 `main.ts` 里、经 `options.log` 注入，
+ * 翻译层拿不到它。留成参数还有一个好处 —— 单测能把输出抓下来，
+ * 把「只许打键名、不许打 URL」这条约束钉死。
+ */
+export type ProtocolWarn = (message: string) => void;
+
+/** 默认出口：控制台（sidecar 的 stdout/stderr 由服务端一并收走，warn 不会丢）。 */
+const warnToConsole: ProtocolWarn = (message) => {
+  console.warn(message);
+};
+
+/**
  * 私信消息 → 归一化事件。
  *
  * @param body `im_proto.MessageBody`
  * @param selfUid 自己的 uid（用于从 `conversationId` 里推出「对方」是谁）
+ * @param now 当前时间（平台没给时间戳时兜底；单测可注入）
+ * @param warn 诊断日志出口（默认写控制台；单测可注入回收）
  * @returns 无法处理（命令型事件 / 缺会话）返回 `null`
  */
 export function normalizePrivateMessage(
   body: ProtoMessageBody,
   selfUid: string | null,
   now: () => number = Date.now,
+  warn: ProtocolWarn = warnToConsole,
 ): NormalizedInbound | null {
   const messageType = body.messageType ?? 0;
   if (messageType === MESSAGE_TYPE.command) {
@@ -393,6 +411,12 @@ export function normalizePrivateMessage(
       if (urls.length > 0) {
         imageUrls.push(...urls);
       } else {
+        // BUG-02：抖音私信图片的真实 content 形状至今没有抓包样本，`collectImageUrls`
+        // 只认四种形状，认不出就退化成 `[图片]` 占位 —— 模型端只看到一个占位符，
+        // 这就是「抖音通道读不到图片」的另一半（服务端侧的批段合并丢失已在 BatchSegments 修）。
+        // 这条 warn 只打**键名 + 类型 + 数组长度**：真实 URL 带 `x-signature` 与 `from=<uid>`，
+        // 打出来就是敏感信息泄漏（项目 CI 有真实账号守卫）。
+        warn(`图片消息无法提取 url：type=${messageType} ${describeContentShape(content)}`);
         placeholders.push("[图片]");
       }
       break;
@@ -810,6 +834,48 @@ function collectImageUrls(content: Record<string, unknown>): string[] {
   }
 
   return dedupe(urls);
+}
+
+/**
+ * `content` 的形状摘要：**只有键名与类型，绝不含值本体**。
+ *
+ * 例（这就是下次真机抓包时要看到的定形依据）：
+ *   `keys=url_list:array(2) of string, width:number`
+ *   `keys=url:object{uri,url_list}`
+ *
+ * 为什么不打值：图片 URL 里带 `x-signature` 与 `from=<uid>`，属敏感信息（CI 有真实账号守卫）。
+ * 深度只走两层：再深对「定形」没帮助，反倒更容易把签名参数带出来。
+ */
+function describeContentShape(content: Record<string, unknown>): string {
+  const keys = Object.keys(content).sort();
+  if (keys.length === 0) {
+    return "keys=(empty)";
+  }
+
+  const parts = keys.map((key) => `${key}:${describeValueType(content[key])}`);
+  return `keys=${parts.join(", ")}`;
+}
+
+/** 单个值的类型描述（数组带上长度与元素类型；对象只列键名）。 */
+function describeValueType(value: unknown): string {
+  if (Array.isArray(value)) {
+    const items: unknown[] = value;
+    return items.length === 0
+      ? "array(0)"
+      : `array(${items.length}) of ${describeValueType(items[0])}`;
+  }
+
+  const inner = asRecord(value);
+  if (inner) {
+    const keys = Object.keys(inner).sort();
+    return keys.length > 0 ? `object{${keys.join(",")}}` : "object";
+  }
+
+  if (value === null) {
+    return "null";
+  }
+
+  return typeof value;
 }
 
 /** 昵称：私信 content 里没有，靠 `display_name` / `nickname` 兜（多数情况为空，靠会话标题补）。 */

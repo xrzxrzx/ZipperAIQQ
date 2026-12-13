@@ -240,6 +240,78 @@ test("normalizePrivateMessage：图片消息取出 CDN 直链", () => {
   assert.deepEqual(event.placeholders, []);
 });
 
+// BUG-02：抖音私信图片的真实 content 形状仍待真机样本定形。取不到 url 时不许抛，
+// 但必须留一条**只含键名 + 类型**的 warn —— 那就是下一次定形的依据。
+const SIGNED_IMAGE_URL = "https://p3.douyinpic.com/obj/x.jpeg?x-signature=SECRETSIG&from=999";
+
+test("normalizePrivateMessage：图片消息取不到 url → [图片] 占位且不抛，warn 只打键名", () => {
+  const warnings: string[] = [];
+
+  const event = normalizePrivateMessage(
+    {
+      conversationId: CONVERSATION,
+      conversationType: 1,
+      messageType: MESSAGE_TYPE.image,
+      sender: PEER,
+      content: JSON.stringify({
+        uri: SIGNED_IMAGE_URL,
+        url_list: [],
+        preview: [{ uri: SIGNED_IMAGE_URL }],
+        width: 10,
+      }),
+    },
+    SELF,
+    () => 1_795_013_288_293,
+    (message) => {
+      warnings.push(message);
+    },
+  );
+
+  assert.ok(event);
+  assert.deepEqual(event.imageUrls, []);
+  assert.deepEqual(event.placeholders, ["[图片]"]);
+
+  assert.equal(warnings.length, 1);
+  const warning = warnings[0] ?? "";
+  // 键名 + 类型 + 数组长度：够用来定形
+  assert.ok(warning.includes("图片消息无法提取 url"), warning);
+  assert.ok(warning.includes("preview:array(1) of object{uri}"), warning);
+  assert.ok(warning.includes("url_list:array(0)"), warning);
+  assert.ok(warning.includes("uri:string"), warning);
+  assert.ok(warning.includes("width:number"), warning);
+  // 值本体一律不许出现在日志里（URL 带 x-signature 与 from=<uid>）
+  assert.ok(!warning.includes("x-signature"), warning);
+  assert.ok(!warning.includes("SECRETSIG"), warning);
+  assert.ok(!warning.includes("douyinpic"), warning);
+  assert.ok(!warning.includes("from=999"), warning);
+});
+
+test("normalizePrivateMessage：legacyImage 取不到 url 同口径（占位 + warn，不抛）", () => {
+  const warnings: string[] = [];
+
+  const event = normalizePrivateMessage(
+    {
+      conversationId: CONVERSATION,
+      conversationType: 1,
+      messageType: MESSAGE_TYPE.legacyImage,
+      sender: PEER,
+      content: JSON.stringify({ image_url: SIGNED_IMAGE_URL }),
+    },
+    SELF,
+    () => 1_795_013_288_293,
+    (message) => {
+      warnings.push(message);
+    },
+  );
+
+  assert.ok(event);
+  assert.deepEqual(event.placeholders, ["[图片]"]);
+  assert.equal(warnings.length, 1);
+  const warning = warnings[0] ?? "";
+  assert.ok(warning.includes("image_url:string"), warning);
+  assert.ok(!warning.includes("SECRETSIG"), warning);
+});
+
 test("normalizePrivateMessage：视频 / 分享卡片降级成占位（B4：带 itemId 时把 id 一起递出去）", () => {
   const video = normalizePrivateMessage(
     { conversationId: CONVERSATION, conversationType: 1, messageType: MESSAGE_TYPE.video, sender: PEER, content: "{}" },
