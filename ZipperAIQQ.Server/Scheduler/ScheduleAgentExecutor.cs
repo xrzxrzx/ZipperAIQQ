@@ -1,6 +1,7 @@
 using Serilog;
 using ZipperAIQQ.Agent;
 using ZipperAIQQ.Agent.Cost;
+using ZipperAIQQ.Agent.Reply;
 using ZipperAIQQ.Channel;
 using ZipperAIQQ.Channel.Models;
 using ZipperAIQQ.Core.Time;
@@ -131,7 +132,9 @@ public sealed class ScheduleAgentExecutor : IScheduleExecutor
             $"【定时任务 #{task.Id} 到点】这是你之前给自己/主人的提醒，原内容如下：\n" +
             $"「{task.Content}」\n" +
             "请结合当前对话与人设，决定要不要发、发什么、分几条发（用 send_message）。" +
-            "如果确实已经没有提醒的必要（例如对方刚刚已经做过），就只输出 SKIP，不要发消息。";
+            "如果确实已经没有提醒的必要（例如对方刚刚已经做过），就只输出 SKIP，不要发消息。" +
+            "注意：SKIP 是**给程序的沉默信号**，不是一句要给对方看的话 —— " +
+            "不要用 send_message 把它发出去，也不要把它写进任何消息正文。";
 
         using var timeoutCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
         timeoutCts.CancelAfter(DecisionTimeout);
@@ -151,6 +154,18 @@ public sealed class ScheduleAgentExecutor : IScheduleExecutor
                     },
                     timeoutCts.Token)
                 .ConfigureAwait(false);
+
+            // BUG-10：SKIP 是给程序的沉默信号。模型偶尔会先调 send_message("SKIP") 再输出 SKIP，
+            // 那种"发出去的只有哨兵"的轮次不能记成 Sent（否则主人收到一条 SKIP，执行记录还写着已发送）。
+            if (ReplySilence.IsSilence(result.FinalText))
+            {
+                var silentDetail = result.MessagesSent > 0
+                    ? $"Agent 判定无需提醒（沉默信号 SKIP：本轮发出的 {result.MessagesSent} 条只含哨兵，按未发送处理）"
+                    : "Agent 判定无需提醒（沉默信号 SKIP）";
+
+                return await RecordAsync(task, ScheduleExecutionOutcome.SkippedByAgent, silentDetail, ct)
+                    .ConfigureAwait(false);
+            }
 
             if (result.MessagesSent > 0)
             {

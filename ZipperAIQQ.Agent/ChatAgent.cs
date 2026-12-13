@@ -632,7 +632,13 @@ public sealed class ChatAgent : IChatAgent
         // 通道坏了：不再重试（模型说什么都发不出去），也别浪费一次调用
         var channelDown = _lastSendFailure is { } lastKind && SendFailureClassifier.IsChannelDown(lastKind);
 
-        if (DriftRetryPolicy.ShouldRetry(sent, finalText, _lastSendFailure))
+        // 定时任务的沉默哨兵（BUG-10）：SKIP 是给程序的信号，不是要发的话。
+        // 这里必须先拦：漂移重试会追加那句「请调用 send_message 把你要说的话真正发出去」，
+        // 模型收到就顺手把 SKIP 当内容发了出去（生产实测）——不重试既省一次调用，也不会把哨兵逼成消息。
+        // 只在定时任务作用域内生效：普通聊天里主人真的只回一句 SKIP，不该被吞。
+        var silentInSchedule = IsScheduleSilence(finalText);
+
+        if (!silentInSchedule && DriftRetryPolicy.ShouldRetry(sent, finalText, _lastSendFailure))
         {
             activity?.SetTag("drift.detected", "no_tool_call");
             PublishEvent(new DriftDetectedEvent(SessionId, BeijingTime.Now, "instruction", "no_tool_call"));
@@ -670,7 +676,8 @@ public sealed class ChatAgent : IChatAgent
         // ══════ §8.3 降级：连续 2 次都没调工具 → 由我们代发 ══════
         // 兜底不是"随便发发"：表情照样解析、按空行分条，与 send_message 工具**同一套解析**。
         // （上一版这里直接拼 TextSegment，结果表情变字面量、几句话挤成一条 —— 实测抓到的 bug。）
-        if (sent == 0 && !string.IsNullOrWhiteSpace(finalText) && !channelDown)
+        // 定时任务的沉默哨兵：SKIP 是给程序的信号，不是要发的话 —— 代发路径同样不能把它当正文发出去。
+        if (!IsScheduleSilence(finalText) && sent == 0 && !string.IsNullOrWhiteSpace(finalText) && !channelDown)
         {
             var parts = MessageContentParser.SplitByBlankLine(finalText, _options.MaxMessagesPerCall);
 
@@ -710,7 +717,9 @@ public sealed class ChatAgent : IChatAgent
 
         // 更新历史
         _history.Add(new ChatMessage(ChatRole.User, userLine));
-        if (!string.IsNullOrWhiteSpace(finalText))
+        // 定时任务的沉默哨兵不进历史：SKIP 不是"我说过的话"，
+        // 留在历史里会让下一轮继续模仿它（生产上就是这么一轮轮传下去的）。
+        if (!string.IsNullOrWhiteSpace(finalText) && !IsScheduleSilence(finalText))
         {
             _history.Add(new ChatMessage(ChatRole.Assistant, finalText));
         }
@@ -1396,6 +1405,21 @@ public sealed class ChatAgent : IChatAgent
 
         return true;
     }
+
+    /// <summary>
+    /// 本轮文本是不是定时任务的沉默哨兵（<c>SKIP</c>）。
+    /// </summary>
+    /// <remarks>
+    /// <para>
+    /// SKIP 是**给程序的信号**，不是要发的话（BUG-10）：定时任务到点时模型用「只输出 SKIP」
+    /// 表达"这没必要提醒"。没有这道闸，它会顺着漂移重试 / 降级代发 / 工具调用被真发出去。
+    /// </para>
+    /// <para>
+    /// **只在定时任务作用域内**判：普通聊天里主人真的只回一句 SKIP，那是他的原话，不该被吞。
+    /// </para>
+    /// </remarks>
+    private static bool IsScheduleSilence(string? text) =>
+        ScheduleExecutionScope.IsActive && ReplySilence.IsSilence(text);
 
     /// <summary>热窗裁剪（M1-C 会换成真正的三层策略）。</summary>
     private void TrimHistory()
