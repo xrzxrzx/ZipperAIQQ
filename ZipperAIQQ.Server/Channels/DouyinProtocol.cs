@@ -840,6 +840,14 @@ public static class DouyinProtocol
                     // 引用由帧级 replyTo 承载，不再单独进 segments（避免 sidecar 里重复表达）。
                     break;
 
+                case FaceSegment:
+                case MfaceSegment:
+                    // 抖音底座没有表情发送能力（sidecar 的 CAPABILITIES 只有 text / image）。
+                    // 以前这两类段落到 default 分支，被拼成「[表情]」「[表情包]」**当文字发出去**（BUG-4）。
+                    // 现在直接跳过、什么都不加；由上层按能力回告模型怎么改
+                    // （见 SendMessageTool 的能力感知描述 —— 没 Face 的平台教它别写 [表情:名字]）。
+                    break;
+
                 default:
                     array.Add(Segment("text", "text", $"[{GetSegmentLabel(segment)}]"));
                     break;

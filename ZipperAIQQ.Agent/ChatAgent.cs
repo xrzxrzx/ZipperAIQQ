@@ -699,10 +699,21 @@ public sealed class ChatAgent : IChatAgent
                 // 降级路径同样要过免拒绝校准：它与工具路径是同一个用户可见结果
                 var partText = await HygieneAsync(part, ct).ConfigureAwait(false);
 
+                var segments = MessageContentParser.Parse(partText, _faces);
+
+                // 这一条只含表外表情名 / 表情标记：解析后一个段都不剩。
+                // 绝不能把标记原文当话发出去（BUG-9），也不能因此影响别的分条 —— 跳过这一条就好。
+                if (segments.Count == 0)
+                {
+                    _logger.Debug(
+                        "降级代发跳过一条空解析（会话 {SessionId}）：只含表情表里没有的表情名", SessionId);
+                    continue;
+                }
+
                 // 会话级最小发送间隔（防风控）：不是"第几条之后才等"，而是每次真正发送前都排一次队
                 await _sendThrottle.WaitAsync(_options.MinSendIntervalMs, ct).ConfigureAwait(false);
 
-                if (await TrySendAsync(request.Chat, MessageContentParser.Parse(partText, _faces), ct).ConfigureAwait(false))
+                if (await TrySendAsync(request.Chat, segments, ct).ConfigureAwait(false))
                 {
                     sent++;
                 }

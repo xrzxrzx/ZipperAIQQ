@@ -28,6 +28,7 @@ public sealed class MessageContentParserTests : IDisposable
               "faces": [
                 { "kind": "system", "id": "13", "name": "笑哭", "tags": ["开心"], "common": true },
                 { "kind": "system", "id": "76", "name": "摊手", "tags": ["无奈"], "common": true },
+                { "kind": "system", "id": "4", "name": "得意", "tags": [], "common": false },
                 { "kind": "custom", "name": "猫猫头", "file": "https://example.com/cat.png", "common": false }
               ]
             }
@@ -93,6 +94,63 @@ public sealed class MessageContentParserTests : IDisposable
         var segments = MessageContentParser.Parse("参考[注释]", _catalog);
 
         Assert.Contains(segments, s => s is TextSegment t && t.Text.Contains("[注释]"));
+    }
+
+    // ───────────────── BUG-9：只有表外表情时不能回吐原文 ─────────────────
+    // 生产实测：正文为 `[表情:叉腰]` 的消息被原样发到 QQ，主人看到一串方括号。
+    // 根因是 Parse 末尾"结果为空就把原文整段还回去"。
+
+    [Fact]
+    public void Only_unknown_explicit_face_yields_no_segments()
+    {
+        // 整条消息只有一枚查不到的表情标记：标记丢掉后什么都不剩。
+        // 返回空列表 = "这条发不出去"，由上层把原因告诉模型 ——
+        // 绝不能把 `[表情:完全不存在的表情]` 当话发出去。
+        var segments = MessageContentParser.Parse("[表情:完全不存在的表情]", _catalog);
+
+        Assert.Empty(segments);
+    }
+
+    [Fact]
+    public void Unknown_explicit_face_before_text_keeps_only_the_text()
+    {
+        var segments = MessageContentParser.Parse("[表情:不存在]好呀", _catalog);
+
+        var text = Assert.Single(segments);
+        Assert.Equal("好呀", Assert.IsType<TextSegment>(text).Text);
+    }
+
+    [Fact]
+    public void Real_catalog_face_name_still_becomes_face_segment()
+    {
+        // 「得意」是 config/faces.qq.json 里真实存在的表内表情（id 4），
+        // 新增的"空即不回吐"逻辑不能把正常表情一起吃掉。
+        var segments = MessageContentParser.Parse("[表情:得意]", _catalog);
+
+        var face = Assert.Single(segments);
+        Assert.Equal("4", Assert.IsType<FaceSegment>(face).Id);
+    }
+
+    [Fact]
+    public void Whitespace_only_text_keeps_the_old_behavior()
+    {
+        // 老路径不能被新逻辑带偏：不是表情标记的输入仍返回原文一个文本段
+        // （上层靠它区分"没内容可发"与"有内容但发不出去"）。
+        var segments = MessageContentParser.Parse("   ", _catalog);
+
+        var text = Assert.Single(segments);
+        Assert.Equal("   ", Assert.IsType<TextSegment>(text).Text);
+    }
+
+    [Fact]
+    public void Bare_bracket_that_is_not_a_face_is_kept_as_is()
+    {
+        // 裸方括号不是"想发表情"的证据：整条只有 [不是表情] 时也要原样保留，
+        // 否则模型说的 [重要] / [1] 会被吞掉。
+        var segments = MessageContentParser.Parse("[不是表情]", _catalog);
+
+        var text = Assert.Single(segments);
+        Assert.Equal("[不是表情]", Assert.IsType<TextSegment>(text).Text);
     }
 
     [Fact]
