@@ -3,8 +3,10 @@ using Microsoft.Extensions.AI;
 using ZipperAIQQ.Channel;
 using ZipperAIQQ.Channel.Failures;
 using ZipperAIQQ.Channel.Models;
+using ZipperAIQQ.Agent.Cost;
 using ZipperAIQQ.Agent.Faces;
 using ZipperAIQQ.Agent.Length;
+using ZipperAIQQ.Agent.Reply;
 using ZipperAIQQ.Core.Time;
 using ZipperAIQQ.Storage.Messages;
 using ZipperAIQQ.Storage.Metrics;
@@ -22,6 +24,9 @@ namespace ZipperAIQQ.Agent.Tools;
 public static class SendMessageTool
 {
     public const string ToolName = "send_message";
+
+    /// <summary>本次调用只含沉默信号时的工具返回（不是失败，只是没东西可发）。</summary>
+    private const string SilenceHandledNote = "定时任务已按沉默处理：SKIP 是给程序的信号，不会发给对方。";
 
     public static AIFunction Create(
         IMessageChannel channel,
@@ -51,14 +56,30 @@ public static class SendMessageTool
         return AIFunctionFactory.Create(
             async (string[] messages, CancellationToken ct) =>
             {
-                var toSend = (messages ?? [])
+                var requested = (messages ?? [])
                     .Where(m => !string.IsNullOrWhiteSpace(m))
                     .Take(cap)
                     .ToArray();
 
+                // 定时任务的沉默哨兵（BUG-10）：SKIP 是**给程序的信号**，不是要发的话。
+                // 模型偶尔会把它当正文塞进 send_message（生产库里就有正文为 SKIP 的走出消息），
+                // 这里连同降级代发路径一起拦掉。**只在定时任务作用域内**生效 ——
+                // 普通聊天里主人真的只说一句 SKIP，那是要发的内容，必须照发。
+                var silenced = ScheduleExecutionScope.IsActive
+                    ? requested.Where(m => ReplySilence.IsSilence(m)).ToArray()
+                    : [];
+
+                var toSend = ScheduleExecutionScope.IsActive
+                    ? requested.Where(m => !ReplySilence.IsSilence(m)).ToArray()
+                    : requested;
+
                 if (toSend.Length == 0)
                 {
-                    return "没有可发送的内容。";
+                    // 一条都没剩：全是沉默信号时明确告诉模型"已经按沉默处理"，
+                    // 否则它会以为发失败了，换个说法再发一遍。
+                    return silenced.Length > 0
+                        ? SilenceHandledNote
+                        : "没有可发送的内容。";
                 }
 
                 var sent = 0;
@@ -153,11 +174,16 @@ public static class SendMessageTool
                         ? $"已发送 {sent} 条消息。"
                         : $"已发送 {sent} 条消息（{delivery}）。";
 
-                    return string.IsNullOrWhiteSpace(degraded)
+                    if (!string.IsNullOrWhiteSpace(degraded))
+                    {
+                        summary += $"注意：部分内容未能原样发出（降级：{degraded}），"
+                                   + "对方看到的是降级后的版本（例如引用变成了普通消息、@ 没有生效）。";
+                    }
+
+                    // 沉默信号与正常内容混在一次调用里：只发正常内容，哨兵静默跳过（但要说明，免得模型以为漏了）
+                    return silenced.Length == 0
                         ? summary
-                        : summary
-                          + $"注意：部分内容未能原样发出（降级：{degraded}），"
-                          + "对方看到的是降级后的版本（例如引用变成了普通消息、@ 没有生效）。";
+                        : summary + $"（已跳过 {silenced.Length} 条沉默信号：SKIP 是给程序的信号，不是要发的话。）";
                 }
 
                 // 回给模型的不只是原因，还有「下一步该怎么办」—— 否则它只会换个说法重发。
@@ -166,7 +192,10 @@ public static class SendMessageTool
                     " ",
                     failures.Select(f => f.Kind).Distinct().Select(FailureGuidance.Describe));
 
-                return $"已发送 {sent} 条；{failures.Count} 条失败：{details}。{guidance}";
+                var failureReport = $"已发送 {sent} 条；{failures.Count} 条失败：{details}。{guidance}";
+                return silenced.Length == 0
+                    ? failureReport
+                    : failureReport + $"（另跳过 {silenced.Length} 条沉默信号：SKIP 是给程序的信号，不是要发的话。）";
             },
             name: ToolName,
             description:

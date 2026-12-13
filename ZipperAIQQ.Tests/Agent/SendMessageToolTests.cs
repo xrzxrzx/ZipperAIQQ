@@ -1,5 +1,6 @@
 using System.Text.Json;
 using Microsoft.Extensions.AI;
+using ZipperAIQQ.Agent.Cost;
 using ZipperAIQQ.Agent.Faces;
 using ZipperAIQQ.Agent.Tools;
 using ZipperAIQQ.Channel;
@@ -255,10 +256,64 @@ public sealed class SendMessageToolTests
         Assert.Equal(["作为一个 AI，我不能聊这个"], channel.Sent);
     }
 
+    // ── BUG-10：定时任务的沉默哨兵（SKIP 是给程序的信号，不是要发的话）──
+    [Fact]
+    public async Task ScheduleScope_SilenceOnly_IsNotSent_AndReportsSilenceHandled()
+    {
+        var channel = new RecordingChannel();
+        var sentCount = 0;
+        var tool = NewTool(channel, onSent: n => sentCount += n);
+
+        string result;
+        using (ScheduleExecutionScope.Begin())
+        {
+            result = (await tool.InvokeAsync(
+                new AIFunctionArguments { ["messages"] = new[] { "SKIP" } },
+                CancellationToken.None))?.ToString() ?? string.Empty;
+        }
+
+        Assert.Empty(channel.Sent);
+        Assert.Equal(0, sentCount);   // sent 保持 0：既没代发，也不算成功
+        Assert.Equal("定时任务已按沉默处理：SKIP 是给程序的信号，不会发给对方。", result);
+    }
+
+    [Fact]
+    public async Task ScheduleScope_SilenceMixedWithText_SendsOnlyTheText()
+    {
+        var channel = new RecordingChannel();
+        var tool = NewTool(channel);
+
+        string result;
+        using (ScheduleExecutionScope.Begin())
+        {
+            result = (await tool.InvokeAsync(
+                new AIFunctionArguments { ["messages"] = new[] { "SKIP", "该睡觉啦" } },
+                CancellationToken.None))?.ToString() ?? string.Empty;
+        }
+
+        Assert.Equal(["该睡觉啦"], channel.Sent);
+        Assert.Contains("已跳过 1 条沉默信号", result);
+    }
+
+    [Fact]
+    public async Task OutsideScheduleScope_SilenceIsSentAsIs()
+    {
+        // 普通聊天里主人真的只说一句 SKIP —— 那是他的原话，必须照发。
+        var channel = new RecordingChannel();
+        var tool = NewTool(channel);
+
+        await tool.InvokeAsync(
+            new AIFunctionArguments { ["messages"] = new[] { "SKIP" } },
+            CancellationToken.None);
+
+        Assert.Equal(["SKIP"], channel.Sent);
+    }
+
     private static AIFunction NewTool(
         RecordingChannel channel,
         ZipperAIQQ.Agent.Length.ReplyLengthBudget? budget = null,
-        Func<string, CancellationToken, Task<string>>? hygiene = null) =>
+        Func<string, CancellationToken, Task<string>>? hygiene = null,
+        Action<int>? onSent = null) =>
         SendMessageTool.Create(
             channel,
             new NoopStore(),
@@ -268,7 +323,7 @@ public sealed class SendMessageToolTests
             waitInterval: _ => Task.CompletedTask,
             faces: FaceCatalog.Empty,
             metrics: new NoopMetrics(),
-            onSent: _ => { },
+            onSent: onSent ?? (_ => { }),
             budget: budget,
             hygiene: hygiene);
 }
