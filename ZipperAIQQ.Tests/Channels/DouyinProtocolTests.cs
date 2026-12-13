@@ -106,4 +106,28 @@ public sealed class DouyinProtocolTests
         Assert.Equal("text", segments[0]!.AsObject()["type"]!.GetValue<string>());
         Assert.Equal("image", segments[1]!.AsObject()["type"]!.GetValue<string>());
     }
+
+    [Fact]
+    public void Face_and_mface_segments_are_dropped_not_rendered_as_literal_text()
+    {
+        // BUG-4：抖音底座（sidecar 的 CAPABILITIES 只有 text / image）没有发表情的实现。
+        // 这两类段落以前落到 default 分支，被拼成「[表情]」「[表情包]」**当文字发出去**，
+        // 用户看到的就是一串方括号。现在必须直接跳过。
+        var frame = Outbound(
+            new FaceSegment("4"),
+            new MfaceSegment("39", null, "笑哭"),
+            new TextSegment("好呀"));
+
+        var segments = frame["segments"]!.AsArray();
+
+        Assert.DoesNotContain(
+            segments,
+            s => s!.AsObject()["text"] is JsonNode text
+                 && (text.GetValue<string>() == "[表情]" || text.GetValue<string>() == "[表情包]"));
+
+        // 只剩文本那一段 —— 表情段不占位、也不留空壳
+        var only = Assert.Single(segments);
+        Assert.Equal("text", only!.AsObject()["type"]!.GetValue<string>());
+        Assert.Equal("好呀", only.AsObject()["text"]!.GetValue<string>());
+    }
 }

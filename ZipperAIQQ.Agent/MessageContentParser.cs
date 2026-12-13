@@ -80,8 +80,15 @@ public static class MessageContentParser
     /// 把文本解析成真实消息段。
     /// </summary>
     /// <remarks>
-    /// 查不到的表情名**原样保留为文本** —— 静默吞掉会让 AI 以为发出去了，
-    /// 实际对方什么都没看到（那样连"表情没解析"都看不见，更难排查）。
+    /// <para>
+    /// 裸写的 <c>[xxx]</c> 查不到时**原样保留为文本**（可能只是普通方括号）；
+    /// 显式的 <c>[表情:xxx]</c> 查不到则丢弃标记 —— 标记是"想发表情"的意图，
+    /// 把 <c>[表情:名字]</c> 原文当话发出去是更严重的错误（BUG-9 生产实测）。
+    /// </para>
+    /// <para>
+    /// 整条消息**只有**一枚查不到的表情标记时返回**空列表**，由上层（工具 / 降级代发）
+    /// 跳过这一条并把原因告诉模型。
+    /// </para>
     /// </remarks>
     public static List<MessageSegment> Parse(string text, FaceCatalog catalog)
     {
@@ -94,6 +101,10 @@ public static class MessageContentParser
 
         var result = new List<MessageSegment>();
         var pos = 0;
+
+        // 遇到过「显式 [表情:xxx] 但表里查不到 → 标记被丢弃」。
+        // 用来区分"确实没东西可发"与"老路径（空串 / 纯空白 / 纯方括号）"。
+        var droppedExplicitMarker = false;
 
         foreach (Match m in FaceToken.Matches(text))
         {
@@ -145,7 +156,11 @@ public static class MessageContentParser
                 // `[表情:xxx]` 是明确的"想发表情"意图，查不到就**丢掉标记**（不把字面量发出去）；
                 // 裸写的 `[xxx]` 可能是普通方括号，原样保留更安全。
                 var isExplicit = m.Value.StartsWith("[表情:", StringComparison.Ordinal);
-                if (!isExplicit)
+                if (isExplicit)
+                {
+                    droppedExplicitMarker = true;
+                }
+                else
                 {
                     result.Add(new TextSegment(m.Value));
                 }
@@ -171,7 +186,22 @@ public static class MessageContentParser
             result.Add(new TextSegment(text[pos..]));
         }
 
-        return result.Count > 0 ? result : [new TextSegment(text)];
+        if (result.Count > 0)
+        {
+            return result;
+        }
+
+        // 只有表情标记、且标记全被丢掉 → 一个段都不剩。
+        // 这里**绝不能**把原文整段回吐当文本 —— 那等于把 `[表情:猫猫得意]` 当着主人的面发出去
+        // （BUG-9 生产实测：服务端库里就有这种正文）。
+        // 宁可这条发不出去、由上层把原因告诉模型，也不能把标记原文当话发出去。
+        if (droppedExplicitMarker)
+        {
+            return [];
+        }
+
+        // 空串 / 纯空白等老路径行为不变：仍然是原文一个文本段（上层据此判断有没有内容可发）。
+        return [new TextSegment(text)];
     }
 
     /// <summary>
