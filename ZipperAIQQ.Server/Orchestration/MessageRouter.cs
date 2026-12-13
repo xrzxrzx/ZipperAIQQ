@@ -1,6 +1,7 @@
 using System.Collections.Concurrent;
 using Microsoft.Extensions.Hosting;
 using Serilog;
+using Serilog.Events;
 using ZipperAIQQ.Agent;
 using ZipperAIQQ.Agent.Memory;
 using ZipperAIQQ.Channel;
@@ -331,6 +332,22 @@ public sealed class MessageRouter : BackgroundService
                 // K-2：交给轮次协调器 —— 同一会话串行；跑/挂起中到达的批次并入当前轮
                 var preferSteer = chat.Type == ChatType.Private ||
                                   batch.Any(m => m.EventId is { } id && buffer.SteerIds.Remove(id));
+
+                // E（BUG-06）：群聊默认**永不** steer —— 用户看到的就是「插话没反应」。
+                // 这里不改策略（那是产品决定），只把判定现场留下来：
+                // 会话 / 通道类型 / 当前回复模式 / preferSteer 结论 / 这批为什么没 steer。
+                // 只有 Debug 打开时才去读模式（多一次库读，不为关掉的日志买单）。
+                if (!preferSteer && _logger.IsEnabled(LogEventLevel.Debug))
+                {
+                    var mode = await _replyModes
+                        .GetModeAsync(chat.SessionId, ct)
+                        .ConfigureAwait(false);
+
+                    _logger.Debug(
+                        "会话 {Session} 本批不引导当前轮：chat.Type={ChatType}，回复模式 {Mode}，"
+                        + "preferSteer=false（群聊只有 JEV 判 steer_now 才会引导），{Count} 条按排队处理",
+                        chat.SessionId, chat.Type, mode, batch.Count);
+                }
 
                 await _turns.SubmitAsync(
                     chat,

@@ -257,6 +257,161 @@ public sealed class TurnCoordinatorTests
         await Task.Delay(100);
     }
 
+    [Fact]
+    public async Task Steer_that_was_injected_but_never_landed_restarts_as_the_next_turn()
+    {
+        // BUG-06：这一轮已经把插话注入进模型了（Drain 过了），但模型一个字都没发出去。
+        // 旧行为：drain 即消费 → 插话彻底消失（用户看到的就是"插话没反应"）。
+        // 新行为：收轮时退回 pending → restart → 下一条消息就是这条插话，被真正回复。
+        var coordinator = new TurnCoordinator(
+            new TurnOptions { SuspendedEnabled = false },
+            new FakeMetrics(),
+            new LoggerConfiguration().CreateLogger());
+
+        var handled = new List<string>();
+        var second = new TaskCompletionSource();
+
+        await coordinator.SubmitAsync(Chat, [Msg("第一")], (batch, _) =>
+        {
+            lock (handled)
+            {
+                handled.Add(string.Join("|", batch.Select(m => m.PlainText)));
+            }
+
+            if (handled.Count == 1)
+            {
+                // 模拟「注入进下一次模型调用」：取走 → 未 Commit（模型没发任何消息）
+                var queue = coordinator.SteerQueueFor(Chat.SessionId);
+                queue.Enqueue("插话");
+                Assert.Equal(["插话"], queue.Drain());
+            }
+            else
+            {
+                second.TrySetResult();
+            }
+
+            return Task.CompletedTask;
+        }, CancellationToken.None);
+
+        await second.Task.WaitAsync(TimeSpan.FromSeconds(5));
+
+        Assert.Equal(["第一", "插话"], handled);
+    }
+
+    [Fact]
+    public async Task Steering_records_turn_steer_metric()
+    {
+        // F：turn.steer 在 MetricKindCatalog 里早就登记了，但从来没人写过 —— 生产上查不到「插了几次」
+        var metrics = new FakeMetrics();
+        var coordinator = new TurnCoordinator(
+            new TurnOptions { SuspendedEnabled = false },
+            metrics,
+            new LoggerConfiguration().CreateLogger());
+
+        var started = new TaskCompletionSource();
+        var release = new TaskCompletionSource();
+
+        await coordinator.SubmitAsync(Chat, [Msg("开始")], async (_, _) =>
+        {
+            started.TrySetResult();
+            await release.Task;
+        }, CancellationToken.None);
+
+        await started.Task;
+
+        await coordinator.SubmitAsync(Chat, [Msg("插话")], (_, _) => Task.CompletedTask,
+            CancellationToken.None, preferSteer: true);
+
+        Assert.Contains("turn.steer", metrics.Kinds);
+
+        release.SetResult();
+        await Task.Delay(100);
+    }
+
+    [Fact]
+    public async Task FollowUp_batch_records_turn_followup_metric()
+    {
+        // F：续轮入口（pending 非空直接 continue）记一条 turn.followup
+        var metrics = new FakeMetrics();
+        var coordinator = new TurnCoordinator(
+            new TurnOptions { SuspendedEnabled = true, SuspendTimeout = TimeSpan.FromMilliseconds(60) },
+            metrics,
+            new LoggerConfiguration().CreateLogger());
+
+        var started = new TaskCompletionSource();
+        var release = new TaskCompletionSource();
+        var second = new TaskCompletionSource();
+        var calls = 0;
+
+        await coordinator.SubmitAsync(Chat, [Msg("第一")], async (_, _) =>
+        {
+            if (Interlocked.Increment(ref calls) == 1)
+            {
+                started.TrySetResult();
+                await release.Task;
+            }
+            else
+            {
+                second.TrySetResult();
+            }
+        }, CancellationToken.None);
+
+        await started.Task;
+
+        // 非 preferSteer（群聊那样的排队语义）：运行中到达 → 进 pending，处理完直接续轮
+        await coordinator.SubmitAsync(Chat, [Msg("第二")], (_, _) => Task.CompletedTask,
+            CancellationToken.None);
+
+        release.SetResult();
+        await second.Task.WaitAsync(TimeSpan.FromSeconds(5));
+
+        Assert.Contains("turn.followup", metrics.Kinds);
+    }
+
+    [Fact]
+    public async Task Steer_cap_hit_queues_the_batch_exactly_once()
+    {
+        // 达上限那一路旧实现先自己 AddRange、再落到共享的排队分支 AddRange 一次 —— 同一批进两次，
+        // 等于同一句话要回两遍。这里把「只排一次」锁住。
+        var coordinator = new TurnCoordinator(
+            new TurnOptions { SuspendedEnabled = false, MaxSteers = 0 },
+            new FakeMetrics(),
+            new LoggerConfiguration().CreateLogger());
+
+        var started = new TaskCompletionSource();
+        var release = new TaskCompletionSource();
+        var batches = new List<string>();
+        var second = new TaskCompletionSource();
+
+        await coordinator.SubmitAsync(Chat, [Msg("开始")], async (batch, _) =>
+        {
+            lock (batches)
+            {
+                batches.Add(string.Join("|", batch.Select(m => m.PlainText)));
+            }
+
+            if (batches.Count == 1)
+            {
+                started.TrySetResult();
+                await release.Task;
+            }
+            else
+            {
+                second.TrySetResult();
+            }
+        }, CancellationToken.None);
+
+        await started.Task;
+
+        await coordinator.SubmitAsync(Chat, [Msg("排队")], (_, _) => Task.CompletedTask,
+            CancellationToken.None, preferSteer: true);
+
+        release.SetResult();
+        await second.Task.WaitAsync(TimeSpan.FromSeconds(5));
+
+        Assert.Equal(["开始", "排队"], batches);
+    }
+
     private static void InterlockedMax(ref int target, int value)
     {
         int current;
