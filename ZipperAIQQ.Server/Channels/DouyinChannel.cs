@@ -32,7 +32,7 @@ namespace ZipperAIQQ.Server.Channels;
 /// </remarks>
 public sealed class DouyinChannel
     : IMessageChannel, IContactDirectory, IChannelLogin, ISendNoticeSink, IAsyncDisposable, IRecoverableChannel,
-      Media.IDouyinMediaSource, Douyin.IDouyinCommentSource
+      Media.IDouyinMediaSource, Douyin.IDouyinCommentSource, ISidecarLiveness
 {
     /// <summary>平台标识，与 <see cref="ChatRef.Platform"/>、<c>session</c> 前缀一致。</summary>
     public const string PlatformName = "douyin";
@@ -147,6 +147,15 @@ public sealed class DouyinChannel
     /// <summary>连接对端（日志用；不含凭据）。</summary>
     private volatile string? _transportPeer;
 
+    /// <summary>
+    /// 最近一次收到 sidecar 帧的 UTC ticks（<c>0</c> = 还没收到过）。
+    /// </summary>
+    /// <remarks>
+    /// 用 <c>long</c> + <see cref="Interlocked"/> 而不是 <c>DateTimeOffset</c>：
+    /// 写方是接收循环、读方是看护线程，结构体赋值不是原子的（会读到半更新的值）。
+    /// </remarks>
+    private long _lastFrameAtTicks;
+
     private bool _disposed;
 
     /// <summary>构造通道（不连接，等 <see cref="AttachAsync"/>）。</summary>
@@ -201,6 +210,43 @@ public sealed class DouyinChannel
 
     /// <summary>当前是否有 sidecar 连接（健康检查 / 断线诊断用）。</summary>
     public bool IsConnected => _connection is not null;
+
+    /// <summary>
+    /// 最近一次收到 sidecar 帧的时刻（UTC）；从没收到过为 <c>null</c>。
+    /// </summary>
+    /// <remarks>
+    /// **链路心跳不算**（见 <see cref="HandleFrameAsync"/>）：sidecar 的 <c>ping</c> 只证明
+    /// 「那个进程还活着」，浏览器崩了它照样在发 —— 这正是 BUG-11 里"服务端一直显示已连接"的来源。
+    /// </remarks>
+    public DateTimeOffset? LastFrameAt
+    {
+        get
+        {
+            var ticks = Interlocked.Read(ref _lastFrameAtTicks);
+            return ticks == 0 ? null : new DateTimeOffset(ticks, TimeSpan.Zero);
+        }
+    }
+
+    /// <summary>
+    /// 已经多久没收到 sidecar 的帧（不含链路心跳）；没收到过 / 没连过为 <c>null</c>。
+    /// </summary>
+    /// <remarks>
+    /// 连上的那一刻会把基准刷新成"现在"（新连接本身就是一次活性证据），
+    /// 所以刚重连的 sidecar 有一段干净的观察窗口，不会立刻被判成"静默"。
+    /// </remarks>
+    public TimeSpan? SilentFor
+    {
+        get
+        {
+            if (LastFrameAt is not { } last)
+            {
+                return null;
+            }
+
+            var silent = DateTimeOffset.UtcNow - last;
+            return silent < TimeSpan.Zero ? TimeSpan.Zero : silent;
+        }
+    }
 
     /// <summary>登录状态（见 <see cref="DouyinLoginState"/>）。</summary>
     public string LoginState => _loginState;
@@ -374,6 +420,10 @@ public sealed class DouyinChannel
             _connection = connection;
             _connectionCts = cts;
             _receiveLoop = Task.Run(() => RunReceiveLoopAsync(connection, cts.Token), CancellationToken.None);
+
+            // 新连接本身就是一次活性证据：把「最后收到帧」的基准挪到现在，
+            // 别让上一任连接留下的旧时刻把刚连上的 sidecar 立刻判成"静默"。
+            TouchLastFrame();
 
             if (connection is IDouyinTransport transport)
             {
@@ -664,8 +714,19 @@ public sealed class DouyinChannel
     {
         if (!DouyinProtocol.TryParseFrame(json, out var frame, out var error) || frame is null)
         {
+            // 解不开的帧也证明对端在发东西（网络/编码问题 ≠ 静默），先刷新活性再记日志
+            TouchLastFrame();
             _logger.Warning("抖音帧解析失败：{Reason}", error);
             return;
+        }
+
+        // ── 活性证据（BUG-11）─────────────────────────────────────────────
+        // 只有**入站**帧算：服务端每 25 秒发出去的心跳自证不了什么，
+        // 而 sidecar 回过来的 ping/pong 是「那个进程还活着」，浏览器崩了照样在发。
+        // browser.state（每 60 秒）与入站消息、login.state 之类才是真证据。
+        if (!IsLinkKeepAlive(frame.Type))
+        {
+            TouchLastFrame();
         }
 
         switch (frame.Type)
@@ -1562,6 +1623,17 @@ public sealed class DouyinChannel
     }
 
     private static string NewRequestId() => Guid.NewGuid().ToString("N");
+
+    /// <summary>刷新「最后收到帧」的时刻（UTC）。</summary>
+    private void TouchLastFrame() =>
+        Interlocked.Exchange(ref _lastFrameAtTicks, DateTimeOffset.UtcNow.Ticks);
+
+    /// <summary>
+    /// 这个帧类型是不是**只证明链路**（sidecar 进程活着），不能证明浏览器 / 页面活着。
+    /// </summary>
+    private static bool IsLinkKeepAlive(string frameType) =>
+        string.Equals(frameType, DouyinFrameTypes.Ping, StringComparison.Ordinal)
+        || string.Equals(frameType, DouyinFrameTypes.Pong, StringComparison.Ordinal);
 
     private static NotSupportedException NotSupported(string action) =>
         new($"抖音通道不支持{action}：第一版只做文本 / 图片 / @ / 引用（设计 §1.2）。");

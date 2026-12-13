@@ -10,12 +10,27 @@
  *
  * 为什么回收而不是重启进程：Server 侧只认 `/ws/channel` 连接，
  * 浏览器重建不影响那条连接 —— 重建期间 ack 会失败但不会把通道也带走（实施方案 T1.7）。
+ *
+ * **崩溃自愈（BUG-11，2026-12-13 真机证据）**：页面 crash / context 意外关闭之后
+ * 原本只把状态标成 `crashed` 就结束了 —— `main.ts` 的体检又用
+ * `if (!browser.isStarted) return` 早退（context 关闭时 `isStarted` 已经是 false），
+ * 于是「crashed → 重建」那条分支永远走不到，sidecar 变成"进程活着、通道哑着"，
+ * 只能等外部把它重新拉起来（真机：约 4 分钟后才被拉起）。
+ * 现在改成**进程内自愈**：崩溃事件直接排一次重建（指数退避），
+ * 连续失败 `MAX_REBUILD_FAILURES` 次才放弃并把决定交给调用方（`onFatal`）。
  */
 
 import { readFileSync } from "node:fs";
 import { chromium, type BrowserContext, type Page } from "playwright";
 import { SITE } from "./site.js";
 import type { QrBox } from "./site.js";
+
+// 退避曲线与放弃阈值放在 backoff.ts：本文件 import 了 playwright，
+// 留在本文件里 `node --test` 根本 import 不进来（Node 类型剥离不把 .js 解析成 .ts），
+// 等于这条曲线没有单测。这里 re-export，既有调用点（含 main.ts）不用改。
+import { MAX_REBUILD_FAILURES, rebuildDelayMs } from "./backoff.js";
+
+export { MAX_REBUILD_FAILURES, rebuildDelayMs };
 
 /** 浏览器运行参数（来自 sidecar `config.json` 的 `douyin.*`）。 */
 export interface BrowserOptions {
@@ -69,6 +84,18 @@ export interface DouyinBrowserOptions {
   log: BrowserLogger;
   /** 状态变化回调（`browser.state` 帧的来源）。 */
   onState: (state: BrowserStateSnapshot) => void;
+  /**
+   * 自愈成功之后的通知（调用方据此把"私信会话"重新点开：
+   * 停在列表页时抖音不往 WS 推消息，重建 context 会让订阅一起丢）。
+   */
+  onRebuilt?: () => void;
+  /**
+   * 自愈彻底失败（连续 `MAX_REBUILD_FAILURES` 次重建都没成）时的通知。
+   *
+   * 退出与否**由调用方决定**：这里只报"我放弃了 + 为什么"，
+   * 不在生命周期模块里直接 `process.exit`（否则单测也会被带走）。
+   */
+  onFatal?: (message: string) => void;
 }
 
 /** Chromium 生命周期管理器。 */
@@ -76,6 +103,8 @@ export class DouyinBrowser {
   private readonly options: BrowserOptions;
   private readonly log: BrowserLogger;
   private readonly onState: (state: BrowserStateSnapshot) => void;
+  private readonly onRebuilt: (() => void) | undefined;
+  private readonly onFatal: ((message: string) => void) | undefined;
 
   private context: BrowserContext | null = null;
   private chatPage: Page | null = null;
@@ -87,10 +116,24 @@ export class DouyinBrowser {
 
   private recycleTimer: ReturnType<typeof setInterval> | null = null;
 
+  /** 崩溃自愈：连续失败计数（成功一次立刻归零）。 */
+  private rebuildFailures = 0;
+
+  /** 已排期的重建定时器（同一时刻只允许一个在等）。 */
+  private rebuildTimer: ReturnType<typeof setTimeout> | null = null;
+
+  /** 重建时要打开的页面（最近一次 `ensureChatPage` 的目标）。 */
+  private rebuildUrl: string = SITE.chatUrl;
+
+  /** 正在 `stop()`：此后任何"意外关闭"都不再排重建。 */
+  private stopping = false;
+
   constructor(params: DouyinBrowserOptions) {
     this.options = params.options;
     this.log = params.log;
     this.onState = params.onState;
+    this.onRebuilt = params.onRebuilt;
+    this.onFatal = params.onFatal;
   }
 
   /** 当前私信页；没有就抛错（调用方会转成 `page` 类失败）。 */
@@ -121,6 +164,21 @@ export class DouyinBrowser {
     return this.context !== null;
   }
 
+  /**
+   * 请求一次自愈重建（幂等：已有排期 / 正在重建 / 已停服时什么都不做）。
+   *
+   * 给调用方的两个入口用：启动失败（`main.ts` 的 catch）与体检发现"浏览器不在"。
+   * 为什么不让调用方自己 `recycle`：重建要有**指数退避 + 连续失败上限**，
+   * 那套状态只在这里维护一份，两个入口各自 recycle 会叠着重建。
+   */
+  requestRebuild(reason: string): void {
+    if (this.stopping) {
+      return;
+    }
+
+    this.scheduleRebuild(reason);
+  }
+
   /** 当前状态快照。 */
   get current(): BrowserStateSnapshot {
     return this.state;
@@ -137,6 +195,7 @@ export class DouyinBrowser {
       return;
     }
 
+    this.stopping = false;
     this.log.info(`启动 Chromium（profile=${this.options.profileDir} headless=${this.options.headless}）`);
 
     this.context = await chromium.launchPersistentContext(this.options.profileDir, {
@@ -163,7 +222,7 @@ export class DouyinBrowser {
         this.log.warn("浏览器 context 意外关闭");
         this.context = null;
         this.chatPage = null;
-        this.update({ page: "crashed", lastAction: "context 关闭", note: "context 意外关闭" });
+        this.handleUnexpectedLoss("context 关闭", "context 意外关闭");
       }
     });
 
@@ -189,6 +248,9 @@ export class DouyinBrowser {
    */
   async ensureChatPage(url: string): Promise<Page> {
     await this.start();
+
+    // 记住目标页：崩溃自愈时要回到同一个页面（否则重建后停在 about:blank）
+    this.rebuildUrl = url;
 
     const page = this.page;
     if (!samePage(page.url(), url)) {
@@ -231,6 +293,7 @@ export class DouyinBrowser {
       await this.ensureChatPage(url);
       this.log.info("浏览器已重建");
       this.update({ page: "ok", lastAction: "已重建", note: reason });
+      this.rebuildFailures = 0;
     } catch (error) {
       const message = error instanceof Error ? error.message : String(error);
       this.log.error(`浏览器重建失败：${message}`);
@@ -380,6 +443,9 @@ export class DouyinBrowser {
 
   /** 停止（关进程，不改 profile）。 */
   async stop(): Promise<void> {
+    // 先立旗：停止过程中的 context / page 关闭事件不许再排重建（否则会边关边起）
+    this.stopping = true;
+    this.clearRebuildTimer();
     this.stopRecycleTimer();
     await this.closeContext();
     this.update({ page: "closed", lastAction: "已停止" });
@@ -398,16 +464,88 @@ export class DouyinBrowser {
 
     page.on("crash", () => {
       this.log.error("页面崩溃（crash）");
-      this.update({ page: "crashed", lastAction: "页面崩溃", note: "page crash" });
+      this.handleUnexpectedLoss("页面崩溃", "page crash");
     });
 
     page.on("close", () => {
       if (this.chatPage === page) {
         this.chatPage = null;
         this.log.warn("私信页被关闭");
-        this.update({ page: "crashed", lastAction: "页面被关闭", note: "page closed" });
+        this.handleUnexpectedLoss("页面被关闭", "page closed");
       }
     });
+  }
+
+  /**
+   * 页面 / context 意外消失的统一入口（crash、页面被关、context 被关）。
+   *
+   * 三件事：标状态（`browser.state` 帧会把它带回服务端）→ 排一次重建 → 不退出进程。
+   */
+  private handleUnexpectedLoss(action: string, note: string): void {
+    this.update({ page: "crashed", lastAction: action, note });
+    this.scheduleRebuild(note);
+  }
+
+  /** 排一次重建（指数退避；已有排期 / 正在重建 / 已停服时什么都不做）。 */
+  private scheduleRebuild(reason: string): void {
+    if (this.stopping || this.rebuildTimer !== null || this.state.page === "recycling") {
+      return;
+    }
+
+    if (this.rebuildFailures >= MAX_REBUILD_FAILURES) {
+      // 已经放弃过了：不再排期，也不再刷日志（上一条 FATAL 已经把原因说清楚了）
+      return;
+    }
+
+    const delayMs = rebuildDelayMs(this.rebuildFailures);
+    this.log.warn(
+      `将在 ${Math.round(delayMs / 1000)} 秒后重建浏览器（原因：${reason}；已连续失败 ${this.rebuildFailures} 次）`,
+    );
+
+    this.rebuildTimer = setTimeout(() => {
+      this.rebuildTimer = null;
+      void this.rebuildNow(reason);
+    }, delayMs);
+  }
+
+  private clearRebuildTimer(): void {
+    if (this.rebuildTimer !== null) {
+      clearTimeout(this.rebuildTimer);
+      this.rebuildTimer = null;
+    }
+  }
+
+  /** 真正重建一次：成功就归零并通知调用方，失败就累加计数、继续排下一轮。 */
+  private async rebuildNow(reason: string): Promise<void> {
+    if (this.stopping) {
+      return;
+    }
+
+    try {
+      await this.recycle(`自愈：${reason}`, this.rebuildUrl);
+      this.log.info(`崩溃自愈完成（${reason}），浏览器已重建并打开私信页`);
+
+      try {
+        this.onRebuilt?.();
+      } catch (error) {
+        this.log.warn(`自愈通知处理失败（忽略）：${error instanceof Error ? error.message : String(error)}`);
+      }
+    } catch (error) {
+      const message = error instanceof Error ? error.message : String(error);
+      this.rebuildFailures += 1;
+      this.log.error(`浏览器自愈第 ${this.rebuildFailures} 次失败：${message}`);
+
+      if (this.rebuildFailures >= MAX_REBUILD_FAILURES) {
+        // 放弃自愈：这里不 exit（单测也会被带走），把决定权交给调用方
+        const fatal =
+          `浏览器连续 ${MAX_REBUILD_FAILURES} 次重建失败，放弃自愈（最后一次原因：${message}）`;
+        this.log.error(`[FATAL] ${fatal}`);
+        this.onFatal?.(fatal);
+        return;
+      }
+
+      this.scheduleRebuild(reason);
+    }
   }
 
   private async closeContext(): Promise<void> {

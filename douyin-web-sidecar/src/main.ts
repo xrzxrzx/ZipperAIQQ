@@ -539,6 +539,25 @@ async function main(): Promise<void> {
   };
 
   // ── 浏览器 ──
+  /** 打开私信页 + 点开最近会话（入站订阅就绪）。启动后与每次自愈重建后都要走一遍。 */
+  const prepareInboundSubscription = async (label: string): Promise<void> => {
+    try {
+      let opened: string | null = null;
+      // 列表渲染有延迟：重试几次，别一次没看到就放弃（真机上首屏常要 5–15 秒）
+      for (let attempt = 1; attempt <= 6 && !opened; attempt += 1) {
+        const page = await browser.ensureChatPage(SITE.chatUrl);
+        opened = await openMostRecentConversation(page).catch(() => null);
+        if (!opened) {
+          await page.waitForTimeout(3_000);
+        }
+      }
+
+      log.info(opened ? `${label}：已打开最近会话（${opened}），入站订阅就绪` : `${label}：连续 6 次都没打开最近会话（列表一直为空）`);
+    } catch (error) {
+      log.warn(`${label}：打开最近会话失败：${error instanceof Error ? error.message : String(error)}`);
+    }
+  };
+
   const browser = new DouyinBrowser({
     options: {
       profileDir: config.profileDir,
@@ -553,6 +572,18 @@ async function main(): Promise<void> {
     log,
     onState: (state: BrowserStateSnapshot) => {
       send(makeFrame("browser.state", { ...state }));
+    },
+    // 自愈重建成功之后：重建 context 会把入站订阅一起丢（页面回到列表页，
+    // 抖音就不再推帧）。不重新点开会话，通道就是"活着但收不到消息"。
+    onRebuilt: () => {
+      void prepareInboundSubscription("崩溃自愈后");
+    },
+    // 连续多次重建都失败：放弃自愈，退出让外部兜底（计划任务看护 / 服务端重启命令）重新拉起。
+    // 退出前先断开 WS，让服务端的"断开"判据立刻成立，别等它 5 分钟静默阈值。
+    onFatal: (message) => {
+      log.error(`[FATAL] ${message}；进程即将退出，交由外部看护重新拉起`);
+      link?.stop();
+      process.exit(1);
     },
   });
 
@@ -1249,18 +1280,29 @@ async function main(): Promise<void> {
   const healthTimer = setInterval(() => {
     void (async () => {
       try {
+        // 自愈入口（幂等）：浏览器不在 / 页面崩了都排一次重建。
+        // ⚠️ 这里以前是 `if (!browser.isStarted) return;` —— context 关闭时 isStarted 已经是
+        // false，于是下面「crashed → 重建」那条分支**永远走不到**，崩溃后只能等外部拉起（BUG-11）。
+        if (!browser.isStarted) {
+          browser.requestRebuild("体检发现浏览器不在");
+        } else if (browser.current.page === "crashed") {
+          browser.requestRebuild("体检发现页面崩溃");
+        }
+
+        // 每 60 秒必播一次 browser.state（**崩溃 / 未启动时也播**）：
+        // 服务端拿它当「sidecar 还活着」的活性证据，以及「页面是不是 crashed/closed」的判据。
+        const memoryMb = await browser.heapMb();
+        send(
+          makeFrame("browser.state", {
+            ...browser.current,
+            memoryMb,
+            lastAction: browser.isStarted ? "体检" : "体检（浏览器不可用）",
+          }),
+        );
+
         if (!browser.isStarted) {
           return;
         }
-
-        // 崩了没人管就一直哑着：体检里顺手自愈（不依赖"下一条消息发失败"来触发）
-        if (browser.current.page === "crashed") {
-          log.warn("浏览器处于崩溃状态，自动重建");
-          await browser.recycle("体检发现页面崩溃", SITE.chatUrl).catch(() => undefined);
-        }
-
-        const memoryMb = await browser.heapMb();
-        send(makeFrame("browser.state", { ...browser.current, memoryMb, lastAction: "体检" }));
 
         const page = browser.page;
         const health = await pageHealth(page);
@@ -1316,12 +1358,31 @@ async function main(): Promise<void> {
   process.on("unhandledRejection", (reason) => {
     log.error(`未处理的 Promise 拒绝：${reason instanceof Error ? reason.message : String(reason)}`);
   });
+  // BUG-11：浏览器崩了之后，Playwright 的事件回调 / 在飞的协议调用会把异常直接甩到事件循环上。
+  // 只接 unhandledRejection 不够 —— 同步抛出的那条走的是 uncaughtException，Node 默认行为是
+  // **打印栈并退出**（真机现象：context 关闭后进程直接没了，4 分钟后才被外部拉起）。
+  // 所以这里兜住：记日志、进程继续跑（自愈重建 + 服务端看护都还需要它活着）。
+  process.on("uncaughtException", (error) => {
+    const detail = error instanceof Error ? `${error.message}\n${error.stack ?? ""}` : String(error);
+
+    // 唯一"继续不了"的一类：内存耗尽。记完 FATAL 就退出，别让半死的进程继续骗人
+    if (isUnrecoverable(error)) {
+      log.error(`[FATAL] 未捕获异常且无法继续（内存耗尽），进程退出：${detail}`);
+      process.exit(1);
+      return;
+    }
+
+    log.error(`未捕获异常（已兜住，进程继续运行）：${detail}`);
+  });
 
   // 先起浏览器（登录/收发都要它），再连 Server（Server 没起来也不致命，会一直退避重连）
   try {
     await browser.start();
   } catch (error) {
     log.error(`浏览器启动失败：${error instanceof Error ? error.message : String(error)}`);
+    // 起不来也要自愈：开机那一刻的失败（profile 被锁 / 上一只 Chromium 还没退干净）往往是暂时的，
+    // 排一次带退避的重建，比留一个"进程活着、浏览器永远没有"的僵尸进程强
+    browser.requestRebuild("启动失败");
   }
 
   // 浏览器一起来就挂上「会话模板采集」——必须**早于**打开私信页，
@@ -1346,21 +1407,7 @@ async function main(): Promise<void> {
       .then(async () => {
         // 启动/重建后**必须点开一个会话**：停在列表页时抖音不往 WS 推新消息
         //（2026-11-22 真机：重启后入站全哑，点开会话立刻恢复）
-        // 列表渲染有延迟：重试几次，别一次没看到就放弃（真机上首屏常要 5–15 秒）
-        try {
-          let opened: string | null = null;
-          for (let attempt = 1; attempt <= 6 && !opened; attempt += 1) {
-            const page = await browser.ensureChatPage(SITE.chatUrl);
-            opened = await openMostRecentConversation(page).catch(() => null);
-            if (!opened) {
-              await page.waitForTimeout(3_000);
-            }
-          }
-
-          log.info(opened ? `已打开最近会话：${opened}（入站订阅就绪）` : "连续 6 次都没打开最近会话（列表一直为空）");
-        } catch (error) {
-          log.warn(`打开最近会话失败：${error instanceof Error ? error.message : String(error)}`);
-        }
+        await prepareInboundSubscription("启动后");
       })
       .catch((error: unknown) => {
         log.warn(`补报登录态失败：${error instanceof Error ? error.message : String(error)}`);
@@ -1368,6 +1415,19 @@ async function main(): Promise<void> {
   }
 
   await link.start();
+}
+
+/**
+ * 这个异常是不是"继续跑也没意义"的那一类。
+ *
+ * 只有内存耗尽算：其余的（Playwright 的 Target closed、页面不可用…）都能靠自愈重建恢复，
+ * 一律退出反而会把"本来能自己回来"的场景变成一次真实停服。
+ */
+function isUnrecoverable(error: unknown): boolean {
+  const text = error instanceof Error ? `${error.name} ${error.message}` : String(error);
+  return /heap out of memory|ERR_MEMORY_ALLOCATION_FAILED|Cannot allocate memory|ENOMEM|out of memory/i.test(
+    text,
+  );
 }
 
 main().catch((error: unknown) => {

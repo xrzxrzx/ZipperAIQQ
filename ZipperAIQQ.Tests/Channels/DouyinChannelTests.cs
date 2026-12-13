@@ -558,6 +558,85 @@ public sealed class DouyinChannelTests
         Assert.Equal("m-2", (await ReadMessageAsync(channel, TimeSpan.FromSeconds(5))).EventId);
     }
 
+    // ─────────────────────────── 活性证据（BUG-11）───────────────────────────
+
+    [Fact]
+    public async Task ReceiveAsync_BrowserStateFrame_RefreshesLastFrameAt()
+    {
+        // 服务端每 25 秒发的心跳自证不了什么；browser.state（sidecar 每 60 秒推）才是真证据
+        await using var channel = CreateChannel();
+        var connection = new FakeDouyinConnection();
+        await AttachWithHandshakeAsync(channel, connection);
+
+        var before = channel.LastFrameAt;
+        Assert.NotNull(before);
+        Assert.NotNull(channel.SilentFor);
+
+        await Task.Delay(30);
+        connection.Push(Frame(DouyinFrameTypes.BrowserState, new { page = "ok", memoryMb = 120, lastAction = "体检" }));
+
+        var deadline = DateTimeOffset.UtcNow.AddSeconds(5);
+        while (channel.LastFrameAt == before && DateTimeOffset.UtcNow < deadline)
+        {
+            await Task.Delay(10);
+        }
+
+        Assert.True(channel.LastFrameAt > before);
+        Assert.Equal("ok", channel.BrowserState?.Page);
+    }
+
+    [Fact]
+    public async Task ReceiveAsync_PongFrame_DoesNotRefreshLastFrameAt()
+    {
+        // sidecar 的 ping（服务端回 pong）只证明**那个进程**还活着：浏览器崩了它照样在发。
+        // 拿它当活性证据 = 「页面早死了、服务端还显示已连接」，正是 BUG-11 那个假象。
+        await using var channel = CreateChannel();
+        var connection = new FakeDouyinConnection();
+        await AttachWithHandshakeAsync(channel, connection);
+
+        var before = channel.LastFrameAt;
+        Assert.NotNull(before);
+
+        connection.Push(Frame(DouyinFrameTypes.Pong, new { }));
+        connection.Push(Frame(DouyinFrameTypes.Ping, new { }));
+        await Task.Delay(200);
+
+        Assert.Equal(before, channel.LastFrameAt);
+    }
+
+    [Fact]
+    public async Task ReceiveLoopEnded_KeepsLastFrameAtFrozenAndReportsDisconnected()
+    {
+        await using var channel = CreateChannel();
+        var connection = new FakeDouyinConnection();
+        await AttachWithHandshakeAsync(channel, connection);
+
+        connection.Push(Frame(DouyinFrameTypes.BrowserState, new { page = "ok", memoryMb = 100 }));
+        var deadline = DateTimeOffset.UtcNow.AddSeconds(5);
+        while (channel.BrowserState is null && DateTimeOffset.UtcNow < deadline)
+        {
+            await Task.Delay(10);
+        }
+
+        Assert.NotNull(channel.BrowserState);
+
+        // 接收循环结束（sidecar 断开）→ IsConnected 归 false，LastFrameAt 不再前进
+        await connection.CloseAsync(CancellationToken.None);
+
+        var exited = DateTimeOffset.UtcNow.AddSeconds(5);
+        while (channel.IsConnected && DateTimeOffset.UtcNow < exited)
+        {
+            await Task.Delay(10);
+        }
+
+        Assert.False(channel.IsConnected);
+
+        var frozen = channel.LastFrameAt;
+        await Task.Delay(200);
+
+        Assert.Equal(frozen, channel.LastFrameAt);
+    }
+
     // ─────────────────────────── 候选查询 ───────────────────────────
 
     [Fact]
