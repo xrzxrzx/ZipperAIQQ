@@ -363,6 +363,91 @@ test("normalizePrivateMessage：视频 / 分享卡片降级成占位（B4：带 
   assert.equal(share?.sharedItemId, "7706296015465071715");
 });
 
+// ─────────────────── BUG-03：语音只发占位、取不到内容 ───────────────────
+
+test("normalizePrivateMessage：语音消息取出音频地址（不再只发 [语音] 占位）", () => {
+  const event = normalizePrivateMessage(
+    {
+      conversationId: CONVERSATION,
+      conversationType: 1,
+      messageType: MESSAGE_TYPE.audio,
+      sender: PEER,
+      content: JSON.stringify({
+        url: { url_list: ["https://v3-web.douyinvod.com/voice.m4a"], uri: "voice-uri" },
+        duration: 3,
+      }),
+    },
+    SELF,
+  );
+
+  assert.ok(event);
+  assert.deepEqual(event.audioUrls, ["https://v3-web.douyinvod.com/voice.m4a"]);
+  assert.deepEqual(event.placeholders, [], "拿到地址就不该再有 [语音] 占位");
+  assert.deepEqual(event.imageUrls, []);
+
+  // 递到帧里：`{type:"audio", url}` —— 服务端按 `case "audio"` 解析成 RecordSegment
+  const frame = toInboundFrame(event);
+  assert.deepEqual(frame.data?.segments, [
+    { type: "audio", url: "https://v3-web.douyinvod.com/voice.m4a" },
+  ]);
+});
+
+test("normalizePrivateMessage：legacyAudio 同一套 shape 识别（url_list 直接挂在 content 上）", () => {
+  const event = normalizePrivateMessage(
+    {
+      conversationId: CONVERSATION,
+      conversationType: 1,
+      messageType: MESSAGE_TYPE.legacyAudio,
+      sender: PEER,
+      content: JSON.stringify({ url_list: ["https://v3-web.douyinvod.com/legacy.amr"] }),
+    },
+    SELF,
+  );
+
+  assert.deepEqual(event?.audioUrls, ["https://v3-web.douyinvod.com/legacy.amr"]);
+  assert.deepEqual(event?.placeholders, []);
+});
+
+test("normalizePrivateMessage：语音取不到 url → [语音] 占位且不抛，warn 只打键名", () => {
+  const warnings: string[] = [];
+
+  const event = normalizePrivateMessage(
+    {
+      conversationId: CONVERSATION,
+      conversationType: 1,
+      messageType: MESSAGE_TYPE.audio,
+      sender: PEER,
+      content: JSON.stringify({
+        resource_url: SIGNED_IMAGE_URL,
+        url_list: [],
+        duration: 3,
+      }),
+    },
+    SELF,
+    () => 1_795_013_288_293,
+    (message) => {
+      warnings.push(message);
+    },
+  );
+
+  // 不许抛、不许丢事件：取不到地址就退回占位（与今天的行为一致）
+  assert.ok(event);
+  assert.deepEqual(event.audioUrls, []);
+  assert.deepEqual(event.placeholders, ["[语音]"]);
+
+  assert.equal(warnings.length, 1);
+  const warning = warnings[0] ?? "";
+  assert.ok(warning.includes("语音消息无法提取 url"), warning);
+  // 键名 + 类型 + 数组长度：够用来定形
+  assert.ok(warning.includes("resource_url:string"), warning);
+  assert.ok(warning.includes("url_list:array(0)"), warning);
+  assert.ok(warning.includes("duration:number"), warning);
+  // 值本体一律不许出现在日志里（URL 带 x-signature 与 from=<uid>）
+  assert.ok(!warning.includes("x-signature"), warning);
+  assert.ok(!warning.includes("SECRETSIG"), warning);
+  assert.ok(!warning.includes("douyinpic"), warning);
+});
+
 test("resolveThreadId：私聊取「不是自己」的那个 uid；群聊取最后一段", () => {
   assert.equal(resolveThreadId(CONVERSATION, SELF, SELF, "private")?.peer, PEER);
   assert.equal(resolveThreadId(CONVERSATION, PEER, SELF, "private")?.peer, PEER);
