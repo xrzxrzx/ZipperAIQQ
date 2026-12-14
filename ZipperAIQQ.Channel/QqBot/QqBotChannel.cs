@@ -88,9 +88,6 @@ public sealed class QqBotChannel : IMessageChannel, IContactDirectory, IRecovera
     private Task? _loopTask;
     private string? _selfId;
 
-    /// <summary>本次进程内是否**成功连过**网关（决定重连时值不值得先试 Resume）。</summary>
-    private volatile bool _everConnected;
-
     private int _disposed;
 
     public QqBotChannel(
@@ -509,29 +506,16 @@ public sealed class QqBotChannel : IMessageChannel, IContactDirectory, IRecovera
         var policy = ReconnectPolicy.Default;
         var attempt = 0;
 
-        // 上一次尝试 Resume 被证明无效（超时 / 连接又断了）→ 这一次改回 Identify，
-        // 不拿着过期会话反复撞（平台会一直回 op=9）。
-        var resumeBlocked = false;
-
         while (!ct.IsCancellationRequested)
         {
-            // 只有"上一次真的连上过、手里有会话凭据、且这个网关没被证明不认 Resume"才有资格试 Resume。
-            //
-            // ⚠️ 最后那条判据来自真机代价：v0.7.0 上线后 13 小时（2026-12-14 生产日志）平台发 op=7
-            //    22 次、Resume 成功 0 次 —— 这个网关根本不回 op=6。既然头一次就已经证实它不说话，
-            //    后续重连就直接 Identify，连网关会话里那 2 秒的探测窗口都不必花。
-            //    resumeBlocked 是另一回事（"会话没接上，下次换路"），语义不同，别合并。
-            var preferResume = _everConnected
-                && !resumeBlocked
-                && !_gateway.ResumeUnsupported
-                && _gateway.SessionId is not null;
+            // 平台 op=7 是正常会话轮换：结束旧连接后直接重连，不进入失败退避。
+            // 意外断开与连接异常仍按 attempt++ + DelayFor(attempt) 退避。
+            var reconnectRequested = false;
 
             try
             {
-                await ConnectOnceAsync(ct, preferResume).ConfigureAwait(false);
+                await ConnectOnceAsync(ct).ConfigureAwait(false);
 
-                _everConnected = true;
-                resumeBlocked = false;
                 attempt = 0;
 
                 _logger.Information(
@@ -545,10 +529,11 @@ public sealed class QqBotChannel : IMessageChannel, IContactDirectory, IRecovera
                     break;
                 }
 
-                if (_gateway.WasReconnectRequested)
+                reconnectRequested = _gateway.WasReconnectRequested;
+                if (reconnectRequested)
                 {
-                    // 平台会话轮换（op=7）：正常事件，不是故障 —— 降级成 Information
-                    _logger.Information("平台要求重连，网关连接已结束，准备恢复会话");
+                    // 平台会话轮换（op=7）：正常事件，不是故障
+                    _logger.Information("平台要求重连，网关连接已结束，立即重连（不走退避）");
                 }
                 else
                 {
@@ -561,7 +546,6 @@ public sealed class QqBotChannel : IMessageChannel, IContactDirectory, IRecovera
             }
             catch (Exception ex)
             {
-                resumeBlocked = preferResume;
                 _logger.Error(ex, "QQ 官方网关连接失败（第 {Attempt} 次）", attempt + 1);
             }
             finally
@@ -572,6 +556,11 @@ public sealed class QqBotChannel : IMessageChannel, IContactDirectory, IRecovera
             if (ct.IsCancellationRequested)
             {
                 break;
+            }
+
+            if (reconnectRequested)
+            {
+                continue;
             }
 
             attempt++;
@@ -587,7 +576,7 @@ public sealed class QqBotChannel : IMessageChannel, IContactDirectory, IRecovera
         }
     }
 
-    private async Task ConnectOnceAsync(CancellationToken ct, bool preferResume)
+    private async Task ConnectOnceAsync(CancellationToken ct)
     {
         var uri = await ResolveWebSocketUrlAsync(ct).ConfigureAwait(false);
 
@@ -599,7 +588,7 @@ public sealed class QqBotChannel : IMessageChannel, IContactDirectory, IRecovera
         using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(_options.ConnectTimeoutSeconds));
         using var linked = CancellationTokenSource.CreateLinkedTokenSource(ct, timeout.Token);
 
-        await _gateway.ConnectAsync(uri, linked.Token, preferResume).ConfigureAwait(false);
+        await _gateway.ConnectAsync(uri, linked.Token).ConfigureAwait(false);
     }
 
     private async Task<Uri> ResolveWebSocketUrlAsync(CancellationToken ct)
