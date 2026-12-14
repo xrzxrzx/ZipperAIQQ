@@ -1,4 +1,6 @@
 using Serilog;
+using Serilog.Core;
+using Serilog.Events;
 using ZipperAIQQ.Channel.Reliability;
 
 namespace ZipperAIQQ.Tests.Channel;
@@ -11,6 +13,30 @@ namespace ZipperAIQQ.Tests.Channel;
 /// </remarks>
 public sealed class ChannelRecoveryLoopTests
 {
+    private const string RetryLogTemplate = "{Platform} 通道断开，第 {Attempt} 次重试将在 {Delay} 后";
+
+    private sealed class ListSink : ILogEventSink
+    {
+        private readonly object _gate = new();
+        private readonly List<LogEvent> _events = [];
+
+        public void Emit(LogEvent logEvent)
+        {
+            lock (_gate)
+            {
+                _events.Add(logEvent);
+            }
+        }
+
+        public IReadOnlyList<LogEvent> Snapshot()
+        {
+            lock (_gate)
+            {
+                return [.. _events];
+            }
+        }
+    }
+
     private sealed class FakeChannel : IRecoverableChannel
     {
         public string Platform => "qq";
@@ -40,12 +66,16 @@ public sealed class ChannelRecoveryLoopTests
         public DateTimeOffset Now { get; private set; } = new(2026, 11, 5, 12, 0, 0, TimeSpan.FromHours(8));
         public CancellationTokenSource Cts { get; } = new();
         public int CancelAfterDelays { get; set; } = 6;
+        public ListSink Sink { get; } = new();
 
         public ChannelRecoveryLoop Loop => new(
             Channel,
             Monitor,
             new ReconnectPolicy(TimeSpan.FromSeconds(1), TimeSpan.FromSeconds(30)),
-            new LoggerConfiguration().CreateLogger())
+            new LoggerConfiguration()
+                .MinimumLevel.Verbose()
+                .WriteTo.Sink(Sink)
+                .CreateLogger())
         {
             PollInterval = TimeSpan.FromSeconds(5),
             Clock = () => Now,
@@ -132,5 +162,29 @@ public sealed class ChannelRecoveryLoopTests
         // 熔断后不再立刻重试：尝试次数应该被冷却期挡住，明显少于延迟次数
         Assert.True(harness.Channel.Attempts <= 5, $"实际尝试 {harness.Channel.Attempts} 次");
         Assert.True(harness.Monitor.IsChannelDown);
+    }
+
+    [Fact]
+    public async Task Short_disconnect_logs_information_for_first_two_retries_then_warning()
+    {
+        var harness = new Harness();
+        harness.CancelAfterDelays = 3;
+
+        await harness.Loop.RunAsync(harness.Cts.Token);
+
+        var events = harness.Sink.Snapshot();
+        var retryLogs = events
+            .Where(e => e.MessageTemplate.Text == RetryLogTemplate)
+            .ToList();
+
+        Assert.Equal(3, retryLogs.Count);
+        Assert.Equal(
+            [LogEventLevel.Information, LogEventLevel.Information, LogEventLevel.Warning],
+            retryLogs.Select(e => e.Level).ToArray());
+
+        // 熔断告警保持 Warning，不随短暂断开降噪一起降级。
+        var breaker = Assert.Single(events, e =>
+            e.MessageTemplate.Text == "{Platform} 通道连续失败达阈值，熔断 {Cooldown}（不再重试）");
+        Assert.Equal(LogEventLevel.Warning, breaker.Level);
     }
 }

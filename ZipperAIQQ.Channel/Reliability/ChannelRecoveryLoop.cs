@@ -140,9 +140,20 @@ public sealed class ChannelRecoveryLoop
                 }
 
                 var wait = _policy.DelayFor(attempt++);
-                _logger.Warning(
-                    "{Platform} 通道断开，第 {Attempt} 次重试将在 {Delay} 后",
-                    _channel.Platform, attempt, wait);
+                if (attempt <= 2)
+                {
+                    // 1~3 秒的短暂断开是平台轮换常态：前两次重试只记 Information，避免刷 WRN。
+                    _logger.Information(
+                        "{Platform} 通道断开，第 {Attempt} 次重试将在 {Delay} 后",
+                        _channel.Platform, attempt, wait);
+                }
+                else
+                {
+                    // 第 3 次起仍未恢复，才说明断开持续存在，升级为 Warning。
+                    _logger.Warning(
+                        "{Platform} 通道断开，第 {Attempt} 次重试将在 {Delay} 后",
+                        _channel.Platform, attempt, wait);
+                }
 
                 await Delay(wait, ct).ConfigureAwait(false);
             }
