@@ -38,8 +38,10 @@ import {
   extractAudioWindow,
   MediaError,
   resolveVideo,
+  type MediaToolOptions,
   VideoMediaCache,
 } from "./media.js";
+import { resolveFfmpegPath } from "./ffmpeg.js";
 import { OutboundSender } from "./outbound.js";
 import { ConversationRegistry, DouyinSendApi } from "./send-api.js";
 import { DouyinImageUploader } from "./image-upload.js";
@@ -89,6 +91,8 @@ interface SidecarConfig {
   deadAfterMs: number;
   logLevel: "debug" | "info" | "warn" | "error";
   configPath: string;
+  /** ffmpeg 可执行文件（`null` = 自动探测：`<sidecar>/../tools/ffmpeg` → PATH）。 */
+  ffmpegPath: string | null;
 }
 
 const DEFAULT_SERVER_URL = "ws://127.0.0.1:5180/ws/channel";
@@ -187,6 +191,9 @@ async function loadConfig(log: Logger): Promise<SidecarConfig> {
     deadAfterMs: positiveInt(fileConfig.deadAfterMs, DEFAULT_DEAD_AFTER_MS),
     logLevel: parseLevel(process.env.ZIPPER_DOUYIN_WEB_LOG_LEVEL ?? fileConfig.logLevel),
     configPath,
+    // 留空 = 自动探测（部署目录的 tools/ffmpeg，其次 PATH）。抽帧/抽音都靠它，
+    // 配错了不会静默：启动日志会明说"没找到 ffmpeg，只能走页面解码"。
+    ffmpegPath: str(process.env.ZIPPER_DOUYIN_WEB_FFMPEG) ?? str(fileConfig.ffmpegPath) ?? null,
   };
 }
 
@@ -488,6 +495,14 @@ async function main(): Promise<void> {
   const log = new Logger();
   const config = await loadConfig(log);
   log.setLevel(config.logLevel);
+
+  // 抽帧/抽音的主路是外部 ffmpeg（页面解码只作回退）：找不到必须在启动时就看得见
+  const ffmpegPath = resolveFfmpegPath(config.ffmpegPath);
+  log.info(
+    ffmpegPath
+      ? `抽帧/抽音使用 ffmpeg：${ffmpegPath}`
+      : "没找到 ffmpeg：抽帧/抽音只能走页面解码（Chromium 不含 H.264/AAC，大概率失败）",
+  );
 
   log.info(
     `抖音 Web sidecar 启动：server=${config.serverUrl} profile=${config.profileDir} ` +
@@ -832,11 +847,19 @@ async function main(): Promise<void> {
 
   // ── 视频媒体（B4）：详情 / 抽帧 / 抽音 ──
   //
-  // 三件事全部**在浏览器里做**（不用 ffmpeg，见 media.ts 顶部说明）。
+  // 抽帧/抽音的主路是**外部 ffmpeg**（v0.7.1 起：Playwright 的 Chromium 没有 H.264/AAC，
+  // 页面解码只能当回退，见 media.ts 顶部说明）。ffmpeg 路径 / 临时目录 / 日志在这里装配一次。
   // 视频本体按 itemId 缓存 10 分钟：一条 5 分钟的视频抽音要 15 个窗口，
   // 每个窗口都重新下载 2.5 MB 是纯浪费。
 
   const mediaCache = new VideoMediaCache();
+
+  /** 媒体层的外部能力：ffmpeg 路径（`null` = 自动探测）、临时落点（配置的 `workDir`）、日志。 */
+  const mediaTools: MediaToolOptions = {
+    ffmpegPath: config.ffmpegPath,
+    tempDir: path.resolve(config.workDir),
+    log,
+  };
 
   /** 媒体请求的超时：请求里给的值要夹到 [5s, 硬上限] 之间。 */
   const mediaTimeout = (inFrame: Frame): number => {
@@ -939,6 +962,8 @@ async function main(): Promise<void> {
       const page = await mediaPage();
       const mp4 = await mediaVideoBytes(itemId, page, timeoutMs, mediaVideoBudget(inFrame));
       const capture = await captureFrames(page, mp4, timesMs, {
+        ...mediaTools,
+        itemId,
         maxWidth,
         maxPayloadChars: mediaBudget(inFrame),
         timeoutMs,
@@ -978,7 +1003,7 @@ async function main(): Promise<void> {
     try {
       const page = await mediaPage();
       const mp4 = await mediaVideoBytes(itemId, page, timeoutMs, mediaVideoBudget(inFrame));
-      const window = await extractAudioWindow(page, itemId, mp4, startMs, endMs, timeoutMs);
+      const window = await extractAudioWindow(page, itemId, mp4, startMs, endMs, timeoutMs, mediaTools);
 
       // 服务端回传上限（1 MiB 单帧）：窗口切多小由**服务端**决定，这里只判它有没有按约给。
       // 文案要**可行动**：模型手里有 start/end，没有窗口长度这个参数（独立审查 P1-5）。

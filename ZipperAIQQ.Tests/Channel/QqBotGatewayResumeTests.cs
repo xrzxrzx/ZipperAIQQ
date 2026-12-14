@@ -1,3 +1,4 @@
+using System.Diagnostics;
 using System.Net.WebSockets;
 using System.Text.Json.Nodes;
 using Serilog;
@@ -139,6 +140,132 @@ public sealed class QqBotGatewayResumeTests
         Assert.Equal(2, transport.ConnectionCount);
     }
 
+    // ─────────────────────────── Resume 无响应（真机行为） ───────────────────────────
+
+    /// <summary>
+    /// 真机就是这个样子：Resume 发出去，平台**什么都不回**（22 次 op=7 无一例外）。
+    /// </summary>
+    /// <remarks>
+    /// 旧实现在这里等满 10 s 再抛 <c>ChannelUnavailableException</c> → 上层退避 → 整条重连
+    /// （实测空窗 17 秒）。现在的写法：等一个短窗口 → 判定"网关不说话" → <b>同一条连接</b>补发 Identify，
+    /// 不抛异常、不断连接。
+    /// </remarks>
+    [Fact]
+    public async Task Resume无响应时不抛异常且在同一条连接上补发Identify()
+    {
+        var transport = new RecordingTransport();
+        await using var channel = CreateChannel(transport);
+
+        await StartAndRecordSessionAsync(channel, transport);
+        await transport.PushAsync(ReconnectFrame);
+        await WaitUntilAsync(() => transport.FrameCount(1) >= 1, TimeSpan.FromSeconds(10));
+        Assert.Equal(6, Op(transport.Frame(1, 0)!));
+
+        // 之后**什么都不回**：等通道自己判断出"无响应"并补发 Identify
+        await WaitUntilAsync(() => transport.FrameCount(1) >= 2, TimeSpan.FromSeconds(10));
+
+        // 帧序列：op=6 Resume → op=2 Identify，都在第 2 条连接上
+        Assert.Equal(new[] { 6, 2 }, transport.Frames(1).Select(Op).ToArray());
+
+        // 没有退避重连（异常路径会让 ConnectionCount 变成 3）：证明它是"就地改路"，不是"抛出去重连"
+        Assert.Equal(2, transport.ConnectionCount);
+    }
+
+    /// <summary>
+    /// 一旦证实这个网关不认 Resume，后续重连**直接 Identify**（连那 2 秒探测都不花）。
+    /// </summary>
+    /// <remarks>
+    /// 这条用例必须先把会话重新建立起来（READY + 一条 dispatch 把 seq 推上去），否则
+    /// "不发 op=6" 可能只是因为手里没凭据，测不出 <c>ResumeUnsupported</c> 这道判据。
+    /// </remarks>
+    [Fact]
+    public async Task Resume被证明无响应之后的重连直接Identify()
+    {
+        var transport = new RecordingTransport();
+        await using var channel = CreateChannel(transport);
+
+        await StartAndRecordSessionAsync(channel, transport);
+
+        // 第一次 op=7：Resume 无响应 → 同连接补发 Identify（帧序列 6 → 2）
+        await transport.PushAsync(ReconnectFrame);
+        await WaitUntilAsync(() => transport.FrameCount(1) >= 2, TimeSpan.FromSeconds(10));
+        Assert.Equal(new[] { 6, 2 }, transport.Frames(1).Select(Op).ToArray());
+
+        // Identify 之后平台照常回 READY，再来一条业务帧：凭据与 seq 又齐了
+        await transport.PushAsync(QqBotFixtures.Ready);
+        await transport.PushAsync(QqBotFixtures.C2c);
+
+        // 第二次 op=7：这次凭据齐全，但网关已被证明不认 Resume → 首帧必须是 Identify
+        await transport.PushAsync(ReconnectFrame);
+        await WaitUntilAsync(() => transport.FrameCount(2) >= 1, TimeSpan.FromSeconds(10));
+
+        Assert.Equal(new[] { 2 }, transport.Frames(2).Select(Op).ToArray());
+        Assert.DoesNotContain(transport.Frames(2), frame => Op(frame) == 6);
+    }
+
+    /// <summary>
+    /// <c>op=9</c> 是"会话过期"，**不是**"网关不支持 Resume"：下一次重连仍然该先试 <c>op=6</c>。
+    /// </summary>
+    /// <remarks>这条是防止把两条语义混成一个标记（混了就等于永久放弃 Resume）。</remarks>
+    [Fact]
+    public async Task 会话过期走op9时不标记Resume不支持()
+    {
+        var transport = new RecordingTransport();
+        await using var channel = CreateChannel(transport);
+
+        await StartAndRecordSessionAsync(channel, transport);
+
+        // op=6 → 平台回 op=9 → 同连接补发 op=2
+        await transport.PushAsync(ReconnectFrame);
+        await WaitUntilAsync(() => transport.FrameCount(1) >= 1, TimeSpan.FromSeconds(10));
+        await transport.PushAsync(QqBotFixtures.InvalidSession);
+        await WaitUntilAsync(() => transport.FrameCount(1) >= 2);
+        Assert.Equal(new[] { 6, 2 }, transport.Frames(1).Select(Op).ToArray());
+
+        await transport.PushAsync(QqBotFixtures.Ready);
+        await transport.PushAsync(QqBotFixtures.C2c);
+
+        // 下一次 op=7：仍然先发 Resume（op=9 不该被记成"不支持续会话"）
+        await transport.PushAsync(ReconnectFrame);
+        await WaitUntilAsync(() => transport.FrameCount(2) >= 1, TimeSpan.FromSeconds(10));
+
+        Assert.Equal(6, Op(transport.Frame(2, 0)!));
+    }
+
+    /// <summary>
+    /// 等待 Resume 结果时 socket 断了：等待必须**立刻结束**，不当成"无响应"、也不在白等窗口里耗着。
+    /// </summary>
+    /// <remarks>
+    /// 假的传输层直接完成 <c>Completion</c> 来模拟断线（不必真等窗口），
+    /// 观测点是 <c>StopAsync</c> 把 <see cref="RecordingTransport.EventHandler"/> 置空 ——
+    /// 它只在 <c>ConnectAsync</c> 返回之后才会发生，所以"置空得快"就等于"等待结束得快"。
+    /// </remarks>
+    [Fact]
+    public async Task Resume等待期间传输层关闭时等待立即结束()
+    {
+        var transport = new RecordingTransport();
+        await using var channel = CreateChannel(transport);
+
+        await StartAndRecordSessionAsync(channel, transport);
+        await transport.PushAsync(ReconnectFrame);
+        await WaitUntilAsync(() => transport.FrameCount(1) >= 1, TimeSpan.FromSeconds(10));
+        Assert.Equal(6, Op(transport.Frame(1, 0)!));
+        Assert.NotNull(transport.EventHandler);
+
+        // 平台不回结果，连接自己断了
+        var watch = Stopwatch.StartNew();
+        await transport.ResetAsync();
+
+        // 1.5 s 是**故意**卡在等待窗口（2 s）以内的：真没做到"断线即醒"，这里就会等不到
+        var ended = await SpinUntilAsync(() => transport.EventHandler is null, TimeSpan.FromSeconds(1.5));
+        watch.Stop();
+
+        Assert.True(ended, $"等待没有随传输层关闭结束（已过 {watch.ElapsedMilliseconds} ms）");
+
+        // 断掉的 socket 上不该再补发 Identify（那是"无响应"分支才做的事）
+        Assert.Equal(new[] { 6 }, transport.Frames(1).Select(Op).ToArray());
+    }
+
     // ─────────────────────────── 辅助 ───────────────────────────
 
     /// <summary>
@@ -172,19 +299,30 @@ public sealed class QqBotGatewayResumeTests
     /// <summary>按条件轮询（与 <c>QqBotChannelTests</c> 同一口径，不打长 sleep）。</summary>
     private static async Task WaitUntilAsync(Func<bool> condition, TimeSpan? timeout = null)
     {
-        var deadline = DateTime.UtcNow + (timeout ?? TimeSpan.FromSeconds(5));
+        if (await SpinUntilAsync(condition, timeout ?? TimeSpan.FromSeconds(5)))
+        {
+            return;
+        }
+
+        Assert.Fail("等不到预期状态（超时）");
+    }
+
+    /// <summary>按条件轮询；到点返回 <c>false</c>（要自己判"多久之内必须成立"的用例用它）。</summary>
+    private static async Task<bool> SpinUntilAsync(Func<bool> condition, TimeSpan timeout)
+    {
+        var deadline = DateTime.UtcNow + timeout;
 
         while (DateTime.UtcNow < deadline)
         {
             if (condition())
             {
-                return;
+                return true;
             }
 
             await Task.Delay(20);
         }
 
-        Assert.Fail("等不到预期状态（超时）");
+        return condition();
     }
 
     private static async Task<IncomingMessage> ReadMessageAsync(QqBotChannel channel)

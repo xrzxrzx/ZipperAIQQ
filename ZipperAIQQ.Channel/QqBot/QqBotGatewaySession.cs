@@ -22,6 +22,12 @@ namespace ZipperAIQQ.Channel.QqBot;
 /// 连接语义上不断，只有 Resume 被拒（会话过期）才退回 Identify。
 /// </para>
 /// <para>
+/// ⚠️ <b>但这个网关并不响应 <c>op=6</c></b>（真机证据 2026-12-14，v0.7.0 上线后 13 小时，见
+/// <see cref="ResumeTimeoutSeconds"/> 的注释）：Resume 发出去既不回 <c>RESUMED</c> 也不回 <c>op=9</c>。
+/// 所以现在的走法是「2 秒探一下 → 没动静就<b>不再抛异常</b>，同一条连接上补发 Identify」，并把这个事实记进
+/// <see cref="ResumeUnsupported"/>，让上层后续重连直接 Identify，连那 2 秒都不花。
+/// </para>
+/// <para>
 /// ⚠️ <b>一条连接上只允许一个未完成的 <c>ReceiveAsync</c></b>。
 /// 这里用的是 <see cref="IClientTransport"/> 的**推送式接收循环**（连上后由它自己循环读、逐帧回调），
 /// 所以不存在"我又发了一个 Receive"这种自伤写法 —— 第一版探针就是栽在"带超时的轮询"上：
@@ -47,9 +53,25 @@ internal sealed class QqBotGatewaySession
     private const int FallbackHeartbeatMs = 41_250;
 
     /// <summary>
-    /// 等 Resume 结果的上限（秒）：既没有 <c>RESUMED</c> 也没有 <c>op=9</c> 就不再干等，交给上层退避重连。
+    /// 等 Resume 结果的上限（秒）：既没有 <c>RESUMED</c> 也没有 <c>op=9</c> 就判定"这个网关不说话"。
     /// </summary>
-    private const int ResumeTimeoutSeconds = 10;
+    /// <remarks>
+    /// <para>
+    /// <b>为什么是 2 秒（而不是原来的 10 秒）：</b>真机证据（v0.7.0 上线后 13 小时，2026-12-14 生产日志）——
+    /// 平台发 <c>op=7</c> <b>22 次</b>、<c>Resume 成功</c> <b>0 次</b>，每一次都是同一个异常：
+    /// <c>ChannelUnavailableException: Resume 在 10 s 内没有任何结果（既没有 RESUMED 也没有 op=9）。</c>
+    /// 也就是说这个网关**根本不响应 <c>op=6</c>**，"等久一点就能等到"从未发生过。
+    /// </para>
+    /// <para>
+    /// <b>那 10 秒的代价是实打实的：</b>11:48:51 收到 op=7 → 干等 10 s 超时 → 抛异常 → 退避 →
+    /// 11:49:08 才重新握手，用户实感空窗 <b>17 秒</b>，比不做 Resume（直接 Identify）更糟。
+    /// 2 秒足以区分"在回包"与"不说话"（Hello 与 dispatch 都是毫秒级返回的）。
+    /// </para>
+    /// <para>
+    /// 上限还要再被 <see cref="QqBotOptions.ConnectTimeoutSeconds"/> 夹一次（见 <c>WaitResumeResultAsync</c>）。
+    /// </para>
+    /// </remarks>
+    private const int ResumeTimeoutSeconds = 2;
 
     private readonly IClientTransport _transport;
     private readonly IQqBotTokenSource _auth;
@@ -88,6 +110,16 @@ internal sealed class QqBotGatewaySession
 
     private volatile bool _wasReconnectRequested;
 
+    /// <summary>
+    /// 是否已经证明"这个网关不响应 <c>op=6</c> Resume"（第一次判定后进程内一直为 <c>true</c>）。
+    /// </summary>
+    /// <remarks>
+    /// 依据同 <see cref="ResumeTimeoutSeconds"/>：真机 22 次 op=7 里 Resume 一次都没回过包。
+    /// 只由"限时内无响应"这一条路置位；<c>op=9</c>（会话过期）**不置位** —— 那说明网关是活的，
+    /// 下次 Resume 仍可能成功，两者语义不同。
+    /// </remarks>
+    private volatile bool _resumeUnsupported;
+
     /// <summary>READY：机器人全局账号（<c>user.id</c>）。</summary>
     public event Action<string>? Ready;
 
@@ -121,6 +153,15 @@ internal sealed class QqBotGatewaySession
     public string? SessionId => _sessionId;
 
     /// <summary>
+    /// 这个网关是否已被证明**不响应 Resume**（首次判定后进程内一直为 <c>true</c>）。
+    /// </summary>
+    /// <remarks>
+    /// 上层（<see cref="QqBotChannel"/>）据此直接走 Identify：既然从没回过包，那 2 秒也不该白花。
+    /// 不置位的情形只有一个 —— 传输层在等待期间自己断了（那说明不了网关认不认 Resume）。
+    /// </remarks>
+    public bool ResumeUnsupported => _resumeUnsupported;
+
+    /// <summary>
     /// 最近一次连接是不是被**平台主动要求重连**（<c>op=7</c>）结束的。
     /// </summary>
     /// <remarks>上层据此选日志级别：平台轮换是正常事（Information），异常断开才该是 Warning。</remarks>
@@ -152,7 +193,12 @@ internal sealed class QqBotGatewaySession
         var sessionId = _sessionId;
         if (preferResume && !string.IsNullOrWhiteSpace(sessionId) && _hasSeq)
         {
-            await ResumeAsync(sessionId!, _lastSeq, ct).ConfigureAwait(false);
+            if (!await ResumeAsync(sessionId!, _lastSeq, ct).ConfigureAwait(false))
+            {
+                // 握手还没结束连接就断了：心跳与"已握手"都没意义，交给上层（Completion 已结束）退避重连。
+                // 凭据与 seq 原样保留 —— 断的是 socket，不是会话，下次重连仍值得先试 Resume。
+                return;
+            }
         }
         else
         {
@@ -283,20 +329,29 @@ internal sealed class QqBotGatewaySession
     }
 
     /// <summary>
-    /// 发 <c>op=6</c> Resume 并等结果；**被拒就在同一条连接上补发 Identify**。
+    /// 发 <c>op=6</c> Resume 并等结果；**接不上就在同一条连接上补发 Identify**。
     /// </summary>
     /// <param name="sessionId">上一个会话的 id。</param>
     /// <param name="seq">上一个会话收到的最后一条 <c>s</c>（平台据此补发断档事件）。</param>
     /// <param name="ct">取消令牌。</param>
+    /// <returns>
+    /// <c>false</c> = 等待期间**传输层已经断了**（连都没了，谈不上恢复，后续心跳与握手指令都不该发）；
+    /// <c>true</c> = 连接还活着（要么恢复成功，要么已经改走 Identify）。
+    /// </returns>
     /// <remarks>
-    /// 失败三种走法，别混：
+    /// 四条走法，别混：
     /// <list type="number">
     ///   <item>回 <c>RESUMED</c> → 恢复成功（<c>_missedAcks</c> 归零、心跳由调用方起、seq 接上）；</item>
     ///   <item>回 <c>op=9</c>（或 <c>RESUMED</c> 里明确 <c>resume=false</c>）→ 会话已过期 → 同一条连接补发 Identify；</item>
-    ///   <item>限时内什么都没有 → 抛 <see cref="ChannelUnavailableException"/>，由上层退避重连（让它换一条连接试）。</item>
+    ///   <item>限时内什么都没有 → **这个网关不响应 Resume**（真机 22/22 全是这条）→ 记
+    ///        <see cref="ResumeUnsupported"/>、清掉过期凭据、同一条连接补发 Identify。
+    ///        <b>不抛异常</b>：异常只会让上层白退避一次、把 17 秒空窗重演一遍，而这时的连接本身是好的
+    ///        （Hello 都收到了），没理由为"没收到回复"把一条活的连接扔掉；</item>
+    ///   <item>等待期间传输层结束 → 立刻收手，返回 <c>false</c>（不发 Identify、不动凭据、
+    ///        不置 <see cref="ResumeUnsupported"/> —— 断线说明不了网关认不认 Resume）。</item>
     /// </list>
     /// </remarks>
-    private async Task ResumeAsync(string sessionId, long seq, CancellationToken ct)
+    private async Task<bool> ResumeAsync(string sessionId, long seq, CancellationToken ct)
     {
         var pending = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
         _resume = pending;
@@ -319,25 +374,47 @@ internal sealed class QqBotGatewaySession
             await _transport.SendAsync(payload).ConfigureAwait(false);
             _logger.Debug("已发送 Resume（session={SessionId}，seq={Seq}）", sessionId, seq);
 
-            if (!await WaitResumeResultAsync(pending.Task, ct).ConfigureAwait(false))
+            var outcome = await WaitResumeResultAsync(pending.Task, ct).ConfigureAwait(false);
+
+            if (outcome == ResumeOutcome.Resumed)
             {
-                // 会话过期：凭据与 seq 都属于旧会话。凭据清掉（别再拿它撞），
-                // seq 由新 READY 重新给 —— Identify 起的新会话要从头算。
-                _sessionId = null;
-                _hasSeq = false;
-                _logger.Information("Resume 被拒（会话已过期），已改走 Identify");
-                await IdentifyAsync(ct).ConfigureAwait(false);
-                return;
+                // 恢复成功：心跳带的是上一个连接最后那条 s，平台从 seq+1 开始补发
+                _lastSeq = seq;
+                _hasSeq = true;
+                Interlocked.Exchange(ref _missedAcks, 0);
+
+                _logger.Information(
+                    "QQ 官方网关已恢复会话（Resume），间隔 {Seconds} 秒",
+                    DisconnectGapSeconds());
+                return true;
             }
 
-            // 恢复成功：心跳带的是上一个连接最后那条 s，平台从 seq+1 开始补发
-            _lastSeq = seq;
-            _hasSeq = true;
-            Interlocked.Exchange(ref _missedAcks, 0);
+            if (outcome == ResumeOutcome.TransportClosed)
+            {
+                // 连接自己断了：发不出去，也不该把"断线"记成"网关不认 Resume"。
+                // 凭据与 seq 全部保留（会话可能还活着），上层 Completion 已结束 → 退避后重连再试。
+                _logger.Information("Resume 等待期间网关连接已关闭，交由上层退避重连");
+                return false;
+            }
 
-            _logger.Information(
-                "QQ 官方网关已恢复会话（Resume），间隔 {Seconds} 秒",
-                DisconnectGapSeconds());
+            // 剩下两条都属于"这条会话接不上了"：凭据与 seq 都是旧会话的 —— 凭据清掉（别再拿它撞），
+            // seq 由新 READY 重新给（Identify 起的新会话要从头算）。
+            _sessionId = null;
+            _hasSeq = false;
+
+            if (outcome == ResumeOutcome.Rejected)
+            {
+                _logger.Information("Resume 被拒（会话已过期），已改走 Identify");
+            }
+            else
+            {
+                // 无响应 ≠ 过期：网关活着，只是不响应 op=6。记住它，后续重连连这 2 秒都不花。
+                _resumeUnsupported = true;
+                _logger.Information("Resume 无响应（该网关不支持续会话），改走 Identify");
+            }
+
+            await IdentifyAsync(ct).ConfigureAwait(false);
+            return true;
         }
         finally
         {
@@ -345,14 +422,31 @@ internal sealed class QqBotGatewaySession
         }
     }
 
-    /// <summary>等 Resume 结果：<c>true</c> = 恢复成功，<c>false</c> = 被拒（op=9）。</summary>
-    private async Task<bool> WaitResumeResultAsync(Task<bool> pending, CancellationToken ct)
+    /// <summary>
+    /// 等 Resume 结果 —— **四者竞速**：帧到达（<c>RESUMED</c> 与 <c>op=9</c> 都经 <see cref="_resume"/> 落地）、
+    /// 传输层结束、超时、外层取消。
+    /// </summary>
+    /// <remarks>
+    /// <para>
+    /// 传输层必须一起观察：socket 一断，"等结果"这件事就不存在了。原来只跟超时竞速，
+    /// 断线时还得把整个窗口干等完才反应 —— 白拖时间。
+    /// </para>
+    /// <para>
+    /// 优先级就是参数顺序：<paramref name="pending"/> 排第一位，所以"刚开始等之前就已经回来的
+    /// <c>RESUMED</c>"不会被误判成断线。
+    /// </para>
+    /// </remarks>
+    private async Task<ResumeOutcome> WaitResumeResultAsync(Task<bool> pending, CancellationToken ct)
     {
         ct.ThrowIfCancellationRequested();
 
         // 上限不能超过上层给的握手预算（ConnectOnceAsync 的 15 s 超时会把整段包住），
-        // 否则"Resume 超时"永远先被外层取消掉，抛出来的就不是 ChannelUnavailableException 了。
+        // 否则"Resume 超时"永远先被外层取消掉，看起来就像握手整体超时。
         var budget = Math.Max(1, Math.Min(ResumeTimeoutSeconds, _options.ConnectTimeoutSeconds));
+
+        // 快照一次：真实实现的 Completion 是"每条连接一个"（ResetAsync 才重建），
+        // 只有拿同一个实例，WhenAny 之后的 `first == transportClosed` 比较才有意义。
+        var transportClosed = _transport.Completion;
 
         using var race = CancellationTokenSource.CreateLinkedTokenSource(ct);
         race.CancelAfter(TimeSpan.FromSeconds(budget));
@@ -361,7 +455,7 @@ internal sealed class QqBotGatewaySession
         try
         {
             var timeout = Task.Delay(Timeout.InfiniteTimeSpan, race.Token);
-            first = await Task.WhenAny(pending, timeout).ConfigureAwait(false);
+            first = await Task.WhenAny(pending, transportClosed, timeout).ConfigureAwait(false);
         }
         finally
         {
@@ -371,13 +465,16 @@ internal sealed class QqBotGatewaySession
 
         if (first == pending)
         {
-            return await pending.ConfigureAwait(false);
+            return await pending.ConfigureAwait(false) ? ResumeOutcome.Resumed : ResumeOutcome.Rejected;
+        }
+
+        if (first == transportClosed)
+        {
+            return ResumeOutcome.TransportClosed;
         }
 
         ct.ThrowIfCancellationRequested();
-        throw new ChannelUnavailableException(
-            _platform,
-            $"Resume 在 {budget} s 内没有任何结果（既没有 RESUMED 也没有 op=9）。");
+        return ResumeOutcome.NoResponse;
     }
 
     /// <summary>协议要求的鉴权串（<c>QQBot {token}</c>）—— Identify 与 Resume **共用这一份**。</summary>
@@ -621,5 +718,21 @@ internal sealed class QqBotGatewaySession
         {
             _logger.Debug(ex, "复位网关连接时出错（继续重连）");
         }
+    }
+
+    /// <summary>一次 Resume 等待的四种结局（见 <c>ResumeAsync</c> 的 remarks）。</summary>
+    private enum ResumeOutcome
+    {
+        /// <summary>回 <c>RESUMED</c>：会话已恢复。</summary>
+        Resumed,
+
+        /// <summary>回 <c>op=9</c>（或 <c>RESUMED</c> 带 <c>resume=false</c>）：会话已过期。</summary>
+        Rejected,
+
+        /// <summary>限时内什么都没回：这个网关不响应 <c>op=6</c>。</summary>
+        NoResponse,
+
+        /// <summary>等待期间传输层自己结束了（socket 断了）。</summary>
+        TransportClosed,
     }
 }

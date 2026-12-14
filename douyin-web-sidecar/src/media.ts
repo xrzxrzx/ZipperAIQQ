@@ -2,23 +2,43 @@
  * 抖音视频媒体层：**详情 → mp4 → 抽帧 / 抽音**（B4）。
  *
  * 分工：
- *   - 本文件：站点接口（详情）、Playwright 请求上下文（下载）、页面内 `canvas` / WebAudio；
+ *   - 本文件：站点接口（详情）、Playwright 请求上下文（下载）、**ffmpeg 优先 + 页面内解码回退**；
+ *   - `ffmpeg.ts`：外部 ffmpeg 进程（参数构造 / 子进程 / 媒体头解析），纯函数可单测；
  *   - `protocol.ts`：帧编解码（纯函数，可 `node --test` 直跑）；
  *   - `main.ts`：帧分发与编排。
  *
- * 为什么不用 ffmpeg：部署机上**装不上**（gyan.dev / GitHub / npm 包 / pip 四条路全堵，
- * 见 `docs/06-调研/抖音网页版底座实测.md` §7 / §11 坑 7）。实测证明也不需要：
- *   抽帧 = `<video>` 精确 seek → `canvas.drawImage` → `toDataURL('image/jpeg')`（§7.3）
- *   抽音 = `AudioContext.decodeAudioData` → 混单声道 → 线性重采样 16 kHz → 自封 WAV（§7.4）
+ * 为什么现在用 ffmpeg（v0.7.1，2026-12-14 真机证据）：
+ *   曾经装不上（gyan.dev / GitHub / npm 包 / pip 四条路全堵，见
+ *   `docs/06-调研/抖音网页版底座实测.md` §7 / §11 坑 7），所以 B4 走的是页面内解码：
+ *   抽帧 = `<video>` seek → `canvas.drawImage` → `toDataURL('image/jpeg')`（§7.3）；
+ *   抽音 = `AudioContext.decodeAudioData` → 混单声道 → 重采样 16 kHz → 自封 WAV（§7.4）。
+ *   **但那个前提已经不成立**：部署脚本会把 ffmpeg 带上服务器（`tools/ffmpeg`）。
+ *   而页面解码本身是坏的：Playwright 自带的 Chromium **不含 H.264/AAC 专有编解码器**，
+ *   抖音视频正是 H.264/AAC —— 真机上 `<video>` 报 `MediaError code=4`、
+ *   `decodeAudioData` 报 `EncodingError`（解析与下载全成功，死在解码）。
+ *   所以现在**优先 ffmpeg**，页面解码路径原样保留**仅作回退**（ffmpeg 缺失或失败时）。
  *
  * 为什么抽音要「按窗口」返回：`/ws/channel` 单帧上限 **1 MiB**
  * （`WsChannelEndpoint.MaxFrameBytes`），而 3 分钟 16 kHz 单声道 WAV 就有 5.7 MiB ——
  * 一次塞不进去。所以由服务端按 ≤20 秒的窗口来要，服务端自己拼回整段再交给 ASR。
- * 页面里同时缓存解码结果（`__zipperVideoAudio`），所以第 2 个窗口起不必重新下载/解码。
+ * 页面回退路径里同时缓存解码结果（`__zipperVideoAudio`），所以第 2 个窗口起不必重新下载/解码。
  */
 
 import type { Page } from "playwright";
 
+import {
+  buildAudioArgs,
+  buildFrameArgs,
+  FfmpegError,
+  patchWavSizes,
+  probeMp4DurationMs,
+  readJpegSize,
+  readWavInfo,
+  removeTempFile,
+  resolveFfmpegPath,
+  runFfmpeg,
+  writeTempVideo,
+} from "./ffmpeg.js";
 import { asRecord, num, str } from "./protocol.js";
 
 /** 抽帧的画质（0–1）。0.8 在 720 宽的图上肉眼无损，体积只有 0.92 的一半。 */
@@ -37,6 +57,13 @@ const JSON_OVERHEAD_CHARS = 512;
 
 /** 解码/找帧/画图的单步超时（毫秒）。 */
 const PAGE_ACTION_TIMEOUT_MS = 30_000;
+const FFMPEG_TIMEOUT_SHARE = 0.6;
+
+/** 降宽重拍的下限：再窄模型就认不出画面了（与页面路径「只降一档」同一判断）。 */
+const MIN_FRAME_WIDTH = 160;
+
+/** 超预算时把宽度乘这个系数重拍一次（ffmpeg 参数里没有质量档，只能改尺寸）。 */
+const FALLBACK_WIDTH_RATIO = 0.6;
 
 /** 详情接口路径（实测：`report-v23.json`）。 */
 const DETAIL_PATH = "/aweme/v1/web/multi/aweme/detail/";
@@ -50,6 +77,35 @@ export class MediaError extends Error {
     this.name = "MediaError";
     this.code = code;
   }
+}
+
+/**
+ * 日志出口（`main.ts` 的 `Logger` 天然满足：`info` / `warn` 各吃一行文本）。
+ *
+ * 为什么不直接 import 那个 `Logger` 类：它在 `main.ts` 里是私有实现，媒体层只该依赖这个形状。
+ */
+export interface MediaLog {
+  info(message: string): void;
+  warn(message: string): void;
+}
+
+/** 外部能力（ffmpeg 路径 / 临时目录 / 日志）。三者都是可选的：不给就按默认行为走。 */
+export interface MediaToolOptions {
+  /** 显式 ffmpeg 路径；未给 / 空串 = 自动探测（见 `ffmpeg.ts` 的 `resolveFfmpegPath`）。 */
+  ffmpegPath?: string | null;
+  /** 临时视频落点（默认 `os.tmpdir()`；`main.ts` 传配置里的 `workDir`）。 */
+  tempDir?: string;
+  /** 成功打 INFO、回退打 WARN；不给就不打日志。 */
+  log?: MediaLog;
+}
+
+/** 抽帧参数（`maxWidth` / 预算 / 超时的语义与 B4 页面路径完全一致）。 */
+export interface CaptureFramesOptions extends MediaToolOptions {
+  maxWidth: number;
+  maxPayloadChars: number;
+  timeoutMs: number;
+  /** 只用于日志（不参与计算）。 */
+  itemId?: string;
 }
 
 /** 视频详情（够抽样与转写用的最小集合）。 */
@@ -309,16 +365,68 @@ export function looksLikeMp4(bytes: Buffer): boolean {
 // ═══════════════════════════ ③ 抽帧 ═══════════════════════════
 
 /**
- * 在页面里抽帧：把 mp4 喂成 `blob:` 给一个离屏 `<video>`，按时间点 seek 后画到 canvas。
+ * 抽帧：**ffmpeg 优先**，失败或不可用才落回页面解码。
  *
  * @param timesMs 时间点（毫秒）。**服务端算**：首帧 / 等分 / 区间都是业务语义，不该埋在浏览器里。
- * @throws MediaError `decode`（浏览器解不了这个编码）/ `page`（超时）/ `too_large`（图太大）
+ * @throws MediaError `args`（没给时间点）/ `too_large`（图太大）/ `decode` `page`（两条路都失败）
  */
 export async function captureFrames(
   page: Page,
   mp4: Buffer,
   timesMs: readonly number[],
-  options: { maxWidth: number; maxPayloadChars: number; timeoutMs: number },
+  options: CaptureFramesOptions,
+): Promise<FrameCapture> {
+  if (timesMs.length === 0) {
+    throw new MediaError("args", "抽帧时间点是空的");
+  }
+
+  const startedAt = Date.now();
+  const label = options.itemId ?? "?";
+  const execPath = resolveFfmpegPath(options.ffmpegPath);
+
+  if (execPath) {
+    try {
+      const capture = await captureFramesWithFfmpeg(execPath, mp4, timesMs, options);
+      options.log?.info(
+        `抽帧完成（ffmpeg）：itemId=${label} 张数=${capture.shots.length} ` +
+          `尺寸=${capture.width}x${capture.height} 耗时=${Date.now() - startedAt}ms`,
+      );
+      return capture;
+    } catch (error) {
+      // 预算/参数问题是**业务上限**，换个解码器也一样过不去 —— 别为它再花一次页面回退的时间
+      if (error instanceof MediaError && (error.code === "too_large" || error.code === "args")) {
+        throw error;
+      }
+
+      // 留痕：ffmpeg 这条路挂了必须能看出来，不许静默换成页面解码（规范 §5「降级必须留痕」）
+      options.log?.warn(`ffmpeg 抽帧失败（itemId=${label}），改用页面解码回退：${describeMediaFailure(error)}`);
+    }
+  } else {
+    options.log?.warn(
+      `没找到 ffmpeg（itemId=${label}），抽帧走页面解码：Playwright 自带 Chromium 没有 H.264 解码器，` +
+        "大概率报 MediaError code=4",
+    );
+  }
+
+  const capture = await captureFramesViaPage(page, mp4, timesMs, options);
+  options.log?.info(
+    `抽帧完成（页面解码回退）：itemId=${label} 张数=${capture.shots.length} ` +
+      `尺寸=${capture.width}x${capture.height} 耗时=${Date.now() - startedAt}ms`,
+  );
+  return capture;
+}
+
+/**
+ * 在页面里抽帧：把 mp4 喂成 `blob:` 给一个离屏 `<video>`，按时间点 seek 后画到 canvas。
+ *
+ * @param timesMs 时间点（毫秒）。**服务端算**：首帧 / 等分 / 区间都是业务语义，不该埋在浏览器里。
+ * @throws MediaError `decode`（浏览器解不了这个编码）/ `page`（超时）/ `too_large`（图太大）
+ */
+async function captureFramesViaPage(
+  page: Page,
+  mp4: Buffer,
+  timesMs: readonly number[],
+  options: CaptureFramesOptions,
 ): Promise<FrameCapture> {
   if (timesMs.length === 0) {
     throw new MediaError("args", "抽帧时间点是空的");
@@ -514,6 +622,60 @@ const TARGET_SAMPLE_RATE = 16_000;
 const MAX_PAGE_AUDIO_CACHE = 1;
 
 /**
+ * 取一段音频窗口（16 kHz 单声道 PCM16 WAV）：**ffmpeg 优先**，失败或不可用才落回页面解码。
+ *
+ * @param key 缓存键（页面回退路径用它找解码缓存；ffmpeg 路径只把它写进日志）
+ * @param mp4 视频字节；为 `null` 表示「没带本体，先看页面里有没有缓存」
+ * @param startMs 窗口起点（毫秒）
+ * @param endMs 窗口终点（毫秒，**不含**）
+ *
+ * @throws MediaError `args` / `decode` / `page` / `too_large`
+ */
+export async function extractAudioWindow(
+  page: Page,
+  key: string,
+  mp4: Buffer | null,
+  startMs: number,
+  endMs: number,
+  timeoutMs: number,
+  tools: MediaToolOptions = {},
+): Promise<AudioWindow> {
+  if (endMs <= startMs) {
+    throw new MediaError("args", `音频窗口不合法：${startMs}–${endMs} 毫秒`);
+  }
+
+  const startedAt = Date.now();
+  const execPath = resolveFfmpegPath(tools.ffmpegPath);
+
+  if (execPath && mp4) {
+    try {
+      const window = await extractAudioWithFfmpeg(execPath, mp4, startMs, endMs, timeoutMs, tools);
+      tools.log?.info(
+        `抽音完成（ffmpeg）：itemId=${key} 区间=${window.startMs}-${window.endMs}ms ` +
+          `字节=${window.bytes} 耗时=${Date.now() - startedAt}ms`,
+      );
+      return window;
+    } catch (error) {
+      tools.log?.warn(`ffmpeg 抽音失败（itemId=${key}），改用页面解码回退：${describeMediaFailure(error)}`);
+    }
+  } else if (execPath) {
+    tools.log?.info(`这次没带视频本体（itemId=${key}），抽音先走页面缓存`);
+  } else {
+    tools.log?.warn(
+      `没找到 ffmpeg（itemId=${key}），抽音走页面解码：Playwright 自带 Chromium 没有 AAC 解码器，` +
+        "大概率报 EncodingError",
+    );
+  }
+
+  const window = await extractAudioWindowViaPage(page, key, mp4, startMs, endMs, timeoutMs);
+  tools.log?.info(
+    `抽音完成（页面解码回退）：itemId=${key} 区间=${window.startMs}-${window.endMs}ms ` +
+      `字节=${window.bytes} 耗时=${Date.now() - startedAt}ms`,
+  );
+  return window;
+}
+
+/**
  * 取一段音频窗口（16 kHz 单声道 PCM16 WAV）。
  *
  * @param key 缓存键（用视频 id 就够了：同一视频反复要窗口时不重复下载/解码）
@@ -523,7 +685,7 @@ const MAX_PAGE_AUDIO_CACHE = 1;
  *
  * @throws MediaError `decode` / `page` / `too_large`
  */
-export async function extractAudioWindow(
+async function extractAudioWindowViaPage(
   page: Page,
   key: string,
   mp4: Buffer | null,
@@ -790,4 +952,140 @@ export class VideoMediaCache {
   public clear(): void {
     this.entries.clear();
   }
+}
+
+// ═══════════════════════════ ⑥ ffmpeg 路径（内部实现） ═══════════════════════════
+
+/**
+ * ffmpeg 这一路的时间预算：只给请求超时的一部分。
+ *
+ * 理由见 `FFMPEG_TIMEOUT_SHARE` 的注释 —— 剩下的留给页面回退，否则回退还没跑就被服务端判定超时。
+ */
+function ffmpegBudgetMs(timeoutMs: number): number {
+  return Math.max(5_000, Math.floor(Math.max(1, timeoutMs) * FFMPEG_TIMEOUT_SHARE));
+}
+
+/**
+ * 用 ffmpeg 逐时间点抽一帧 JPEG。
+ *
+ * 把 mp4 写临时文件再读，而不是把 35 MB 从 stdin 喂进去：ffmpeg 从文件随机 seek 是常数级，
+ * 走管道则要为**每个**时间点把整条流读一遍（6 张帧就是 6 遍解码）。
+ *
+ * 预算是**同一套判据**（base64 字符数 ≤ `maxPayloadChars - JSON 预留`）；
+ * 超了只降一档（这里只能缩宽度，ffmpeg 参数里没有质量档位）。
+ *
+ * @throws FfmpegError 子进程失败 / 超时；临时文件写不了也会抛（`finally` 里必删）
+ */
+async function captureFramesWithFfmpeg(
+  execPath: string,
+  mp4: Buffer,
+  timesMs: readonly number[],
+  options: CaptureFramesOptions,
+): Promise<FrameCapture> {
+  const budgetMs = ffmpegBudgetMs(options.timeoutMs);
+  const file = await writeTempVideo(mp4, options.tempDir);
+
+  try {
+    const shoot = async (width: number): Promise<FrameShot[]> => {
+      const shots: FrameShot[] = [];
+      for (const wanted of timesMs) {
+        const atMs = Math.max(0, Math.round(wanted));
+        const jpeg = await runFfmpeg(execPath, buildFrameArgs(file, atMs, width), budgetMs);
+        shots.push({ atMs, jpegBase64: jpeg.toString("base64"), bytes: jpeg.length });
+      }
+
+      return shots;
+    };
+
+    const budgetChars = Math.max(1024, options.maxPayloadChars - JSON_OVERHEAD_CHARS);
+    let width = Math.max(MIN_FRAME_WIDTH, Math.round(options.maxWidth));
+
+    let shots = await withTimeout(shoot(width), budgetMs, `ffmpeg 抽帧超时（${budgetMs} 毫秒）`);
+    if (framesWireChars(shots) > budgetChars) {
+      // 只降一档（与页面路径同一口径：反复降质会把画面糊成色块，少给几张由上层按 count 决定）
+      width = Math.max(MIN_FRAME_WIDTH, Math.round(width * FALLBACK_WIDTH_RATIO));
+      shots = await withTimeout(shoot(width), budgetMs, `ffmpeg 抽帧（缩宽重拍）超时（${budgetMs} 毫秒）`);
+    }
+
+    // 缩宽后仍超预算就得明说：base64 字符数就是上线字节数，踩穿 `/ws/channel` 1 MiB 单帧上限会直接断连
+    const wireChars = framesWireChars(shots) + JSON_OVERHEAD_CHARS;
+    if (wireChars > options.maxPayloadChars) {
+      throw new MediaError(
+        "too_large",
+        `${shots.length} 张截图编码后合计 ${wireChars} 字符，超过单帧回传上限 ${options.maxPayloadChars}` +
+          `（已缩到 ${width} 宽）；请减少张数（count）再试。`,
+      );
+    }
+
+    const first = shots[0];
+    const size = first ? readJpegSize(Buffer.from(first.jpegBase64, "base64")) : null;
+
+    return {
+      shots,
+      width: size?.width ?? width,
+      height: size?.height ?? 0,
+      durationMs: probeMp4DurationMs(mp4),
+    };
+  } finally {
+    await removeTempFile(file);
+  }
+}
+
+/**
+ * 用 ffmpeg 取一段音频窗口（16 kHz 单声道 PCM16 WAV）。
+ *
+ * 产出的字节与页面路径**同格式**：`patchWavSizes` 把管道写不回去的长度字段补对，
+ * 下游 ASR / 服务端 `WavSlicer` 不用为两条路径写两套解析。
+ *
+ * @throws FfmpegError 子进程失败 / 超时 / 没有音轨（ffmpeg 会说 "does not contain any stream"）
+ */
+async function extractAudioWithFfmpeg(
+  execPath: string,
+  mp4: Buffer,
+  startMs: number,
+  endMs: number,
+  timeoutMs: number,
+  tools: MediaToolOptions,
+): Promise<AudioWindow> {
+  const budgetMs = ffmpegBudgetMs(timeoutMs);
+  const from = Math.max(0, Math.round(startMs));
+  const requested = Math.max(1, Math.round(endMs) - from);
+  const file = await writeTempVideo(mp4, tools.tempDir);
+
+  try {
+    const raw = await runFfmpeg(execPath, buildAudioArgs(file, from, requested), budgetMs);
+    const wav = patchWavSizes(raw);
+    const info = readWavInfo(wav);
+
+    // 真实覆盖到哪儿：音频可能比要的窗口短（结尾静音 / 音轨早结束）。
+    // 服务端按 endMs 记 reachedMs、按 durationMs 判「还要不要下一窗」，两边都得是实话。
+    const bytesPerSecond = info ? (info.sampleRate * info.channels * Math.max(8, info.bitsPerSample)) / 8 : 0;
+    const actualMs = info && bytesPerSecond > 0 ? Math.round((info.dataLength / bytesPerSecond) * 1000) : requested;
+    const totalMs = probeMp4DurationMs(mp4);
+
+    // ffmpeg 会按解码帧边界补齐，尾部可能多出几十毫秒：已知整条时长就别让 endMs 越过它
+    // （服务端按 endMs 记 reachedMs、按 durationMs 判「还要不要下一窗」）
+    const covered = from + actualMs;
+    const endMs = totalMs > from ? Math.min(covered, totalMs) : covered;
+
+    return {
+      wavBase64: wav.toString("base64"),
+      bytes: wav.length,
+      sampleRate: info?.sampleRate ?? TARGET_SAMPLE_RATE,
+      startMs: from,
+      endMs,
+      durationMs: totalMs > 0 ? totalMs : covered,
+    };
+  } finally {
+    await removeTempFile(file);
+  }
+}
+
+/** 失败原因里带上码（ffmpeg 的码是 `spawn` / `exit` / `timeout` / `too_large`）。 */
+function describeMediaFailure(error: unknown): string {
+  if (error instanceof FfmpegError) {
+    return `${error.code}: ${error.message}`;
+  }
+
+  return describe(error);
 }

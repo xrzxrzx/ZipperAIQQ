@@ -3,6 +3,17 @@
 本项目遵循 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，
 版本号遵循 [语义化版本](https://semver.org/lang/zh-CN/)。
 
+## [0.7.1] - 2026-12-14
+
+完整的发布说明见 [`docs/发布/v0.7.1.md`](docs/发布/v0.7.1.md)。
+
+### Fixed
+- **QQ 偶发重连**：平台要求重连（`op=7`）时 `Resume` 从不回包（真机 22 次 0 成功），
+  而我们白等 10 秒再整条重连，空窗 17 秒。现在 2 秒无响应即判定"该网关不认续会话"，
+  在同一条连接上补发 Identify，并记住结论、后续不再尝试 —— 空窗降到 2~4 秒
+- **抖音视频解析**：视频详情与下载都成功，但抽帧/抽音死在浏览器解码
+  （Playwright 自带 Chromium 无 H.264/AAC：`MediaError code=4` / `EncodingError`）。
+  改用部署机上的 ffmpeg 抽帧与取音，浏览器路径仅作回退
 ## [0.7.0] - 2026-12-13
 
 完整的发布说明见 [`docs/发布/v0.7.0.md`](docs/发布/v0.7.0.md)。
