@@ -515,8 +515,16 @@ public sealed class QqBotChannel : IMessageChannel, IContactDirectory, IRecovera
 
         while (!ct.IsCancellationRequested)
         {
-            // 只有"上一次真的连上过、且手里有会话凭据"才有资格试 Resume
-            var preferResume = _everConnected && !resumeBlocked && _gateway.SessionId is not null;
+            // 只有"上一次真的连上过、手里有会话凭据、且这个网关没被证明不认 Resume"才有资格试 Resume。
+            //
+            // ⚠️ 最后那条判据来自真机代价：v0.7.0 上线后 13 小时（2026-12-14 生产日志）平台发 op=7
+            //    22 次、Resume 成功 0 次 —— 这个网关根本不回 op=6。既然头一次就已经证实它不说话，
+            //    后续重连就直接 Identify，连网关会话里那 2 秒的探测窗口都不必花。
+            //    resumeBlocked 是另一回事（"会话没接上，下次换路"），语义不同，别合并。
+            var preferResume = _everConnected
+                && !resumeBlocked
+                && !_gateway.ResumeUnsupported
+                && _gateway.SessionId is not null;
 
             try
             {
