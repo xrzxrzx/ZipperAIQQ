@@ -163,7 +163,6 @@ public sealed class SetQqBotConfigActionTests
 
         public ServerOptions Options { get; } = new()
         {
-            NapCatWebSocketUrl = string.Empty,
             LlmApiKey = "test",
             LlmBaseUrl = "https://example.invalid",
             LlmModel = "test-model",
@@ -276,7 +275,6 @@ public sealed class QqBotCredentialReadbackTests
 
     private static ServerOptions CreateBase() => new()
     {
-        NapCatWebSocketUrl = string.Empty,
         LlmApiKey = "test",
         LlmBaseUrl = "https://example.invalid",
         LlmModel = "test-model",

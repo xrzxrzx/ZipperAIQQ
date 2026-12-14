@@ -46,8 +46,6 @@ public sealed class QqDriverGraphTests
         services.AddZipperServices(
             new ServerOptions
             {
-                // legacy 字段仍必填（旧 yaml 里有），但 B6 之后不再有人消费它
-                NapCatWebSocketUrl = "ws://127.0.0.1:1",
                 LlmApiKey = "test",
                 LlmBaseUrl = "https://api.example",
                 LlmModel = "deepseek-chat",

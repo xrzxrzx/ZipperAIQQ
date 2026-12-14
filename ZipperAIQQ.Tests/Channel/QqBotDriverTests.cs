@@ -125,8 +125,6 @@ public sealed class QqBotDriverTests
 
     private static ServerOptions CreateBase() => new()
     {
-        // legacy 字段仍必填（旧 yaml 里还有），但不再参与校验
-        NapCatWebSocketUrl = string.Empty,
         LlmApiKey = "k",
         LlmBaseUrl = "https://example.invalid",
         LlmModel = "m",

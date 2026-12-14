@@ -211,7 +211,6 @@ public sealed class MailDigestProactiveTests : IAsyncLifetime
 
     private static ServerOptions Server(string driver) => new()
     {
-        NapCatWebSocketUrl = "ws://127.0.0.1:1",
         LlmApiKey = "test",
         LlmBaseUrl = "https://example.invalid",
         LlmModel = "test-model",

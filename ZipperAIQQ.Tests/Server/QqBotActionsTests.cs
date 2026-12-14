@@ -302,7 +302,6 @@ public sealed class QqBotActionsTests
             var options = new ServerOptions
             {
                 // 必填项只是为了让 ServerOptions 能构造（本类不碰它们）
-                NapCatWebSocketUrl = "ws://127.0.0.1:1",
                 LlmApiKey = "test",
                 LlmBaseUrl = "https://api.example",
                 LlmModel = "deepseek-chat",

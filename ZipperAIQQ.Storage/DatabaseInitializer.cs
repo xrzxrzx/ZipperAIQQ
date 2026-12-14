@@ -423,12 +423,6 @@ public sealed class DatabaseInitializer
         CREATE INDEX IF NOT EXISTS IX_Alerts_Kind_Platform
             ON Alerts (Kind, Platform, CreatedAtMs);
 
-        CREATE TABLE IF NOT EXISTS OwnerIdentities (
-            Id          INTEGER PRIMARY KEY,
-            DisplayName TEXT,
-            CreatedAtMs INTEGER NOT NULL
-        );
-
         CREATE TABLE IF NOT EXISTS OwnerAccounts (
             IdentityId INTEGER NOT NULL,
             Platform   TEXT    NOT NULL,

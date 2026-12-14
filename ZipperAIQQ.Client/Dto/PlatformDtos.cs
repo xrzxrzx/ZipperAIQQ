@@ -23,28 +23,11 @@ public sealed class PlatformsDto
     public DouyinPlatformDto? Douyin { get; set; }
 }
 
-/// <summary>一个平台的连通概况（<c>getPlatforms.platforms[]</c>）。</summary>
+/// <summary>平台主人概况（<c>getPlatforms.platforms[]</c>）。</summary>
 public sealed class PlatformInfoDto
 {
-    [JsonPropertyName("id")]
-    public string Id { get; set; } = string.Empty;
-
     [JsonPropertyName("label")]
     public string Label { get; set; } = string.Empty;
-
-    [JsonPropertyName("connected")]
-    public bool Connected { get; set; }
-
-    /// <summary>平台侧自己的账号 ID（如 QQ 号）；未连上时可能为空。</summary>
-    [JsonPropertyName("selfId")]
-    public string? SelfId { get; set; }
-
-    [JsonPropertyName("enabled")]
-    public bool Enabled { get; set; } = true;
-
-    /// <summary>该平台支持的能力名；旧服务端没给 → 空表。</summary>
-    [JsonPropertyName("features")]
-    public List<string> Features { get; set; } = [];
 
     /// <summary>该平台的主人账号（I-4）；未配置为空。</summary>
     [JsonPropertyName("ownerId")]
@@ -212,10 +195,6 @@ public sealed class DouyinChallengeDto
     /// <summary>滑块背景图（PNG base64）；短信挑战为 null。</summary>
     [JsonPropertyName("bgBase64")]
     public string? BgBase64 { get; set; }
-
-    /// <summary>滑块拼图块（PNG base64）；可能为 null。</summary>
-    [JsonPropertyName("pieceBase64")]
-    public string? PieceBase64 { get; set; }
 }
 
 /// <summary>抖音登录态详情（<c>getDouyinLogin</c> / <c>startDouyinLogin</c>）。</summary>
@@ -269,19 +248,6 @@ public sealed class DouyinLogoutResultDto
 /// <summary>保存抖音配置的结果（<c>saveDouyin</c>）。</summary>
 public sealed class SaveDouyinResultDto
 {
-    /// <summary>真正改了几个字段（**数字**，不是 bool）。</summary>
-    /// <remarks>
-    /// ⚠️ 这里曾经写成 <c>bool</c>，而服务端返回的是计数（<c>"saved":2</c>）→
-    /// JsonSerializer 直接抛异常，界面报「服务端返回的不是契约 JSON」，抖音配置怎么都存不上
-    /// （用户实测 2026-10-28）。以后改这个契约**两边一起改**。
-    /// </remarks>
-    [JsonPropertyName("saved")]
-    public int Saved { get; set; }
-
-    /// <summary>没有任何字段变化（此时 <see cref="Saved"/> = 0）。</summary>
-    [JsonPropertyName("skipped")]
-    public bool Skipped { get; set; }
-
     /// <summary>真正变了的字段名；没变化 → 空表。</summary>
     [JsonPropertyName("changed")]
     public List<string> Changed { get; set; } = [];

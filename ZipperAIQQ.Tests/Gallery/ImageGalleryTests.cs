@@ -257,25 +257,4 @@ public sealed class ImageGalleryTests : IDisposable
         Assert.NotNull(gallery.Resolve("猫猫头"));
     }
 
-    [Fact]
-    public void TrySaveFromFile_copies_the_file_into_the_gallery()
-    {
-        Directory.CreateDirectory(_root);
-        var source = Path.Combine(_root, "source.webp");
-        File.WriteAllBytes(source, [7, 7, 7]);
-
-        var gallery = NewGallery();
-
-        Assert.True(gallery.TrySaveFromFile(source, "fromfile"));
-
-        var item = Assert.Single(gallery.List());
-        Assert.Equal("fromfile.webp", item.Name);
-        Assert.Equal([7, 7, 7], item.Bytes);
-    }
-
-    [Fact]
-    public void TrySaveFromFile_returns_false_for_a_missing_source()
-    {
-        Assert.False(NewGallery().TrySaveFromFile(Path.Combine(_root, "nope.png"), "x"));
-    }
 }

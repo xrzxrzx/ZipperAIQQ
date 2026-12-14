@@ -29,7 +29,6 @@ public sealed class SendRateSettingsTests
 
     private static ServerOptions MinimalOptions() => new()
     {
-        NapCatWebSocketUrl = "ws://127.0.0.1:3001",
         LlmApiKey = "test-key",
         LlmBaseUrl = "https://example.invalid",
         LlmModel = "test-model",

@@ -93,8 +93,8 @@ public sealed class MemoryRetriever
         return count;
     }
 
-    /// <summary>跨会话召回的一条结果（带分数构成，便于解释「为什么把它捞出来」）。</summary>
-    public sealed record RecalledMemory(StoredMessage Message, double Score, float Similarity);
+    /// <summary>跨会话召回的一条结果（带混合分数，便于解释「为什么把它捞出来」）。</summary>
+    public sealed record RecalledMemory(StoredMessage Message, double Score);
 
     /// <summary>
     /// 跨会话向量召回 + 混合打分（R-09 评估结论：先补跨会话召回，不建图）。
@@ -165,7 +165,7 @@ public sealed class MemoryRetriever
             var recency = Math.Exp(-ageDays / 30.0);
 
             var score = 0.7 * candidate.Score + 0.2 * keyword + 0.1 * recency;
-            scored.Add(new RecalledMemory(message, score, candidate.Score));
+            scored.Add(new RecalledMemory(message, score));
         }
 
         return scored

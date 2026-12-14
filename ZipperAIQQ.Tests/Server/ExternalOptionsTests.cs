@@ -24,7 +24,6 @@ public sealed class ExternalOptionsTests : IAsyncLifetime
     private static readonly ILogger Logger = new LoggerConfiguration().CreateLogger();
     private static readonly ServerOptions Bootstrap = new()
     {
-        NapCatWebSocketUrl = "ws://127.0.0.1:3001",
         LlmApiKey = "k",
         LlmBaseUrl = "https://example.test",
         LlmModel = "m",

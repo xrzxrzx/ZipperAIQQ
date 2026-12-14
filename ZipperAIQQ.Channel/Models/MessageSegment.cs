@@ -80,16 +80,6 @@ public sealed record RecordSegment(
     string? Transcriber) : MessageSegment
 {
     /// <summary>
-    /// 平台给的**本地文件路径**（OneBot 的 <c>record.data.path</c>）。**只用于诊断，不参与转写**。
-    /// </summary>
-    /// <remarks>
-    /// 2026-11-28 用户定「语音不要走本地」：转写主线改成从 <c>record.data.url</c> 下载。
-    /// 这个字段留着是为了排障时能直接打开 NapCat 那边的原件听一听 ——
-    /// 它是 <c>#!SILK_V3</c>，不是扩展名写的 <c>.amr</c>。
-    /// </remarks>
-    public string? FilePath { get; init; }
-
-    /// <summary>
     /// 转写**尝试过但没成功**（平台无响应 / QQ 侧转不出文字）。
     /// </summary>
     /// <remarks>
@@ -117,4 +107,3 @@ public sealed record RecordSegment(
 /// 只能文字描述"蓝蓝的一坨"。这个类型就是为了补上出站通道。
 /// </remarks>
 public sealed record MfaceSegment(string? EmojiId, string? Url, string? Summary) : MessageSegment;
-

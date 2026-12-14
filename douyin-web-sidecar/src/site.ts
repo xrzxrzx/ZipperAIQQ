@@ -170,37 +170,6 @@ export async function listConversations(page: Page): Promise<ConversationRow[]> 
 }
 
 /**
- * 打开一个会话。
- *
- * 匹配顺序：① 行内 id 含目标 threadId（最可靠） → ② 昵称完全相等 → ③ 昵称包含。
- * 都对不上就抛错，**不点第一个凑数**（点错人会发错消息，这是最贵的错）。
- */
-export async function openConversation(
-  page: Page,
-  target: { threadId: string; nameHint?: string },
-): Promise<ConversationRow> {
-  const rows = await listConversations(page);
-
-  const byId = rows.find((row) => row.ids.includes(target.threadId));
-  const byName = target.nameHint
-    ? rows.find((row) => row.name === target.nameHint)
-      ?? rows.find((row) => row.name.includes(target.nameHint as string))
-    : undefined;
-
-  const hit = byId ?? byName;
-  if (!hit) {
-    throw new Error(
-      `找不到会话（threadId=${target.threadId}${target.nameHint ? `，昵称=${target.nameHint}` : ""}）：` +
-        `列表里共 ${rows.length} 行，先让对方发一条消息或刷新私信页`,
-    );
-  }
-
-  await page.mouse.click(hit.x + hit.width / 2, hit.y + hit.height / 2);
-  await page.waitForTimeout(1_500);
-  return hit;
-}
-
-/**
  * 找「登录」入口并点开（首页不自动弹登录框时用）。
  *
  * @returns 点到了返回 `true`
@@ -285,53 +254,6 @@ export async function findInput(page: Page) {
   }
 
   return locator.nth(count - 1);
-}
-
-/**
- * 发一条文本。
- *
- * ⚠️ 只用 `type` 逐字输入 + `Enter` 提交，**不用 `fill`**：
- * 网页版的输入框对 `fill` 不触发前端事件，发出去会是空的（PoC 实测）。
- */
-export async function sendText(page: Page, text: string): Promise<void> {
-  const input = await findInput(page);
-  await input.click({ timeout: SITE.actionTimeoutMs });
-  await page.keyboard.type(text, { delay: 12 });
-  await page.waitForTimeout(300);
-  await page.keyboard.press("Enter");
-  await page.waitForTimeout(800);
-}
-
-/**
- * 发一张图。
- *
- * 通道优先级：① 页面里已有的 `input[type=file]`（最稳） → ② 点「图片」按钮后再找一次。
- * 两条都不成就抛 `upload` 类错误，不假装发成功。
- */
-export async function sendImage(page: Page, filePath: string): Promise<void> {
-  let fileInput = page.locator('input[type="file"]');
-
-  if ((await fileInput.count()) === 0) {
-    // 图片按钮：文字 / aria-label / title 里带「图片」「相册」「image」的按钮
-    const button = page
-      .locator(
-        '[aria-label*="图片"], [title*="图片"], [aria-label*="相册"], button:has-text("图片")',
-      )
-      .first();
-
-    if ((await button.count()) > 0) {
-      await button.click({ timeout: SITE.actionTimeoutMs }).catch(() => undefined);
-      await page.waitForTimeout(800);
-      fileInput = page.locator('input[type="file"]');
-    }
-  }
-
-  if ((await fileInput.count()) === 0) {
-    throw new Error("找不到图片上传入口（input[type=file] 与图片按钮都没命中）");
-  }
-
-  await fileInput.first().setInputFiles(filePath);
-  await page.waitForTimeout(2_500);
 }
 
 /**
@@ -553,7 +475,7 @@ export async function pageHealth(page: Page): Promise<{
 /**
  * 会话 id → 显示名 的缓存。
  *
- * 两个用处：① 出站时用昵称帮 `openConversation` 定位（列表行不一定带 uid）
+ * 两个用处：① 出站时用昵称帮 DOM 兜底定位（列表行不一定带 uid）
  * ② 入站私信补发送者昵称（协议里 `content` 不带昵称，只有会话标题有）
  *
  * 只放内存：重启后靠下一次扫列表 / 下一条消息补回来，不需要持久化。
@@ -566,7 +488,7 @@ export class ConversationNameCache {
    *
    * 为什么不直接遍历 `names` 反查：一个会话可能有多个 id 形态（data-* + href 各一个数字串），
    * `names` 里会有同名多条 → 「唯一命中」永远不成立，DOM 兜底等于永久关闭（审查 N-3）。
-   * 这里每行只记**一个**规范 id（优先级与 `openConversation` 一致：长的那个更像真 uid）。
+   * 这里每行只记**一个**规范 id（取最长的那个：越长越像真 uid）。
    */
   private readonly idsByNames = new Map<string, string>();
 
@@ -804,74 +726,6 @@ export async function openMostRecentConversation(page: Page): Promise<string | n
   await clickConversationRow(page, first);
   await page.waitForTimeout(1_500);
   return first.name;
-}
-
-/**
- * 用页面 SDK **只做上传**，返回加密后的 oid/skey（不点发送按钮）。
- *
- * 为什么要借页面：我们自己走 `ApplyUploadInner/CommitUploadInner` 时平台不回
- * `Encryption{Uri,SecretKey}`（缺页面 SDK 的加密开关），导致发出去的图对方渲染不出来。
- * 页面 SDK 上传完会弹「发送（N）」确认框 —— 我们只取它上传得到的
- * `Encryption.Uri / Encryption.SecretKey`，**点取消**，消息仍由我们用 API 发。
- *
- * @returns 上传结果；超时/失败返回 `null`（调用方回落纯 API 或 DOM 发送）
- */
-export async function uploadImageViaPageApiAware(
-  page: Page,
-  filePath: string,
-  timeoutMs = 30_000,
-): Promise<{ oid: string; skey: string; md5: string; size: number; width: number; height: number } | null> {
-  const inputs = page.locator("input[type=file]");
-  const count = await inputs.count();
-  if (count === 0) {
-    return null;
-  }
-
-  let uploaded: { oid: string; skey: string; md5: string; size: number; width: number; height: number } | null = null;
-  const onResponse = async (response: import("playwright").Response): Promise<void> => {
-    if (!/CommitUploadInner/.test(response.url())) {
-      return;
-    }
-
-    try {
-      const json = (await response.json()) as {
-        Result?: { Results?: { Uri?: string; Encryption?: { Uri?: string; SecretKey?: string; encryption_md5?: string; encryption_size?: number } }[] };
-      };
-      const item = json.Result?.Results?.[0];
-      const encryption = item?.Encryption;
-      if (encryption?.Uri && encryption.SecretKey) {
-        uploaded = {
-          oid: encryption.Uri,
-          skey: encryption.SecretKey,
-          md5: encryption.encryption_md5 ?? "",
-          size: encryption.encryption_size ?? 0,
-          // 宽高在发消息的 content 里要用：这里从确认框里的缩略图量不出来，
-          // 交给调用方用本地文件补齐（见 outbound），先占位 0。
-          width: 0,
-          height: 0,
-        };
-      }
-    } catch {
-      // 不是 JSON / 结构不对：忽略，让超时兜底
-    }
-  };
-
-  page.on("response", onResponse);
-  try {
-    await inputs.nth(count - 1).setInputFiles(filePath);
-
-    const deadline = Date.now() + timeoutMs;
-    while (Date.now() < deadline && !uploaded) {
-      await page.waitForTimeout(500);
-    }
-
-    // 关掉确认框：这条消息由 API 发，页面不要再发一遍
-    await page.getByText(/^取消$/).first().click({ timeout: 3_000 }).catch(() => undefined);
-
-    return uploaded;
-  } finally {
-    page.off("response", onResponse);
-  }
 }
 
 // ═══════════════════════ 评论区（B5） ═══════════════════════
@@ -1206,4 +1060,3 @@ export async function restoreChatPage(page: Page): Promise<string | null> {
   await openChatPage(page);
   return openMostRecentConversation(page);
 }
-
