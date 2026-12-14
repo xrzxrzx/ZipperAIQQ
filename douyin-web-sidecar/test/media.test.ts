@@ -10,6 +10,8 @@ import assert from "node:assert/strict";
 // 走 `dist/`：`src/media.ts` 有相对导入，Node 的类型剥离解析不了 `./protocol.js` 这种写法；
 // 而 `dist/` 是 `npm test` 先编译出来的产物（与 `send-api.test.ts` 同一条路）。
 import {
+  captureFrames,
+  extractAudioWindow,
   framesWireChars,
   looksLikeMp4,
   MediaError,
@@ -163,4 +165,104 @@ test("VideoMediaCache：LRU 只留 N 条，过期就取不到", () => {
   cache.set("d", Buffer.from("dd"));
   cache.clear();
   assert.equal(cache.get("d"), null);
+});
+
+// ═══════════════════════════ ffmpeg 缺失时的回退（v0.7.1） ═══════════════════════════
+
+/**
+ * 假 page：只记「`evaluate` 被调用了几次」，并回一份页面路径的产出。
+ *
+ * **不 spawn 任何进程**：`ffmpegPath` 指向一个不存在的路径，`resolveFfmpegPath` 会返回 `null`，
+ * 于是必然走回退分支 —— 这样跑在 Linux CI 上也是确定的（不依赖机器有没有装 ffmpeg）。
+ */
+function fakePage(result: unknown): { page: Parameters<typeof captureFrames>[0]; calls: () => number } {
+  let calls = 0;
+  const page = {
+    evaluate: async () => {
+      calls += 1;
+      return result;
+    },
+  } as unknown as Parameters<typeof captureFrames>[0];
+
+  return { page, calls: () => calls };
+}
+
+function collectLogs(): { lines: string[]; log: { info: (m: string) => void; warn: (m: string) => void } } {
+  const lines: string[] = [];
+  return {
+    lines,
+    log: {
+      info: (message: string) => lines.push(`INFO ${message}`),
+      warn: (message: string) => lines.push(`WARN ${message}`),
+    },
+  };
+}
+
+test("captureFrames：没有 ffmpeg 就落回页面解码，并留一行 WARN（降级必须留痕）", async () => {
+  const { lines, log } = collectLogs();
+  const { page, calls } = fakePage({
+    shots: [{ atMs: 0, jpegBase64: "AAAA", bytes: 3 }],
+    width: 320,
+    height: 568,
+    durationMs: 1_000,
+    quality: 0.8,
+    wireChars: 4,
+  });
+
+  const capture = await captureFrames(page, Buffer.from("mp4"), [0], {
+    maxWidth: 320,
+    maxPayloadChars: 900 * 1024,
+    timeoutMs: 5_000,
+    itemId: "7628000000000000001",
+    ffmpegPath: "no-such-ffmpeg-binary",
+    log,
+  });
+
+  assert.equal(capture.shots.length, 1);
+  assert.equal(calls(), 1, "回退时页面路径必须被真的调用一次");
+  assert.ok(
+    lines.some((line) => line.startsWith("WARN") && line.includes("没找到 ffmpeg")),
+    "缺失 ffmpeg 要打 WARN，不许静默降级",
+  );
+  assert.ok(
+    lines.some(
+      (line) => line.startsWith("INFO") && line.includes("页面解码回退") && line.includes("7628000000000000001"),
+    ),
+    "成功那行 INFO 要带 itemId",
+  );
+});
+
+test("extractAudioWindow：没有 ffmpeg 就落回页面解码（先走页面缓存，不重传视频本体）", async () => {
+  const { lines, log } = collectLogs();
+  const { page, calls } = fakePage({
+    needData: false,
+    wavBase64: "AAAA",
+    bytes: 4,
+    sampleRate: 16_000,
+    startMs: 0,
+    endMs: 1_000,
+    durationMs: 2_000,
+  });
+
+  const window = await extractAudioWindow(page, "7628000000000000001", Buffer.from("mp4"), 0, 1_000, 5_000, {
+    ffmpegPath: "no-such-ffmpeg-binary",
+    log,
+  });
+
+  assert.equal(window.sampleRate, 16_000);
+  assert.equal(window.endMs, 1_000);
+  assert.equal(calls(), 1);
+  assert.ok(
+    lines.some((line) => line.startsWith("WARN") && line.includes("没找到 ffmpeg") && line.includes("EncodingError")),
+  );
+  assert.ok(lines.some((line) => line.startsWith("INFO") && line.includes("页面解码回退")));
+});
+
+test("extractAudioWindow：窗口区间不合法先抛 args（两条路都不该被碰）", async () => {
+  const { page, calls } = fakePage({ needData: false });
+  await assert.rejects(
+    () => extractAudioWindow(page, "1", null, 5_000, 5_000, 1_000, { ffmpegPath: null }),
+    (error: unknown) => error instanceof MediaError && error.code === "args",
+  );
+  assert.equal(calls(), 0);
 });
