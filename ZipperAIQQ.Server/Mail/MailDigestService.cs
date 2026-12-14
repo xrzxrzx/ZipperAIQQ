@@ -48,15 +48,6 @@ public class MailDigestService
     /// </remarks>
     public const string ForwardPlatformKey = "mail.forwardPlatform";
 
-    /// <summary>
-    /// qq 主人的**旧键**（S3-C 之前的口径）。
-    /// </summary>
-    /// <remarks>
-    /// 保留是为了兼容既有调用与测试：读主人时 <see cref="ZipperAIQQ.Server.Access.AccessSettings"/>
-    /// 会先读新键 <c>access.qq.owner</c>，空了再回退到这个旧键。
-    /// </remarks>
-    public const string OwnerKey = ZipperAIQQ.Server.Access.AccessKeys.LegacyOwnerKey;
-
     /// <summary>单批上限的兜底（调用方传再大也不至于一次刷几千行到 QQ）。</summary>
     private const int MaxBatchSize = 200;
 

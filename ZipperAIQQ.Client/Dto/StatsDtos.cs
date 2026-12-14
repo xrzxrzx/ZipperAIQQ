@@ -6,9 +6,6 @@ namespace ZipperAIQQ.Client.Dto;
 /// <summary>统计数据（<c>getStats</c>）：24 小时窗口 + 全量。</summary>
 public sealed class StatsDto
 {
-    [JsonPropertyName("windowHours")]
-    public int WindowHours { get; set; }
-
     /// <summary>本次统计的会话口径；<c>null</c> = 全部会话。</summary>
     [JsonPropertyName("sessionId")]
     public string? SessionId { get; set; }
@@ -29,16 +26,6 @@ public sealed class SessionStatsDto
 {
     [JsonPropertyName("sessionId")]
     public string SessionId { get; set; } = string.Empty;
-
-    [JsonPropertyName("calls")]
-    public long Calls { get; set; }
-
-    [JsonPropertyName("lastAt")]
-    public long LastAt { get; set; }
-
-    /// <summary>下拉显示用（B3 起会换成昵称）。</summary>
-    [JsonIgnore]
-    public string Display => SessionId;
 }
 
 public sealed class StatsWindowDto
@@ -54,9 +41,6 @@ public sealed class StatsWindowDto
 
     [JsonPropertyName("summary")]
     public SummaryStatsDto Summary { get; set; } = new();
-
-    [JsonPropertyName("tools")]
-    public ToolStatsDto Tools { get; set; } = new();
 
     [JsonPropertyName("kinds")]
     public List<KindStatsDto> Kinds { get; set; } = [];
@@ -80,15 +64,6 @@ public sealed class LlmStatsDto
     /// <summary>缓存命中率（0~1）。</summary>
     [JsonPropertyName("cacheHitRate")]
     public double CacheHitRate { get; set; }
-
-    [JsonPropertyName("avgMs")]
-    public double AvgMs { get; set; }
-
-    [JsonPropertyName("maxMs")]
-    public double MaxMs { get; set; }
-
-    [JsonPropertyName("retries")]
-    public long Retries { get; set; }
 }
 
 public sealed class RetrievalStatsDto
@@ -98,9 +73,6 @@ public sealed class RetrievalStatsDto
 
     [JsonPropertyName("hitCount")]
     public long HitCount { get; set; }
-
-    [JsonPropertyName("hitMessages")]
-    public long HitMessages { get; set; }
 
     [JsonPropertyName("hitRate")]
     public double HitRate { get; set; }
@@ -139,15 +111,6 @@ public sealed class SummaryStatsDto
     public long Count { get; set; }
 }
 
-public sealed class ToolStatsDto
-{
-    [JsonPropertyName("sendMessage")]
-    public long SendMessage { get; set; }
-
-    [JsonPropertyName("embeddingBackfill")]
-    public long EmbeddingBackfill { get; set; }
-}
-
 public sealed class KindStatsDto
 {
     [JsonPropertyName("kind")]
@@ -167,20 +130,11 @@ public sealed class KindStatsDto
     [JsonPropertyName("p95Ms")]
     public double P95Ms { get; set; }
 
-    [JsonPropertyName("minMs")]
-    public double MinMs { get; set; }
-
-    [JsonPropertyName("maxMs")]
-    public double MaxMs { get; set; }
-
     [JsonPropertyName("inputTokens")]
     public long InputTokens { get; set; }
 
     [JsonPropertyName("outputTokens")]
     public long OutputTokens { get; set; }
-
-    [JsonPropertyName("cachedInputTokens")]
-    public long CachedInputTokens { get; set; }
 
     /// <summary>
     /// 中文名（#6）：优先用服务端 <c>kindLabel</c>；**旧服务端没给时用客户端内置表兜底**，
@@ -201,7 +155,6 @@ public sealed class KindStatsDto
         ["agent.shortcircuit"] = "闸门短路（通道熔断）",
         ["retrieval"] = "记忆检索",
         ["retrieval.hit"] = "检索命中",
-        ["jev.judge"] = "JEV 判断",
         ["jev.degrade"] = "JEV 降级",
         ["summary"] = "上下文压缩",
         ["tool.send_message"] = "发送消息",

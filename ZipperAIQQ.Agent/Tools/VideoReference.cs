@@ -19,9 +19,6 @@ namespace ZipperAIQQ.Agent.Tools;
 /// </remarks>
 public static partial class VideoReference
 {
-    /// <summary>显式写法（`id=` / `/video/`）里的数字下限：放宽到 8 只为兼容老作品。</summary>
-    private const int MinDigits = 8;
-
     /// <summary>裸数字兜底的下限：抖音作品 id 是 19 位，8 位会把手机号/日期认成 id。</summary>
     private const int MinBareDigits = 15;
 

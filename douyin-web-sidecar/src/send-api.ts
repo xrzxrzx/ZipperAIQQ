@@ -101,11 +101,9 @@ interface SessionTemplate {
   osVersion?: string;
   versionCode?: string;
   authType?: number;
-  configId?: number;
   headers: Record<string, string>;
   /** 是否来自**发送家族**的请求体（`cmd=100`）——它的 headers 带全，最可信 */
   fromSend: boolean;
-  capturedAt: number;
 }
 
 /**
@@ -118,7 +116,6 @@ export function buildSendPayload(
   template: {
     sdkVersion?: string;
     refer?: number;
-    inboxType?: number;
     buildNumber?: string;
     channel?: string;
     deviceId?: string;
@@ -398,7 +395,6 @@ export class DouyinSendApi {
       versionCode: "360000",
       authType: 1,
       fromSend: false,
-      capturedAt: Date.now(),
       headers: {
         app_name: "douyin_pc",
         browser_language: pageValues.browserLanguage ?? "zh-CN",
@@ -491,10 +487,8 @@ export class DouyinSendApi {
         osVersion: decoded.osVersion as string | undefined,
         versionCode: decoded.versionCode as string | undefined,
         authType: decoded.authType === undefined ? undefined : Number(decoded.authType),
-        configId: decoded.configId === undefined ? undefined : Number(decoded.configId),
         headers,
         fromSend,
-        capturedAt: Date.now(),
       };
 
       this.log.info(

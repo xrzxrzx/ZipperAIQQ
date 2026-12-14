@@ -107,9 +107,6 @@ public sealed record QqBotOptions
     /// <summary>建立 WS 连接并完成握手（Hello + Identify）的超时。</summary>
     public int ConnectTimeoutSeconds { get; init; } = 15;
 
-    /// <summary>单次 HTTP API 调用的超时。</summary>
-    public int ApiTimeoutSeconds { get; init; } = 30;
-
     /// <summary>
     /// 提前多少秒刷新 access_token。
     /// </summary>

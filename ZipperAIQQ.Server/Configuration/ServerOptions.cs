@@ -20,37 +20,7 @@ public sealed record ServerOptions
 {
     // ── 通道 ──
 
-    /// <summary>
-    /// NapCat（OneBot 11）正向 WS 地址 —— **legacy，已无消费者**（B6 下线 NapCat）。
-    /// </summary>
-    /// <remarks>
-    /// 字段保留的唯一理由：旧 <c>server.yaml</c> 里还有 <c>napcat.wsUrl</c>，删了字段会让整份配置
-    /// 解析报错。<c>ServerConfigLoader</c> 照旧读入，只是**再没有人消费它**，也不再是必需项。
-    /// 想复活 NapCat 见 <c>docs/99-归档/NapCat-OneBot通道归档.md</c> §四。
-    /// </remarks>
-    public required string NapCatWebSocketUrl { get; init; }
-
-    /// <summary>NapCat 的 access token —— **legacy，已无消费者**（同 <see cref="NapCatWebSocketUrl"/>）。</summary>
-    public string? NapCatAccessToken { get; init; }
-
     public IReadOnlyList<string> Whitelist { get; init; } = [];
-
-    /// <summary>
-    /// 语音转写开关（默认开）。**NapCat 下线后没有生产实现**：官方平台不提供语音转文字，
-    /// 这条链（<c>fetch_ptt_text</c> 优先 + 外部 ASR 回退）随归档一并停用。
-    /// 开关与超时字段保留，供归档代码取回时直接复用。
-    /// </summary>
-    public bool SttEnabled { get; init; } = true;
-
-    /// <summary>
-    /// 单条语音转写的墙上时间上限（毫秒，默认 8 秒）。**与 <c>ApiTimeoutSeconds</c> 分开**。
-    /// </summary>
-    /// <remarks>
-    /// B00001：NapCat 那条链路一步卡住就是 10 秒 ×3，复用 30 秒的全局超时会让
-    /// 「一条语音把事件接收卡 30~60 秒」。成功路径是秒级的，失败路径不该让消息队列陪等。
-    /// 需要更宽松就在这里调大（代价是消息延迟变大）。
-    /// </remarks>
-    public int SttTimeoutMs { get; init; } = 8_000;
 
     // ── 模型 ──
     public required string LlmApiKey { get; init; }
@@ -350,8 +320,6 @@ public sealed record ServerOptions
 
         return new ServerOptions
         {
-            NapCatWebSocketUrl = Optional("ZIPPER_NAPCAT_WS") ?? string.Empty,
-            NapCatAccessToken = Optional("ZIPPER_NAPCAT_TOKEN"),
             SearchEnabled = BoolOrDefault("ZIPPER_SEARCH_ENABLED", true),
             SearchBaseUrl = Optional("ZIPPER_SEARCH_BASEURL"),
             ExternalAllowSend = BoolOrDefault("ZIPPER_EXTERNAL_ALLOWSEND", false),
@@ -361,9 +329,6 @@ public sealed record ServerOptions
             ExternalForwardToken = Optional("ZIPPER_EXTERNAL_FORWARDTOKEN"),
             Whitelist = (Optional("ZIPPER_WHITELIST") ?? string.Empty)
                 .Split(',', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries),
-            SttEnabled = Optional("ZIPPER_STT_ENABLED") is not "0",
-            SttTimeoutMs = IntOrDefault("ZIPPER_STT_TIMEOUT_MS", 8_000),
-
             LlmApiKey = Optional("ZIPPER_LLM_APIKEY") ?? string.Empty,
             LlmBaseUrl = Optional("ZIPPER_LLM_BASEURL") ?? string.Empty,
             LlmModel = Optional("ZIPPER_LLM_MODEL") ?? string.Empty,

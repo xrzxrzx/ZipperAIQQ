@@ -31,7 +31,6 @@ public sealed class ExternalWsHubTests
             new FakeChannel(),
             new ZipperAIQQ.Server.Configuration.ServerOptions
             {
-                NapCatWebSocketUrl = "ws://test",
                 LlmApiKey = "test",
                 LlmBaseUrl = "https://test",
                 LlmModel = "test",

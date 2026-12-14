@@ -29,9 +29,6 @@ public sealed class LogLineDto
 
     [JsonIgnore]
     public bool IsInfo => !IsError && !IsWarning;
-
-    [JsonIgnore]
-    public string Display => $"[{TimeText} {Level}] {Message}";
 }
 
 /// <summary>网页搜索配置（与模型端点独立）。</summary>

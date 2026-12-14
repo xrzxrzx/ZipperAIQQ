@@ -119,9 +119,7 @@ public sealed class ServerOptionsTests
     {
         var options = new ServerOptions
         {
-            NapCatWebSocketUrl = "ws://127.0.0.1:3001",
-            // B6：official 是默认（也是唯一）驱动 ⇒ qqbot 凭据成了必需项；
-            // NapCat 的 wsUrl 反而不再参与校验（字段只为旧 yaml 保留）。
+            // B6：official 是默认（也是唯一）驱动 ⇒ qqbot 凭据成了必需项。
             QqBot = new ZipperAIQQ.Channel.QqBot.QqBotOptions { AppId = "app", AppSecret = "secret" },
             LlmApiKey = "k",
             LlmBaseUrl = "https://example.test",
@@ -136,7 +134,6 @@ public sealed class ServerOptionsTests
     {
         var options = new ServerOptions
         {
-            NapCatWebSocketUrl = string.Empty,
             LlmApiKey = string.Empty,
             LlmBaseUrl = string.Empty,
             LlmModel = string.Empty,
@@ -144,7 +141,7 @@ public sealed class ServerOptionsTests
 
         var ex = Assert.Throws<InvalidOperationException>(() => options.ValidateRequired());
 
-        // NapCat 的 wsUrl 不再是必需项（B6），报的是官方通道的凭据
+        // 已下线的 NapCat 配置项不再出现在缺失项里，报的是官方通道的凭据
         Assert.DoesNotContain("ZIPPER_NAPCAT_WS", ex.Message);
         Assert.Contains("ZIPPER_QQBOT_APPID", ex.Message);
         Assert.Contains("ZIPPER_LLM_APIKEY", ex.Message);
@@ -175,7 +172,7 @@ public sealed class ServerOptionsTests
             using var secret = QqBotTestEnv.WithAppSecret();
             var options = ServerConfigLoader.Load(path);
 
-            Assert.Equal("ws://127.0.0.1:3999", options.NapCatWebSocketUrl);
+            // legacy 的 napcat.wsUrl 不再读取，旧 YAML 残留键不影响加载
             Assert.Equal("yaml-key", options.LlmApiKey);
             Assert.Equal("https://yaml.test", options.LlmBaseUrl);
             Assert.Equal("yaml-model", options.LlmModel);

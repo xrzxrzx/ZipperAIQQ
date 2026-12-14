@@ -70,7 +70,6 @@ export class InboundListener {
   private readonly onSelfLearned?: (selfUid: string) => void;
   private readonly protoPath: string;
 
-  private protoRoot: protobuf.Root | null = null;
   private frameType: protobuf.Type | null = null;
   private responseType: protobuf.Type | null = null;
 
@@ -131,7 +130,6 @@ export class InboundListener {
     }
 
     const root = await protobuf.load(this.protoPath);
-    this.protoRoot = root;
     this.frameType = root.lookupType("im_proto.Frame");
     this.responseType = root.lookupType("im_proto.Response");
     this.log.info(`入站协议已加载：${this.protoPath}`);

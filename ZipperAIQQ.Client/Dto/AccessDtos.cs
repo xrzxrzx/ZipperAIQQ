@@ -19,9 +19,6 @@ public sealed class PlatformQueryDto
 /// </remarks>
 public sealed class OwnerDto
 {
-    [JsonPropertyName("platform")]
-    public string Platform { get; set; } = string.Empty;
-
     [JsonPropertyName("ownerId")]
     public string? OwnerId { get; set; }
 
@@ -66,12 +63,6 @@ public sealed class AccessDto
     [JsonPropertyName("admins")]
     public List<string> Admins { get; set; } = [];
 
-    [JsonPropertyName("filterMode")]
-    public string FilterMode { get; set; } = "Blacklist";
-
-    [JsonPropertyName("filterEntries")]
-    public List<string> FilterEntries { get; set; } = [];
-
     /// <summary>黑白双名单（#20）。</summary>
     [JsonPropertyName("whitelist")]
     public List<string> Whitelist { get; set; } = [];
@@ -94,9 +85,6 @@ public sealed class AccessDto
     [JsonPropertyName("groupCandidates")]
     public List<GroupCandidateDto> GroupCandidates { get; set; } = [];
 
-    [JsonPropertyName("filterCount")]
-    public int FilterCount { get; set; }
-
     [JsonPropertyName("candidates")]
     public List<AccessCandidateDto> Candidates { get; set; } = [];
 }
@@ -117,9 +105,6 @@ public sealed class AccessCandidateDto
 /// <summary>群候选（名单条目用）。</summary>
 public sealed class GroupCandidateDto
 {
-    [JsonPropertyName("groupId")]
-    public string GroupId { get; set; } = string.Empty;
-
     [JsonPropertyName("name")]
     public string Name { get; set; } = string.Empty;
 

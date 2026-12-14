@@ -58,9 +58,6 @@ public sealed record DouyinCommentOptions
     /// </remarks>
     public bool WriteEnabled { get; init; }
 
-    /// <summary>普通评论（对视频发顶层评论）的日配额（默认 20）。</summary>
-    public int CommentPerDay { get; init; } = 20;
-
     /// <summary>@ 回复的日配额（默认 10）。</summary>
     /// <remarks>回复比顶层评论更容易被判定为「机器人」，配额砍半（方案 G3）。</remarks>
     public int ReplyPerDay { get; init; } = 10;

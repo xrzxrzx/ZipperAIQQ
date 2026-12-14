@@ -7,8 +7,6 @@ internal class EventChannel<T> : EventChannelBase where T : class
     ILogger _logger;
     Subscription<T>[] _subscriptions;
 
-    public override int TotalSubscribers => _subscriptions.Length;
-
     public EventChannel(ILogger logger)
     {
         _logger = logger;
@@ -30,24 +28,10 @@ internal class EventChannel<T> : EventChannelBase where T : class
         return subscription;
     }
 
-    public int Remove(Action<T> handler)
-    {
-        int length = _subscriptions.Length;
-        _subscriptions = Array.FindAll(_subscriptions, s => s.Handler != handler);
-        return length - _subscriptions.Length;
-    }
-
     public int Remove(Subscription<T> subscription)
     {
         int length = _subscriptions.Length;
         _subscriptions = Array.FindAll(_subscriptions, s => s != subscription);
-        return length - _subscriptions.Length;
-    }
-
-    public override int Remove(object subscriber)
-    {
-        int length = _subscriptions.Length;
-        _subscriptions = Array.FindAll(_subscriptions, s => s.Subscriber != subscriber);
         return length - _subscriptions.Length;
     }
 

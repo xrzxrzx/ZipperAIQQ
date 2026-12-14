@@ -4,7 +4,6 @@ using ZipperAIQQ.Channel;
 using ZipperAIQQ.Channel.Failures;
 using ZipperAIQQ.Channel.Models;
 using ZipperAIQQ.Storage.Config;
-using ZipperAIQQ.Storage.Messages;
 
 namespace ZipperAIQQ.Agent.Tools;
 
@@ -33,14 +32,12 @@ public static class SendToOtherSessionTool
 
     public static IEnumerable<AITool> Create(
         IMessageChannel channel,
-        IMessageStore store,   // 保留：将来若要做更细的目标校验会用到
         ToolCallContext context,
         IPermissionGate gate,
         IConfigStore configs,
         int maxResults)
     {
         ArgumentNullException.ThrowIfNull(channel);
-        ArgumentNullException.ThrowIfNull(store);
         ArgumentNullException.ThrowIfNull(gate);
 
         if (!gate.IsAllowed(ToolCapability.SendToOtherSession, context.Role))

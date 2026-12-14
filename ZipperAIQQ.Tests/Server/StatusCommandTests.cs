@@ -127,7 +127,6 @@ public sealed class StatusCommandTests
 
     private static ServerOptions Options => new()
     {
-        NapCatWebSocketUrl = "ws://127.0.0.1:1",
         LlmApiKey = "test",
         LlmBaseUrl = "https://api.example",
         LlmModel = "deepseek-chat",

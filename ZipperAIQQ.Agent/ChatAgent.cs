@@ -915,7 +915,7 @@ public sealed class ChatAgent : IChatAgent
 
         // 主动给别人发消息（管理员）：让 AI 能跨会话传话，而不只是被动回当前会话
         tools.AddRange(SendToOtherSessionTool.Create(
-            _channel, _store, context, _permissionGate, _configs, maxResults: 10));
+            _channel, context, _permissionGate, _configs, maxResults: 10));
 
         // 平台信息查询 / 写资料（<c>query_napcat_api</c> / <c>poke_someone</c> / <c>set_my_signature</c>）
         // 已随 NapCat 归档下线（B6）：官方平台没有"任意 action 调用""戳一戳""改签名"这三样能力
@@ -987,8 +987,8 @@ public sealed class ChatAgent : IChatAgent
             // 平台 + 能力**两道**判据（独立审查 P1-7 / A-8）：
             // 平台位回答"这类工具属不属于这个平台"；能力位回答"这条通道真的做不做得到"。
             // ⚠️ 必须用 CapabilitiesFor(platform) 而不是 Capabilities —— 后者是复合通道的
-            //    **并集**：复合通道里若有一条带 Face 的通道，并集就会带上 Face，
-            //    没有表情表的会话里照样漏出表情工具，模型调了才发现发不出去（A-8 等于没做）。
+            //    **并集**：复合通道里若有一条支持某能力的通道，并集就会带上该能力，
+            //    不支持该能力的会话里照样漏出对应工具，模型调了才发现用不了（A-8 等于没做）。
             if (!ToolCatalog.IsAvailableOn(
                     tool.Name,
                     request.Chat.Platform,

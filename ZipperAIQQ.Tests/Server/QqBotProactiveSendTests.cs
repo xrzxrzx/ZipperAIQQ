@@ -386,7 +386,6 @@ public sealed class QqBotProactiveSendTests
         var settings = new FakeSettings();
         var server = new ServerOptions
         {
-            NapCatWebSocketUrl = "ws://127.0.0.1:1",
             LlmApiKey = "test",
             LlmBaseUrl = "https://example.invalid",
             LlmModel = "test-model",

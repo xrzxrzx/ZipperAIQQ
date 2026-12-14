@@ -55,8 +55,6 @@ const FALLBACK_JPEG_QUALITY = 0.6;
 /** 回包 JSON 里除 base64 之外的开销（requestId / atMs / 字段名 / 括号）预留字符数。 */
 const JSON_OVERHEAD_CHARS = 512;
 
-/** 解码/找帧/画图的单步超时（毫秒）。 */
-const PAGE_ACTION_TIMEOUT_MS = 30_000;
 const FFMPEG_TIMEOUT_SHARE = 0.6;
 
 /** 降宽重拍的下限：再窄模型就认不出画面了（与页面路径「只降一档」同一判断）。 */

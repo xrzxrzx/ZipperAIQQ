@@ -189,7 +189,6 @@ public sealed class KeyConvergenceTests : IAsyncLifetime
         _keys,
         new ServerOptions
         {
-            NapCatWebSocketUrl = "ws://127.0.0.1:1",
             LlmApiKey = "unused",
             LlmBaseUrl = "https://api.deepseek.com",
             LlmModel = "deepseek-flash",

@@ -15,9 +15,9 @@ namespace ZipperAIQQ.Server.Api.Handlers;
 /// </para>
 /// <para>
 /// **S3-D（决策六）起通知开关按平台**：键形如 <c>notice.reply:{platform}:{type}</c>
-/// （见 <see cref="NoticeKey"/>）。读**现役平台键优先**，读不到时**仅 QQ** 依次回退
-/// 「上一代平台键 <c>notice.reply:qq:{type}</c>」（见 <see cref="PreviousChannelNoticeKey"/>）→
-/// 「单平台时代裸键 <c>notice.reply:{type}</c>」（见 <see cref="LegacyNoticeKey"/>）——
+/// （见 <see cref="Notices.NoticeSettings.Key"/>）。读**现役平台键优先**，读不到时**仅 QQ** 依次回退
+/// 「上一代平台键 <c>notice.reply:qq:{type}</c>」（见 <see cref="Notices.NoticeSettings.PreviousChannelKey"/>）→
+/// 「单平台时代裸键 <c>notice.reply:{type}</c>」（见 <see cref="Notices.NoticeSettings.LegacyKey"/>）——
 /// 老配置不用迁移，也不会丢开关。
 /// </para>
 /// <para>
@@ -175,17 +175,6 @@ public sealed class GetBehaviorAction : IApiAction
     /// <summary>是不是已知平台（入参先用 <see cref="NormalizePlatform"/> 规范化过）。</summary>
     public static bool IsKnownPlatform(string platform) =>
         KnownPlatforms.Contains(platform, StringComparer.Ordinal);
-
-    /// <summary>某平台某通知类型的开关键：<c>notice.reply:{platform}:{type}</c>。</summary>
-    public static string NoticeKey(string platform, NoticeType type) =>
-        Notices.NoticeSettings.Key(platform, type);
-
-    /// <summary>上一代 QQ 平台键：<c>notice.reply:qq:{type}</c>（只读回退）。</summary>
-    public static string PreviousChannelNoticeKey(NoticeType type) =>
-        Notices.NoticeSettings.PreviousChannelKey(type);
-
-    /// <summary>单平台时代的裸键：<c>notice.reply:{type}</c>（只读回退）。</summary>
-    public static string LegacyNoticeKey(NoticeType type) => Notices.NoticeSettings.LegacyKey(type);
 
     /// <summary>这个平台是否有"上一代键"可回退（只有 <see cref="NoticeCatalog.QqPlatform"/> 有）。</summary>
     public static bool HasLegacyKeys(string platform) =>

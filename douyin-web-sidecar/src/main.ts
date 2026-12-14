@@ -90,7 +90,6 @@ interface SidecarConfig {
   heartbeatIntervalMs: number;
   deadAfterMs: number;
   logLevel: "debug" | "info" | "warn" | "error";
-  configPath: string;
   /** ffmpeg 可执行文件（`null` = 自动探测：`<sidecar>/../tools/ffmpeg` → PATH）。 */
   ffmpegPath: string | null;
 }
@@ -190,7 +189,6 @@ async function loadConfig(log: Logger): Promise<SidecarConfig> {
     heartbeatIntervalMs: positiveInt(fileConfig.heartbeatIntervalMs, DEFAULT_HEARTBEAT_MS),
     deadAfterMs: positiveInt(fileConfig.deadAfterMs, DEFAULT_DEAD_AFTER_MS),
     logLevel: parseLevel(process.env.ZIPPER_DOUYIN_WEB_LOG_LEVEL ?? fileConfig.logLevel),
-    configPath,
     // 留空 = 自动探测（部署目录的 tools/ffmpeg，其次 PATH）。抽帧/抽音都靠它，
     // 配错了不会静默：启动日志会明说"没找到 ffmpeg，只能走页面解码"。
     ffmpegPath: str(process.env.ZIPPER_DOUYIN_WEB_FFMPEG) ?? str(fileConfig.ffmpegPath) ?? null,

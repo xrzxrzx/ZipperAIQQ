@@ -62,7 +62,6 @@ public sealed class PersonaActionsTests : IAsyncLifetime
             PersonaPath = _personaPath,
 
             // 本组只用到 PersonaPath；其余 required 项给占位值（不去连任何东西）
-            NapCatWebSocketUrl = "ws://127.0.0.1:3001",
             LlmApiKey = "test",
             LlmBaseUrl = "https://example.invalid",
             LlmModel = "test",

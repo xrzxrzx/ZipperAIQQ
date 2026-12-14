@@ -269,9 +269,6 @@ public sealed class DouyinChannel
     /// <summary>最近一次被拒连接的说明（驱动不匹配时非空）。</summary>
     public string? DriverRejectNote => _driverRejectNote;
 
-    /// <summary>连接对端（`ip:port` / `unknown`）。</summary>
-    public string? TransportPeer => _transportPeer;
-
     /// <summary>当前等待用户回填的登录挑战（短信 / 滑块）；没有则 `null`。</summary>
     public DouyinLoginChallenge? Challenge => _challenge;
 

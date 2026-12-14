@@ -45,51 +45,6 @@ public class EventBus : IEventBus
         return channel.Add(subscriber, handler);
     }
 
-    public bool Unsubscribe<T>(Action<T> handler) where T : class
-    {
-        if (_disposed)
-            return false;
-
-        if (handler == null)
-        {
-            _logger.Error(new ArgumentNullException(nameof(handler)), "退订 handler 为空");
-            return false;
-        }
-
-        if(_eventChannels.TryGetValue(typeof(T), out var channel))
-        {
-            int removeCount = (channel as EventChannel<T>)?.Remove(handler) ?? 0;//别问这里加这么多问号合不合理，本身这里就不该出现null
-            if(removeCount <= 0)
-            {
-                _logger.Warning("退订失败，没有订阅 {TypeName} 类型事件", typeof(T).Name);
-                return false;
-            }
-            return true;
-        }
-        else
-        {
-            _logger.Warning("没有订阅这种事件类型 {TypeName}", typeof(T).Name);
-            return false;
-        }
-    }
-
-    public void UnsubscribeAll(object subscriber)
-    {
-        if (_disposed)
-            return;
-
-        if (subscriber == null)
-        {
-            _logger.Warning("尝试退订所有匿名订阅");
-            return;
-        }
-
-        foreach (var channel in _eventChannels.Values)
-        {
-            channel.Remove(subscriber);
-        }
-    }
-
     public void Publish<T>(in T @event) where T : class
     {
         if (_disposed)
@@ -99,11 +54,6 @@ public class EventBus : IEventBus
         {
             (channel as EventChannel<T>)?.Publish(@event);
         }
-    }
-
-    public EventsState GetState()
-    {
-        return new EventsState(_eventChannels);
     }
 
     public void Dispose()
