@@ -11,7 +11,7 @@ using ZipperAIQQ.Transport.Client;
 
 namespace ZipperAIQQ.Channel.QqBot;
 
-public sealed partial class QqBotChannel : IMessageChannel, IContactDirectory, IRecoverableChannel, IAsyncDisposable
+public sealed partial class QqBotChannel : IMessageChannel, IContactDirectory, IRecoverableChannel, IPlatformRequestedReconnect, IAsyncDisposable
 {
     // ─────────────────────────── IContactDirectory ───────────────────────────
 

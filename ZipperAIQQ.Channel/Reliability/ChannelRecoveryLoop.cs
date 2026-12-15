@@ -70,7 +70,7 @@ public sealed class ChannelRecoveryLoop
                         // 断开时长是「事后核对」的关键证据（验收口径要求日志里能看到）
                         var downtime = Clock() - since;
                         _monitor.RecordRecovered(downtime);
-                        OnAlert?.Invoke(new ChannelAlert(_channel.Platform, Opened: false, 0, downtime));
+                        RaiseRecovered(downtime);
                         _logger.Information(
                             "{Platform} 通道已恢复：断开 {Seconds:F0} 秒",
                             _channel.Platform, downtime.TotalSeconds);
@@ -117,7 +117,7 @@ public sealed class ChannelRecoveryLoop
                     if (disconnectedAt is not null)
                     {
                         _monitor.RecordRecovered(downtime);
-                        OnAlert?.Invoke(new ChannelAlert(_channel.Platform, Opened: false, 0, downtime));
+                        RaiseRecovered(downtime);
                     }
 
                     disconnectedAt = null;
@@ -162,5 +162,27 @@ public sealed class ChannelRecoveryLoop
                 return;
             }
         }
+    }
+
+    /// <summary>
+    /// 恢复时通知告警层 —— <b>平台主动要求的重连除外</b>。
+    /// </summary>
+    /// <remarks>
+    /// QQ 官方网关会每隔约半小时到两小时发一次 <c>op=7</c> 要求重连（平台侧会话轮换，帧里没有原因字段）。
+    /// 这种轮换 0.5 秒就回来了，不是故障；但看护循环每次"断开→恢复"都会调 <see cref="OnAlert"/>，
+    /// 于是主人 QQ 里会收到「✅ 通道 qqbot 已恢复（断开 1 秒）」的通知 —— 属于噪声。
+    /// 通道若实现了 <see cref="IPlatformRequestedReconnect"/> 并报告这次断开是平台要求的，就只记日志、不发告警；
+    /// 真正异常断开（未实现该接口 / 报告为 false）照旧告警。
+    /// </remarks>
+    private void RaiseRecovered(TimeSpan downtime)
+    {
+        if (_channel is IPlatformRequestedReconnect { LastDisconnectWasPlatformRequested: true })
+        {
+            _logger.Debug(
+                "{Platform} 本次断开是平台要求重连（非故障），跳过恢复告警", _channel.Platform);
+            return;
+        }
+
+        OnAlert?.Invoke(new ChannelAlert(_channel.Platform, Opened: false, 0, downtime));
     }
 }

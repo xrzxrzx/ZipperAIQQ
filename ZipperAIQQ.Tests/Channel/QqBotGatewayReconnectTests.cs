@@ -82,6 +82,9 @@ public sealed class QqBotGatewayReconnectTests
         var d = Assert.IsType<JsonObject>(firstAfterReconnect["d"]);
         Assert.Null(d["session_id"]);
         Assert.Null(d["seq"]);
+
+        // 看护循环靠这个（粘性）标志判断「这次断开是平台轮换、不是故障」，从而不发恢复告警。
+        Assert.True(channel.LastDisconnectWasPlatformRequested);
     }
 
     [Fact]
@@ -104,6 +107,7 @@ public sealed class QqBotGatewayReconnectTests
             $"平台轮换后等待了 {watch.ElapsedMilliseconds} ms，仍经过退避");
         Assert.Equal(2, transport.ConnectionCount);
         Assert.Equal(2, Op(transport.Frame(1, 0)!));
+        Assert.True(channel.LastDisconnectWasPlatformRequested);
     }
 
     [Fact]
@@ -126,6 +130,7 @@ public sealed class QqBotGatewayReconnectTests
             $"意外断开只等待了 {watch.ElapsedMilliseconds} ms，没有走退避");
         Assert.Equal(2, transport.ConnectionCount);
         Assert.Equal(2, Op(transport.Frame(1, 0)!));
+        Assert.False(channel.LastDisconnectWasPlatformRequested);
     }
 
     // ─────────────────────────── 辅助 ───────────────────────────
