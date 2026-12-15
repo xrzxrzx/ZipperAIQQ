@@ -29,7 +29,7 @@ namespace ZipperAIQQ.Channel.QqBot;
 /// <see cref="NotSupportedException"/> + 中文原因，**绝不返回假成功**。
 /// </para>
 /// </remarks>
-public sealed partial class QqBotChannel : IMessageChannel, IContactDirectory, IRecoverableChannel, IAsyncDisposable
+public sealed partial class QqBotChannel : IMessageChannel, IContactDirectory, IRecoverableChannel, IPlatformRequestedReconnect, IAsyncDisposable
 {
     /// <summary>平台标识（与 <see cref="ChatRef.Platform"/> 对应）。</summary>
     public const string PlatformName = "qqbot";

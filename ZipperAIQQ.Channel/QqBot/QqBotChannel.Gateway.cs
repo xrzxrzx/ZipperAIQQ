@@ -11,9 +11,18 @@ using ZipperAIQQ.Transport.Client;
 
 namespace ZipperAIQQ.Channel.QqBot;
 
-public sealed partial class QqBotChannel : IMessageChannel, IContactDirectory, IRecoverableChannel, IAsyncDisposable
+public sealed partial class QqBotChannel : IMessageChannel, IContactDirectory, IRecoverableChannel, IPlatformRequestedReconnect, IAsyncDisposable
 {
     // ─────────────────────────── 内部 ───────────────────────────
+
+    /// <summary>
+    /// 最近一次断开是不是平台要求重连（<c>op=7</c>）—— 粘性：连接恢复后仍保留结论，
+    /// 直到下一次断开重新判定。看护循环在恢复之后才来问，所以不能是瞬时值。
+    /// </summary>
+    private volatile bool _lastDisconnectWasPlatformRequested;
+
+    /// <inheritdoc />
+    public bool LastDisconnectWasPlatformRequested => _lastDisconnectWasPlatformRequested;
 
     private async Task GatewayLoopAsync(CancellationToken ct)
     {
@@ -44,6 +53,7 @@ public sealed partial class QqBotChannel : IMessageChannel, IContactDirectory, I
                 }
 
                 reconnectRequested = _gateway.WasReconnectRequested;
+                _lastDisconnectWasPlatformRequested = reconnectRequested;
                 if (reconnectRequested)
                 {
                     // 平台会话轮换（op=7）：正常事件，不是故障
@@ -60,6 +70,7 @@ public sealed partial class QqBotChannel : IMessageChannel, IContactDirectory, I
             }
             catch (Exception ex)
             {
+                _lastDisconnectWasPlatformRequested = false;
                 _logger.Error(ex, "QQ 官方网关连接失败（第 {Attempt} 次）", attempt + 1);
             }
             finally
