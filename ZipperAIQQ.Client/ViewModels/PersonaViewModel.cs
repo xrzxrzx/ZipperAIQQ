@@ -271,9 +271,6 @@ public sealed partial class PersonaViewModel : ObservableObject
     // 为什么放在人设页：档位改的是「她说话怎么放得开」，与人设 / 系统提示词是同一类东西 ——
     // 三处口径分在三个页面里，改了人设忘了改档位是最常见的漂移。
 
-    /// <summary>三档的中文标签（顺序 = 由收 to 放）。</summary>
-    public ObservableCollection<string> ExpressLevelOptions { get; } = ["日常", "亲近", "露骨"];
-
     /// <summary>标签 → 键值。</summary>
     /// <remarks>
     /// 客户端只在这一处做映射，且**保存后一律用服务端回显的标签纠正界面**：
@@ -294,10 +291,6 @@ public sealed partial class PersonaViewModel : ObservableObject
 
     [ObservableProperty]
     public partial string SelectedSessionLevel { get; set; } = "日常";
-
-    /// <summary>当前选中会话是否已有自己的档位覆盖。</summary>
-    [ObservableProperty]
-    public partial bool HasSessionExpress { get; set; }
 
     [ObservableProperty]
     public partial string ExpressRules { get; set; } = string.Empty;
@@ -363,7 +356,6 @@ public sealed partial class PersonaViewModel : ObservableObject
             ? null
             : status.SessionOverrides.FirstOrDefault(o => o.SessionId == sessionId);
 
-        HasSessionExpress = sessionOverride is not null;
         SelectedSessionLevel = sessionOverride?.LevelLabel ?? SelectedExpressLevel;
 
         var changedAt = status.LastChangedAt > 0

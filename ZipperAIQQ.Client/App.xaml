@@ -23,7 +23,6 @@
                     </LinearGradientBrush>
 
                     <SolidColorBrush x:Key="JpCardBrush" Color="#EEFFFFFF" />
-                    <SolidColorBrush x:Key="JpCardHoverBrush" Color="#FFFFFFFF" />
                     <SolidColorBrush x:Key="JpCardStrokeBrush" Color="#33FF7FB0" />
 
                     <!-- 对话框底：**不透明**（卡片可以半透明透出背景，对话框不行——
@@ -33,13 +32,11 @@
                     <!-- 强调：樱粉 -->
                     <SolidColorBrush x:Key="JpAccentBrush" Color="#FF7FB0" />
                     <SolidColorBrush x:Key="JpAccentSoftBrush" Color="#33FF7FB0" />
-                    <SolidColorBrush x:Key="JpAccentSecondaryBrush" Color="#C9A0DC" />
 
                     <SolidColorBrush x:Key="JpTextBrush" Color="#4A3A44" />
                     <SolidColorBrush x:Key="JpSubtleTextBrush" Color="#9A8490" />
 
                     <SolidColorBrush x:Key="JpChromeBrush" Color="#40FFFFFF" />
-                    <SolidColorBrush x:Key="JpSelectionBrush" Color="#2EFF7FB0" />
 
                     <!--
                       开关（ToggleSwitch）开启态配色。
@@ -65,7 +62,6 @@
                     </LinearGradientBrush>
 
                     <SolidColorBrush x:Key="JpCardBrush" Color="#CC3A2434" />
-                    <SolidColorBrush x:Key="JpCardHoverBrush" Color="#DD452B3E" />
                     <SolidColorBrush x:Key="JpCardStrokeBrush" Color="#40FF9EC4" />
 
                     <!-- 对话框底：**不透明**，近黑（对标 NapCat 面板底色 #18181B） -->
@@ -74,14 +70,12 @@
                     <!-- 强调：亮樱粉（暗底上更醒目） -->
                     <SolidColorBrush x:Key="JpAccentBrush" Color="#FF8FBE" />
                     <SolidColorBrush x:Key="JpAccentSoftBrush" Color="#33FF8FBE" />
-                    <SolidColorBrush x:Key="JpAccentSecondaryBrush" Color="#C9A0DC" />
 
                     <!-- 文字：粉白（原 #EDE9F2 偏灰，粉嫩化后偏粉） -->
                     <SolidColorBrush x:Key="JpTextBrush" Color="#F8EAEF" />
                     <SolidColorBrush x:Key="JpSubtleTextBrush" Color="#C4A6B8" />
 
                     <SolidColorBrush x:Key="JpChromeBrush" Color="#33FFFFFF" />
-                    <SolidColorBrush x:Key="JpSelectionBrush" Color="#2EFF8FBE" />
 
                     <!-- 开关开启态：粉（与按钮同一套 #F31260，见 Light 分支的说明） -->
                     <SolidColorBrush x:Key="ToggleSwitchFillOn" Color="#FFF31260" />
@@ -327,14 +321,6 @@
                 <Setter Property="CloseButtonStyle" Value="{StaticResource JpButtonStyle}" />
             </Style>
 
-            <Style x:Key="ToolbarIconButtonStyle" TargetType="Button">
-                <Setter Property="Background" Value="Transparent" />
-                <Setter Property="BorderThickness" Value="0" />
-                <Setter Property="Padding" Value="8" />
-                <Setter Property="CornerRadius" Value="8" />
-                <Setter Property="MinWidth" Value="32" />
-                <Setter Property="Height" Value="32" />
-            </Style>
         </ResourceDictionary>
     </Application.Resources>
 </Application>

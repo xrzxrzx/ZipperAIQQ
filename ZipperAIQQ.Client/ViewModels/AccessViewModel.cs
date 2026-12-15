@@ -87,9 +87,6 @@ public sealed partial class AccessViewModel : ObservableObject
     /// <summary>已选白名单条目（显示名）。</summary>
     public ObservableCollection<string> WhitelistSelected { get; } = [];
 
-    /// <summary>已选黑名单条目（显示名）。**H-4 起界面不再使用**（保留以兼容旧逻辑）。</summary>
-    public ObservableCollection<string> BlacklistSelected { get; } = [];
-
     /// <summary>模式下拉（H-4：一份名单 + 一个开关）。</summary>
     public ObservableCollection<string> ModeOptions { get; } = ["白名单模式", "黑名单模式"];
 
@@ -348,8 +345,6 @@ public sealed partial class AccessViewModel : ObservableObject
             entries
                 .Select(entry => ResolveDisplay(ListCandidates, _sessionDisplayToId, entry, entry))
                 .ToList());
-
-        SyncSelection(BlacklistSelected, []);
 
         AlwaysAllowText = data.AlwaysAllow.Count == 0
             ? "（服务端未返回 —— 可能是旧版本；本地新服务端会显示主人私聊与所在群）"

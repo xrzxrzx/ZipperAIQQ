@@ -20,7 +20,7 @@ namespace ZipperAIQQ.Tests.Server;
 /// </list>
 /// <para>
 /// ⚠️ 测试会写临时 YAML 再调 <see cref="ServerConfigLoader.Load"/>；它内部会先取环境变量再被 YAML 覆盖。
-/// B6 之后必需项是 <c>llm.*</c> 与 <c>qqbot.appId</c>（<c>napcat.wsUrl</c> 已不再是必需项），
+/// B6 之后必需项是 <c>llm.*</c> 与 <c>qqbot.appId</c>（<c>napcat.wsUrl</c> 已不再读取，旧 YAML 残留键会被忽略），
 /// 而 <c>appSecret</c> 只能走环境变量 —— 需要"加载成功"的用例统一借 <see cref="QqBotTestEnv.WithAppSecret"/>，
 /// 不依赖这台机器的真实环境。
 /// </para>
@@ -68,15 +68,13 @@ public sealed class ServerConfigLoaderQqBotTests : IDisposable
               wsUrl: wss://example.test/websocket/
               intents: 33554432
               connectTimeoutSeconds: 7
-              apiTimeoutSeconds: 9
               tokenRefreshLeadSeconds: 30
             """ + RequiredTail);
 
         using var secret = QqBotTestEnv.WithAppSecret();
         var options = ServerConfigLoader.Load(_path);
 
-        // legacy 的 napcat.wsUrl 照旧读进来（字段保留兼容旧 yaml），但**不再参与校验**
-        Assert.Equal("ws://127.0.0.1:3001", options.NapCatWebSocketUrl);
+        // legacy 的 napcat.wsUrl 已不再读取（旧 YAML 残留键会被忽略，不阻止加载）
 
         // 大小写不敏感
         Assert.Equal("official", options.QqDriver);
@@ -87,7 +85,6 @@ public sealed class ServerConfigLoaderQqBotTests : IDisposable
         Assert.Equal("wss://example.test/websocket/", options.QqBot.WebSocketUrl);
         Assert.Equal(33554432, options.QqBot.Intents);
         Assert.Equal(7, options.QqBot.ConnectTimeoutSeconds);
-        Assert.Equal(9, options.QqBot.ApiTimeoutSeconds);
         Assert.Equal(30, options.QqBot.TokenRefreshLeadSeconds);
     }
 

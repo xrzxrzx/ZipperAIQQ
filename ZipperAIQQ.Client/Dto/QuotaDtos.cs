@@ -34,9 +34,6 @@ public sealed class QuotaDto
 /// <summary><c>setQuota</c> 响应。</summary>
 public sealed class QuotaSavedDto
 {
-    [JsonPropertyName("enabled")]
-    public bool Enabled { get; set; }
-
     [JsonPropertyName("window")]
     public string Window { get; set; } = "day";
 

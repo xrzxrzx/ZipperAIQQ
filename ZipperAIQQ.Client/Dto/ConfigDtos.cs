@@ -3,7 +3,7 @@ using System.Text.Json.Serialization;
 
 namespace ZipperAIQQ.Client.Dto;
 
-/// <summary>端点配置（<c>getConfig</c>，key 只回掩码）。</summary>
+/// <summary>端点配置（<c>getConfig</c>）。</summary>
 public sealed class EndpointDto
 {
     [JsonPropertyName("name")]
@@ -14,15 +14,6 @@ public sealed class EndpointDto
 
     [JsonPropertyName("model")]
     public string Model { get; set; } = string.Empty;
-
-    [JsonPropertyName("apiKind")]
-    public int ApiKind { get; set; }
-
-    [JsonPropertyName("keyMasked")]
-    public string KeyMasked { get; set; } = string.Empty;
-
-    [JsonPropertyName("updatedAt")]
-    public long UpdatedAt { get; set; }
 }
 
 /// <summary>
@@ -50,38 +41,9 @@ public sealed class ConfigDto
     [JsonPropertyName("endpoints")]
     public List<EndpointDto> Endpoints { get; set; } = [];
 
-    [JsonPropertyName("roles")]
-    public Dictionary<string, string> Roles { get; set; } = new(StringComparer.OrdinalIgnoreCase);
-
-    [JsonPropertyName("hasClient")]
-    public bool HasClient { get; set; }
-
-    /// <summary>全局 key 状态（密钥收敛后用这一块，不再看各端点的 keyMasked）。</summary>
+    /// <summary>全局 key 状态（密钥收敛后用这一块）。</summary>
     [JsonPropertyName("apiKey")]
     public ApiKeyStateDto? ApiKey { get; set; }
-
-    /// <summary>固定端点名（#12：界面只读展示 + 下拉）。</summary>
-    [JsonPropertyName("endpointNames")]
-    public List<string> EndpointNames { get; set; } = [];
-
-    public string Summary
-    {
-        get
-        {
-            if (Endpoints.Count == 0)
-            {
-                return "还没有配置端点。";
-            }
-
-            var lines = Endpoints.Select(e =>
-                $"- {e.Name}：{e.Model} @ {e.BaseUrl}（apiKind {e.ApiKind}）");
-            var roles = string.Join("，", Roles.Select(r => $"{r.Key}→{r.Value}"));
-            var key = ApiKey?.Configured == true ? $"已配置（{ApiKey.Masked}）" : "未配置";
-            return string.Join('\n', lines)
-                   + $"\n\nDeepSeek Key：{key}"
-                   + $"\n角色映射：{roles}\n客户端就绪：{(HasClient ? "是" : "否")}";
-        }
-    }
 }
 
 /// <summary>写入全局 key 的结果（<c>setApiKey</c>）。</summary>
@@ -89,9 +51,6 @@ public sealed class SetApiKeyResultDto
 {
     [JsonPropertyName("updated")]
     public bool Updated { get; set; }
-
-    [JsonPropertyName("skipped")]
-    public bool Skipped { get; set; }
 
     [JsonPropertyName("config")]
     public ConfigDto? Config { get; set; }
@@ -136,9 +95,6 @@ public sealed class SettingDto
 
     [JsonPropertyName("max")]
     public double Max { get; set; }
-
-    [JsonPropertyName("default")]
-    public double Default { get; set; }
 
     [JsonPropertyName("unit")]
     public string Unit { get; set; } = string.Empty;

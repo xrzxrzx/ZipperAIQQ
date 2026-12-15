@@ -29,7 +29,6 @@ import {
   reloadChatPage,
   sendImageInOpenConversation,
   sendTextInOpenConversation,
-  uploadImageViaPageApiAware,
   SITE,
   type ConversationNameCache,
 } from "./site.js";

@@ -100,13 +100,6 @@ export function parseSessionId(session: string): { chatType: ChatType; threadId:
   return { chatType: kind === "g" ? "group" : "private", threadId: id };
 }
 
-/** 单条消息段（与 Server 侧 `MessageSegment` 的线上形态一致）。 */
-export type OutboundSegment =
-  | { type: "text"; text: string }
-  | { type: "mention"; userId: string }
-  | { type: "image"; url?: string; data?: string }
-  | { type: "reply"; messageId?: string };
-
 /** 出站计划：翻译层把一帧 `outbound` 拆成「发到哪、发什么、哪些能力降级」。 */
 export interface OutboundPlan {
   session: string;
@@ -953,11 +946,6 @@ function isHighSurrogate(code: number): boolean {
 
 function isLowSurrogate(code: number): boolean {
   return code >= 0xdc00 && code <= 0xdfff;
-}
-
-/** 群 @ 要求数字 uid（与既有 sidecar 同口径）。 */
-export function isNumericUid(uid: string): boolean {
-  return uid.length > 0 && /^[0-9]+$/.test(uid);
 }
 
 /** 平台时间戳：毫秒 / 秒都见得到，按量级判（>= 1e11 视为毫秒）。 */

@@ -28,7 +28,6 @@ const TARGET = {
 const TEMPLATE = {
   sdkVersion: "0.1.8",
   refer: 3,
-  inboxType: 0,
   buildNumber: "0d50935:feat/pc-im-group",
   versionCode: "360000",
   authType: 1,

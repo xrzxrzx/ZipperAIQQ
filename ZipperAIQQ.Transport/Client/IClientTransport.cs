@@ -6,7 +6,7 @@ namespace ZipperAIQQ.Transport.Client;
 /// 客户端侧 WebSocket 传输：**主动连接**远端。
 /// </summary>
 /// <remarks>
-/// 与 <see cref="Server.IServerTransport"/> 的区别只有「谁发起连接」：
+/// 与传统服务端传输实现的区别只有「谁发起连接」：
 /// 服务端等别人连进来（<c>Attach</c>），客户端自己连出去（<c>ConnectAsync</c>）。
 /// 连接建立之后，收发与关闭逻辑完全复用 <see cref="WebSocketDuplexBase"/>。
 /// </remarks>

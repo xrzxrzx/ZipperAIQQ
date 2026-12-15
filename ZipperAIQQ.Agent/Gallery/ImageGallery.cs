@@ -309,44 +309,6 @@ public sealed class ImageGallery
         throw new IOException($"图库里同名文件已经太多，放弃保存：{baseName}");
     }
 
-    /// <summary>
-    /// 把磁盘上的一张图存进图库（<c>gallery_save</c> 的工作区文件路径那条路）。
-    /// </summary>
-    /// <param name="absoluteSourcePath">源文件的绝对路径。</param>
-    /// <param name="name">想要的名字；空 = 自动命名。</param>
-    /// <returns>成功为 <c>true</c>；源文件不存在 / 读不出来 / 写不进去为 <c>false</c>。</returns>
-    public bool TrySaveFromFile(string absoluteSourcePath, string? name)
-    {
-        if (string.IsNullOrWhiteSpace(absoluteSourcePath))
-        {
-            return false;
-        }
-
-        try
-        {
-            if (!File.Exists(absoluteSourcePath))
-            {
-                return false;
-            }
-
-            var bytes = File.ReadAllBytes(absoluteSourcePath);
-            var mime = ExtensionMimes.GetValueOrDefault(Path.GetExtension(absoluteSourcePath));
-
-            Save(bytes, mime, name);
-            return true;
-        }
-        catch (IOException ex)
-        {
-            _logger.Warning(ex, "从文件存图库失败：{Path}", absoluteSourcePath);
-            return false;
-        }
-        catch (UnauthorizedAccessException ex)
-        {
-            _logger.Warning(ex, "从文件存图库没有权限：{Path}", absoluteSourcePath);
-            return false;
-        }
-    }
-
     /// <summary>该扩展名是不是图库认的图片类型。</summary>
     public static bool HasAllowedExtension(string? fileName) =>
         !string.IsNullOrWhiteSpace(fileName) &&

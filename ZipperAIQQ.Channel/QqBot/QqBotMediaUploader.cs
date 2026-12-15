@@ -22,15 +22,6 @@ public sealed class QqBotMediaUploader
     /// <summary>文件类型：图片。</summary>
     public const int FileTypeImage = 1;
 
-    /// <summary>文件类型：视频。</summary>
-    public const int FileTypeVideo = 2;
-
-    /// <summary>文件类型：语音。</summary>
-    public const int FileTypeVoice = 3;
-
-    /// <summary>文件类型：普通文件。</summary>
-    public const int FileTypeFile = 4;
-
     /// <summary>平台没给 ttl 时的兜底（实测值 86400 s）。</summary>
     private static readonly TimeSpan DefaultTtl = TimeSpan.FromHours(24);
 
@@ -54,7 +45,7 @@ public sealed class QqBotMediaUploader
     /// </summary>
     /// <param name="isGroup">群聊还是单聊（接口路径不同）。</param>
     /// <param name="openId">群 / 用户的 openid。</param>
-    /// <param name="fileType">见 <c>FileType*</c> 常量。</param>
+    /// <param name="fileType">见 <see cref="FileTypeImage"/>。</param>
     /// <param name="url">**公网可访问**的地址（官方只接受 URL 上传）。</param>
     public async Task<string> EnsureFileInfoAsync(
         bool isGroup, string openId, int fileType, string url, CancellationToken ct)

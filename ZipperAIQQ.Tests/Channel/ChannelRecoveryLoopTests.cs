@@ -1,4 +1,6 @@
 using Serilog;
+using Serilog.Core;
+using Serilog.Events;
 using ZipperAIQQ.Channel.Reliability;
 
 namespace ZipperAIQQ.Tests.Channel;
@@ -11,11 +13,38 @@ namespace ZipperAIQQ.Tests.Channel;
 /// </remarks>
 public sealed class ChannelRecoveryLoopTests
 {
-    private sealed class FakeChannel : IRecoverableChannel
+    private const string RetryLogTemplate = "{Platform} 通道断开，第 {Attempt} 次重试将在 {Delay} 后";
+
+    private sealed class ListSink : ILogEventSink
+    {
+        private readonly object _gate = new();
+        private readonly List<LogEvent> _events = [];
+
+        public void Emit(LogEvent logEvent)
+        {
+            lock (_gate)
+            {
+                _events.Add(logEvent);
+            }
+        }
+
+        public IReadOnlyList<LogEvent> Snapshot()
+        {
+            lock (_gate)
+            {
+                return [.. _events];
+            }
+        }
+    }
+
+    private sealed class FakeChannel : IRecoverableChannel, IPlatformRequestedReconnect
     {
         public string Platform => "qq";
 
         public bool Connected { get; set; }
+
+        /// <inheritdoc />
+        public bool LastDisconnectWasPlatformRequested { get; set; }
 
         public int Attempts { get; private set; }
 
@@ -37,18 +66,24 @@ public sealed class ChannelRecoveryLoopTests
         public FakeChannel Channel { get; } = new();
         public ChannelHealthMonitor Monitor { get; } = new("qq", openAfterFailures: 3, openCooldown: TimeSpan.FromSeconds(30));
         public List<TimeSpan> Delays { get; } = [];
+        public List<ChannelAlert> Alerts { get; } = [];
         public DateTimeOffset Now { get; private set; } = new(2026, 11, 5, 12, 0, 0, TimeSpan.FromHours(8));
         public CancellationTokenSource Cts { get; } = new();
         public int CancelAfterDelays { get; set; } = 6;
+        public ListSink Sink { get; } = new();
 
         public ChannelRecoveryLoop Loop => new(
             Channel,
             Monitor,
             new ReconnectPolicy(TimeSpan.FromSeconds(1), TimeSpan.FromSeconds(30)),
-            new LoggerConfiguration().CreateLogger())
+            new LoggerConfiguration()
+                .MinimumLevel.Verbose()
+                .WriteTo.Sink(Sink)
+                .CreateLogger())
         {
             PollInterval = TimeSpan.FromSeconds(5),
             Clock = () => Now,
+            OnAlert = alert => Alerts.Add(alert),
             Delay = (delay, ct) =>
             {
                 Delays.Add(delay);
@@ -132,5 +167,60 @@ public sealed class ChannelRecoveryLoopTests
         // 熔断后不再立刻重试：尝试次数应该被冷却期挡住，明显少于延迟次数
         Assert.True(harness.Channel.Attempts <= 5, $"实际尝试 {harness.Channel.Attempts} 次");
         Assert.True(harness.Monitor.IsChannelDown);
+    }
+
+    [Fact]
+    public async Task Short_disconnect_logs_information_for_first_two_retries_then_warning()
+    {
+        var harness = new Harness();
+        harness.CancelAfterDelays = 3;
+
+        await harness.Loop.RunAsync(harness.Cts.Token);
+
+        var events = harness.Sink.Snapshot();
+        var retryLogs = events
+            .Where(e => e.MessageTemplate.Text == RetryLogTemplate)
+            .ToList();
+
+        Assert.Equal(3, retryLogs.Count);
+        Assert.Equal(
+            [LogEventLevel.Information, LogEventLevel.Information, LogEventLevel.Warning],
+            retryLogs.Select(e => e.Level).ToArray());
+
+        // 熔断告警保持 Warning，不随短暂断开降噪一起降级。
+        var breaker = Assert.Single(events, e =>
+            e.MessageTemplate.Text == "{Platform} 通道连续失败达阈值，熔断 {Cooldown}（不再重试）");
+        Assert.Equal(LogEventLevel.Warning, breaker.Level);
+    }
+
+    [Fact]
+    public async Task Platform_requested_reconnect_skips_recovery_alert()
+    {
+        // 平台 op=7 轮换：0.5 秒就回来，不是故障 —— 不发「通道已恢复」告警给主人 QQ。
+        var harness = new Harness();
+        harness.Channel.LastDisconnectWasPlatformRequested = true;
+        harness.Channel.Recover = attempt => attempt >= 1;
+        harness.CancelAfterDelays = 2;
+
+        await harness.Loop.RunAsync(harness.Cts.Token);
+
+        Assert.True(harness.Channel.IsConnected);
+        Assert.Empty(harness.Alerts);
+    }
+
+    [Fact]
+    public async Task Unexpected_disconnect_still_raises_recovery_alert()
+    {
+        // 对照组：不是平台要求的断开（LastDisconnectWasPlatformRequested=false）→ 照旧告警。
+        var harness = new Harness();
+        harness.Channel.LastDisconnectWasPlatformRequested = false;
+        harness.Channel.Recover = attempt => attempt >= 1;
+        harness.CancelAfterDelays = 2;
+
+        await harness.Loop.RunAsync(harness.Cts.Token);
+
+        var alert = Assert.Single(harness.Alerts);
+        Assert.False(alert.Opened);
+        Assert.Equal("qq", alert.Platform);
     }
 }

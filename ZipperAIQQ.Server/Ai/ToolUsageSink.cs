@@ -36,9 +36,6 @@ public sealed class ToolUsageSink : IToolUsageSink
         _logger = logger;
     }
 
-    /// <summary>累计失败次数（给状态页判断「统计是否可信」用；进程重启归零）。</summary>
-    public static long FailureCount => Interlocked.Read(ref _failureCount);
-
     public async Task RecordAsync(
         string kind, string unit, double amount, string? sessionId, CancellationToken ct = default)
     {

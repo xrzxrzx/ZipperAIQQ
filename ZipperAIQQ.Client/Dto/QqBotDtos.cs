@@ -54,17 +54,13 @@ public sealed class QqBotStatusDto
 
 /// <summary>保存 QQ 官方平台凭据的结果（<c>setQqBotConfig</c>）。</summary>
 /// <remarks>
-/// 回显里**永远没有 secret**：只有 <see cref="HasSecret"/>。这是契约，不是遗漏。
+/// 回显里**永远没有 secret**。这是契约，不是遗漏。
 /// </remarks>
 public sealed class SetQqBotConfigResultDto
 {
     /// <summary>落库后的 AppID（明文：它本来就是界面上要显示的东西）。</summary>
     [JsonPropertyName("appId")]
     public string AppId { get; set; } = string.Empty;
-
-    /// <summary>AppSecret 现在有没有（恒 true：没存上的话服务端直接 400 了）。</summary>
-    [JsonPropertyName("hasSecret")]
-    public bool HasSecret { get; set; }
 
     /// <summary>生效时机：<c>restart</c> = 重启服务端之后。</summary>
     [JsonPropertyName("effective")]

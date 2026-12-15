@@ -18,8 +18,8 @@ namespace ZipperAIQQ.Server.Api.Handlers;
 /// </para>
 /// <para>
 /// **S3-D（决策六）起按平台写键**：<c>notice.reply:{platform}:{type}</c>（见
-/// <see cref="GetBehaviorAction.NoticeKey"/>）。**只写现役键**：不镜像老键、也不双写上一代平台键
-/// —— 旧键只走读回退（见 <see cref="GetBehaviorAction.PreviousChannelNoticeKey"/>），
+/// <see cref="Notices.NoticeSettings.Key"/>）。**只写现役键**：不镜像老键、也不双写上一代平台键
+/// —— 旧键只走读回退（见 <see cref="Notices.NoticeSettings.PreviousChannelKey"/>），
 /// 这样"用户已经配过的旧值"既读得出来、也不会被一次保存覆盖掉（B7 回归的修法）。
 /// </para>
 /// <para>

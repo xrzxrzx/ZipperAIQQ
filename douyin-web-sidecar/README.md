@@ -18,7 +18,7 @@
 | 出站私信（文本 / 图片） | 发送后**回读校验**才算成功；引用降级为普通消息并标注 |
 | 入站私信 | 旁听页面自己的 `frontier-im` WebSocket 帧（不解签名、不裸调接口） |
 | 会话候选查询 | `query.contacts` 用私信列表尽力而为 |
-| 视频媒体（B4） | `media.video` / `media.frames` / `media.audio`：详情 → 下载 → **浏览器内抽帧 / 抽音**，不用 ffmpeg |
+| 视频媒体（B4） | `media.video` / `media.frames` / `media.audio`：详情 → 下载 → **ffmpeg 优先抽帧 / 抽音，浏览器内解码作回退** |
 | 评论区（B5） | `comment.list` / `comment.reply`：作品页右侧面板读评论（分页）、点「回复」后**保留 `@` 前缀**再追加提交 |
 
 | 不做 | 理由 |
@@ -110,6 +110,7 @@ sidecar → 服务端：一律是 `result` 帧（`{requestId, ok, error, code, .
   "token": null,                 // 非 loopback 部署时必填（与服务端 douyin.token 一致）
   "profileDir": "data/douyin-web-profile", // ⚠️ 登录态就在这里：要备份、绝不入库
   "workDir": "data/tmp-media",   // 出站图片临时目录（发完即删）
+  "ffmpegPath": null,            // ffmpeg 可执行文件；null / 空 = 自动探测（tools/ffmpeg → PATH）
   "headless": true,              // SYSTEM 计划任务没有交互桌面 → 只能 true
   "recycleHours": 6,             // 每 6 小时重建一次 context（profile 保留）
   "maxJsHeapMb": 600,            // 渲染进程 JS 堆超过 600 MB 提前重建（≠ 进程内存）
@@ -121,7 +122,7 @@ sidecar → 服务端：一律是 `result` 帧（`{requestId, ok, error, code, .
 ```
 
 环境变量：`ZIPPER_DOUYIN_WEB_CONFIG` / `ZIPPER_DOUYIN_WEB_SERVER_URL` / `ZIPPER_DOUYIN_WEB_TOKEN` /
-`ZIPPER_DOUYIN_WEB_PROFILE` / `ZIPPER_DOUYIN_WEB_LOG_LEVEL`。
+`ZIPPER_DOUYIN_WEB_PROFILE` / `ZIPPER_DOUYIN_WEB_FFMPEG` / `ZIPPER_DOUYIN_WEB_LOG_LEVEL`。
 
 > 服务端侧还有一道闸门 `douyin.driver`（`im` / `web`）：只有自报 `driver` 与配置一致的 sidecar 才被接受。
 > 回退就是把 `douyin.driver` 改回 `im` 并起旧 sidecar（实施方案 B1 验收 A-5）。

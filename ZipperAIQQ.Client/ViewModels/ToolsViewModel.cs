@@ -11,13 +11,9 @@ public sealed partial class ToolPolicyRow : ObservableObject
 {
     public string Category { get; init; } = string.Empty;
 
-    public string CategoryLabel { get; init; } = string.Empty;
-
     public string Key { get; init; } = string.Empty;
 
     public string Label { get; init; } = string.Empty;
-
-    public string? HardFloor { get; init; }
 
     /// <summary>
     /// 该行适用的平台码（<c>getToolCatalog</c> 的 <c>platforms</c>，S3-D / 决策五）。
@@ -154,9 +150,6 @@ public sealed partial class ToolsViewModel : ObservableObject
     private static readonly Dictionary<string, string> ToEnglish = ToChinese
         .ToDictionary(kv => kv.Value, kv => kv.Key, StringComparer.Ordinal);
 
-    /// <summary>角色下拉的选项（x:Bind 需要实例属性）。</summary>
-    public IReadOnlyList<string> RoleOptions => Roles;
-
     private readonly ServerApiClient _api;
     private readonly List<ToolPolicyRow> _tools = [];
     private readonly List<ToolPolicyRow> _commands = [];
@@ -208,10 +201,8 @@ public sealed partial class ToolsViewModel : ObservableObject
                 var row = new ToolPolicyRow
                 {
                     Category = item.Category,
-                    CategoryLabel = item.CategoryLabel,
                     Key = item.Key,
                     Label = item.Label,
-                    HardFloor = item.HardFloor,
                     Enabled = item.Enabled,
                     Role = ToChinese.GetValueOrDefault(item.Role, "普通"),
                     DefaultRoleDisplay = ToChinese.GetValueOrDefault(item.DefaultRole, "普通"),

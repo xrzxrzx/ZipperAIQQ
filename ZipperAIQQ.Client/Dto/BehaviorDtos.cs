@@ -42,9 +42,6 @@ public sealed class NoticeToggleDto
     [JsonPropertyName("group")]
     public string Group { get; set; } = "other";
 
-    [JsonPropertyName("groupLabel")]
-    public string GroupLabel { get; set; } = "其他";
-
     [JsonPropertyName("enabled")]
     public bool Enabled { get; set; }
 }
@@ -54,9 +51,6 @@ public sealed class ToolCatalogItemDto
 {
     [JsonPropertyName("category")]
     public string Category { get; set; } = string.Empty;
-
-    [JsonPropertyName("categoryLabel")]
-    public string CategoryLabel { get; set; } = string.Empty;
 
     [JsonPropertyName("key")]
     public string Key { get; set; } = string.Empty;
@@ -73,9 +67,6 @@ public sealed class ToolCatalogItemDto
     [JsonPropertyName("defaultRole")]
     public string DefaultRole { get; set; } = "Normal";
 
-    [JsonPropertyName("hardFloor")]
-    public string? HardFloor { get; set; }
-
     /// <summary>
     /// 该能力适用的平台码（S3-D / 决策五，如 <c>["qq"]</c> 表示 QQ 专用、<c>["qq","douyin"]</c> 表示通用）。
     /// **空表 = 通用**：旧服务端不返回 <c>platforms</c> 时就是空表，界面归到「通用」组，不报错。
@@ -87,12 +78,6 @@ public sealed class ToolCatalogItemDto
 /// <summary>人设（<c>getPersona</c>）：形象 / 性格分开。</summary>
 public sealed class PersonaDto
 {
-    [JsonPropertyName("sessionId")]
-    public string SessionId { get; set; } = string.Empty;
-
-    [JsonPropertyName("name")]
-    public string Name { get; set; } = string.Empty;
-
     [JsonPropertyName("image")]
     public string? Image { get; set; }
 
@@ -112,9 +97,6 @@ public sealed class PersonaDto
     /// <summary>该会话是否有自己的预设（没有时开关禁用）。</summary>
     [JsonPropertyName("hasOverride")]
     public bool HasOverride { get; set; }
-
-    [JsonPropertyName("updated")]
-    public int Updated { get; set; }
 
     [JsonPropertyName("skipped")]
     public bool Skipped { get; set; }

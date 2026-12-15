@@ -33,16 +33,6 @@ public static class QqBotEventMapper
     /// <summary>READY 的类型串（连接就绪，不是业务事件）。</summary>
     public const string ReadyType = "READY";
 
-    /// <summary>
-    /// RESUMED 的类型串（<c>op=6</c> Resume 成功，不是业务事件）。
-    /// </summary>
-    /// <remarks>
-    /// 与 <see cref="ReadyType"/> 同一口径：映射成 <c>null</c>。
-    /// 漏下去会被 <c>MapNotice</c> 的兜底分支变成 <c>NoticeType.Unknown</c> 通知，
-    /// 编排层于是收到一条"有人做了点什么"的假事件。
-    /// </remarks>
-    public const string ResumedType = "RESUMED";
-
     /// <summary>群内 @ 机器人。</summary>
     public const string GroupAtMessage = "GROUP_AT_MESSAGE_CREATE";
 
@@ -106,7 +96,6 @@ public static class QqBotEventMapper
         return type switch
         {
             ReadyType => null,
-            ResumedType => null,
             GroupAtMessage => MapMessage(data, platform, isGroup: true, isAt: true, selfMentionId),
             GroupMessage => MapMessage(data, platform, isGroup: true, isAt: false, selfMentionId),
             C2CMessage => MapMessage(data, platform, isGroup: false, isAt: false, selfMentionId),

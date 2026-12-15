@@ -264,7 +264,7 @@ public static class GalleryTools
     {
         try
         {
-            // 走 Save 而不是 TrySaveFromFile：只有 Save 会告诉你「重名之后到底叫了什么」
+            // 走 Save：它会返回实际写入的文件名（重名时加后缀）
             var bytes = File.ReadAllBytes(absolutePath);
             var mime = ImageGallery.MimeForExtension(Path.GetExtension(absolutePath));
 

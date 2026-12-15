@@ -27,10 +27,8 @@ import type { QrBox } from "./site.js";
 
 // 退避曲线与放弃阈值放在 backoff.ts：本文件 import 了 playwright，
 // 留在本文件里 `node --test` 根本 import 不进来（Node 类型剥离不把 .js 解析成 .ts），
-// 等于这条曲线没有单测。这里 re-export，既有调用点（含 main.ts）不用改。
+// 等于这条曲线没有单测。需要时直接从 backoff.ts 导入。
 import { MAX_REBUILD_FAILURES, rebuildDelayMs } from "./backoff.js";
-
-export { MAX_REBUILD_FAILURES, rebuildDelayMs };
 
 /** 浏览器运行参数（来自 sidecar `config.json` 的 `douyin.*`）。 */
 export interface BrowserOptions {

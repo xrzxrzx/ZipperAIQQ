@@ -281,14 +281,13 @@ public sealed class NoticesPlatformTests : IAsyncLifetime
             Logger);
     }
 
-    /// <summary>最小可用的 <see cref="ServerOptions"/>：4 个 <c>required</c> 成员必须给。</summary>
+    /// <summary>最小可用的 <see cref="ServerOptions"/>：3 个 <c>required</c> 成员必须给。</summary>
     /// <remarks>
     /// 本测试的用例都走"按会话平台读开关"与"按平台落 selfId"，
-    /// 用不到自建 QQ 通道地址或 LLM 端点 —— 这些值只是为了让 <c>required</c> 过关。
+    /// 用不到 LLM 端点 —— 这些值只是为了让 <c>required</c> 过关。
     /// </remarks>
     private static ServerOptions TestServerOptions() => new()
     {
-        NapCatWebSocketUrl = "ws://127.0.0.1:0",
         LlmApiKey = "test-key",
         LlmBaseUrl = "http://127.0.0.1:0",
         LlmModel = "test-model",

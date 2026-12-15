@@ -116,9 +116,7 @@ public static class ServerConfigLoader
             DataProtectionKeysPath = s.Str("server", "dataProtectionKeys", o.DataProtectionKeysPath)!,
             OtelConsole = s.Bool("server", "otelConsole", o.OtelConsole),
 
-            // ── napcat ──
-            NapCatWebSocketUrl = s.Str("napcat", "wsUrl", o.NapCatWebSocketUrl)!,
-            NapCatAccessToken = s.Str("napcat", "token", o.NapCatAccessToken),
+            // ── napcat（仅保留旧 selfId 兼容键）──
             SelfId = s.Str("napcat", "selfId", o.SelfId),
             // 按平台的自身账号（多平台）：selfIds: { qq: "...", douyin: "..." }
             SelfIds = s.MapSection("selfIds", o.SelfIds),
@@ -135,7 +133,6 @@ public static class ServerConfigLoader
                 WebSocketUrl = s.Str("qqbot", "wsUrl", o.QqBot.WebSocketUrl) ?? string.Empty,
                 Intents = s.Int("qqbot", "intents", o.QqBot.Intents),
                 ConnectTimeoutSeconds = s.Int("qqbot", "connectTimeoutSeconds", o.QqBot.ConnectTimeoutSeconds),
-                ApiTimeoutSeconds = s.Int("qqbot", "apiTimeoutSeconds", o.QqBot.ApiTimeoutSeconds),
                 TokenRefreshLeadSeconds = s.Int("qqbot", "tokenRefreshLeadSeconds", o.QqBot.TokenRefreshLeadSeconds),
             },
 
@@ -176,7 +173,6 @@ public static class ServerConfigLoader
                     MaxComments = s.Int("douyin", "commentMaxComments", o.Douyin.Comment.MaxComments),
                     TimeoutSeconds = s.Int("douyin", "commentTimeoutSeconds", o.Douyin.Comment.TimeoutSeconds),
                     WriteEnabled = s.Bool("douyin", "commentWriteEnabled", o.Douyin.Comment.WriteEnabled),
-                    CommentPerDay = s.Int("douyin", "commentPerDay", o.Douyin.Comment.CommentPerDay),
                     ReplyPerDay = s.Int("douyin", "commentReplyPerDay", o.Douyin.Comment.ReplyPerDay),
                     ReplyIntervalSeconds = s.Int("douyin", "commentReplyIntervalSeconds", o.Douyin.Comment.ReplyIntervalSeconds),
                     ReplyOncePerTarget = s.Bool("douyin", "commentReplyOncePerTarget", o.Douyin.Comment.ReplyOncePerTarget),

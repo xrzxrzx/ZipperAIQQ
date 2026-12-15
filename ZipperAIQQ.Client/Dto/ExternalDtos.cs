@@ -75,7 +75,4 @@ public sealed class SaveResultDto
 
     [JsonPropertyName("skipped")]
     public bool Skipped { get; set; }
-
-    [JsonPropertyName("changed")]
-    public List<string> Changed { get; set; } = [];
 }

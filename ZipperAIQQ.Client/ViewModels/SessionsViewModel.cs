@@ -45,9 +45,6 @@ public sealed partial class SessionsViewModel : ObservableObject
     [ObservableProperty]
     public partial string SearchText { get; set; } = string.Empty;
 
-    /// <summary>会话列表刷新完成（Shell 用它重建人设页的会话下拉）。</summary>
-    public event Action? SessionsLoaded;
-
     partial void OnSelectedSessionChanged(SessionDto? value)
     {
         if (value is null)
@@ -90,7 +87,6 @@ public sealed partial class SessionsViewModel : ObservableObject
                 ? $"共 {Sessions.Count} 个会话"
                 : $"「{SearchText.Trim()}」匹配 {Sessions.Count} 个会话";
 
-            SessionsLoaded?.Invoke();
         }
         catch (Exception ex)
         {
@@ -240,4 +236,3 @@ public sealed partial class SessionsViewModel : ObservableObject
         return file;
     }
 }
-

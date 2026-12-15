@@ -53,10 +53,9 @@ public sealed class PlatformActionsTests : IAsyncLifetime
         _configs = new SqliteConfigStore(_db);
         _protector = new FakeProtector();
 
-        // ServerOptions 有 4 个 required 成员：测试里给占位值
+        // ServerOptions 有 3 个 required 成员：测试里给占位值
         var bootstrap = new ServerOptions
         {
-            NapCatWebSocketUrl = "ws://127.0.0.1:0",
             LlmApiKey = "test-key",
             LlmBaseUrl = "http://127.0.0.1:0",
             LlmModel = "test-model",
