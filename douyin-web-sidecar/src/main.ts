@@ -147,6 +147,9 @@ const COMMENT_HARD_LIMITS = {
   timeoutMs: 90_000,
 } as const;
 
+/** 回评论时找目标评论最多往下滚几轮（每轮 2 步，每步 900px；对齐 comment.list 的翻页上限）。 */
+const REPLY_SEARCH_ROUNDS = 10;
+
 async function loadConfig(log: Logger): Promise<SidecarConfig> {
   const fromEnv = str(process.env.ZIPPER_DOUYIN_WEB_CONFIG);
   const configPath = fromEnv ?? path.resolve(process.cwd(), "config.json");
@@ -1164,12 +1167,14 @@ async function main(): Promise<void> {
 
     try {
       const outcome = await withCommentPage(itemId, "comment.reply", async (page) => {
+        // 找目标评论：评论区是懒加载 + 虚拟滚动，目标可能排在很后面。
+        // 2026-12-19 真机：主人的 @ 是第 66 条，旧逻辑只往下滚 3 步就报「找不到这条评论」；
+        // 现在像 comment.list 一样边滚边找（最多 REPLY_SEARCH_ROUNDS 轮 × 每轮 2 步）。
         let blocks = await readCommentBlocks(page);
         let hit = pickCommentTarget(blocks, target);
 
-        // 没命中就往下滚几屏再找一次：目标可能在后面的楼层
-        if (hit.index < 0) {
-          await scrollCommentPanel(page, 3);
+        for (let round = 0; hit.index < 0 && round < REPLY_SEARCH_ROUNDS; round += 1) {
+          await scrollCommentPanel(page, 2);
           blocks = await readCommentBlocks(page);
           hit = pickCommentTarget(blocks, target);
         }
