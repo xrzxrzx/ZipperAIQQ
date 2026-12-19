@@ -32,6 +32,36 @@ public sealed class WriteGateTests
     }
 
     [Fact]
+    public async Task Denied_or_failed_rows_do_not_reset_the_interval_or_consume_quota()
+    {
+        // 2026-12-19 真机：被拒的尝试也留痕（Ok=false）。若把它们算进「上次写的时间」，
+        // 每次重试都会把 30 秒冷却重新计时 → 越试越拒；算进配额还会把 30 条日配额烧光。
+        var store = new FakeStore();
+        store.Seed("commentReply", "c:被拒的目标", Now, ok: false);
+        store.Seed("commentReply", "c:另一个目标", Now.AddSeconds(-1), ok: false);
+        store.Seed("commentReply", "c:第三个", Now.AddSeconds(-2), ok: false);
+
+        var gate = new WriteGate(store, Logger);
+        var decision = await gate.CheckAsync(Quota(), "c:新目标", Now);
+
+        Assert.True(decision.Allowed);
+        Assert.Null(decision.Reason);
+    }
+
+    [Fact]
+    public async Task Quota_counts_only_successful_writes()
+    {
+        var store = new FakeStore();
+        store.Seed("commentReply", "a:甲", Now.AddHours(-1), ok: true);
+        store.Seed("commentReply", "a:乙", Now.AddHours(-2), ok: true);
+        store.Seed("commentReply", "a:丙", Now.AddMinutes(-10), ok: false); // 被拒的留痕：不算
+
+        var gate = new WriteGate(store, Logger);
+
+        Assert.True((await gate.CheckAsync(Quota(perDay: 3), "a:丁", Now)).Allowed);
+    }
+
+    [Fact]
     public async Task Denies_when_the_daily_quota_is_used_up_and_says_when_it_comes_back()
     {
         var store = new FakeStore();
@@ -180,13 +210,13 @@ public sealed class WriteGateTests
 
         public Task<int> CountSinceAsync(
             string action, DateTimeOffset since, CancellationToken ct = default) =>
-            Task.FromResult(Rows.Count(row => row.Action == action && row.At >= since));
+            Task.FromResult(Rows.Count(row => row.Action == action && row.At >= since && row.Ok));
 
         public Task<DateTimeOffset?> OldestSinceAsync(
             string action, DateTimeOffset since, CancellationToken ct = default)
         {
             var oldest = Rows
-                .Where(row => row.Action == action && row.At >= since)
+                .Where(row => row.Action == action && row.At >= since && row.Ok)
                 .Select(row => (DateTimeOffset?)row.At)
                 .Min();
 
@@ -196,7 +226,7 @@ public sealed class WriteGateTests
         public Task<DateTimeOffset?> LastAtAsync(string action, CancellationToken ct = default)
         {
             var last = Rows
-                .Where(row => row.Action == action)
+                .Where(row => row.Action == action && row.Ok)
                 .Select(row => (DateTimeOffset?)row.At)
                 .Max();
 
