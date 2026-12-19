@@ -347,7 +347,8 @@ public sealed class PlatformActionsTests : IAsyncLifetime
               "commentNoticeAutoReplyEnabled": true,
               "commentReplyPerDay": 30,
               "commentReplyIntervalSeconds": 15,
-              "commentReplyOncePerTarget": false
+              "commentReplyOncePerTarget": false,
+              "commentTimeoutSeconds": 240
             }
             """), CancellationToken.None));
 
@@ -364,7 +365,9 @@ public sealed class PlatformActionsTests : IAsyncLifetime
         Assert.Equal(30, current.ReplyPerDay);
         Assert.Equal(15, current.ReplyIntervalSeconds);
         Assert.False(current.ReplyOncePerTarget);
+        Assert.Equal(240, current.TimeoutSeconds);
         Assert.Equal(30, _douyinOptions.Current.ToOptions().Comment.ReplyPerDay);
+        Assert.Equal(240, _douyinOptions.Current.ToOptions().Comment.TimeoutSeconds);
 
         // getPlatforms 回传给客户端界面
         var get = new GetPlatformsAction(
@@ -374,6 +377,7 @@ public sealed class PlatformActionsTests : IAsyncLifetime
         Assert.True(comment.GetProperty("writeEnabled").GetBoolean());
         Assert.Equal(30, comment.GetProperty("replyPerDay").GetInt32());
         Assert.False(comment.GetProperty("replyOncePerTarget").GetBoolean());
+        Assert.Equal(240, comment.GetProperty("timeoutSeconds").GetInt32());
 
         // 重启后仍从库里读回（不能只活在内存快照里）
         var bootstrap = new ServerOptions
@@ -390,6 +394,7 @@ public sealed class PlatformActionsTests : IAsyncLifetime
         Assert.Equal(30, after.ReplyPerDay);
         Assert.Equal(15, after.ReplyIntervalSeconds);
         Assert.False(after.ReplyOncePerTarget);
+        Assert.Equal(240, after.TimeoutSeconds);
     }
 
     [Fact]
@@ -403,6 +408,9 @@ public sealed class PlatformActionsTests : IAsyncLifetime
                      """{ "commentReplyPerDay": 5000 }""",
                      """{ "commentReplyPerDay": "30" }""",
                      """{ "commentWriteEnabled": "yes" }""",
+                     """{ "commentTimeoutSeconds": 4 }""",
+                     """{ "commentTimeoutSeconds": 601 }""",
+                     """{ "commentTimeoutSeconds": "120" }""",
                  })
         {
             var ex = await Assert.ThrowsAsync<ApiException>(() =>
@@ -411,6 +419,7 @@ public sealed class PlatformActionsTests : IAsyncLifetime
         }
 
         Assert.Equal(10, _douyinOptions.Current.Comment.ReplyPerDay); // 没被改
+        Assert.Equal(180, _douyinOptions.Current.Comment.TimeoutSeconds); // 新默认 180
     }
 
     [Fact]

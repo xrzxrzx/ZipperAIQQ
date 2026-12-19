@@ -81,6 +81,7 @@ public sealed class DouyinOptionsService
     public const string CommentReplyPerDayKey = "douyin.commentReplyPerDay";
     public const string CommentReplyIntervalSecondsKey = "douyin.commentReplyIntervalSeconds";
     public const string CommentReplyOncePerTargetKey = "douyin.commentReplyOncePerTarget";
+    public const string CommentTimeoutSecondsKey = "douyin.commentTimeoutSeconds";
 
     /// <summary>迁移目标平台名（与通道一致）。</summary>
     private const string PlatformName = DouyinChannel.PlatformName;
@@ -144,6 +145,7 @@ public sealed class DouyinOptionsService
         var cdRaw = await _settings.GetAsync(CommentReplyPerDayKey, ct).ConfigureAwait(false);
         var ciRaw = await _settings.GetAsync(CommentReplyIntervalSecondsKey, ct).ConfigureAwait(false);
         var coRaw = await _settings.GetAsync(CommentReplyOncePerTargetKey, ct).ConfigureAwait(false);
+        var ctRaw = await _settings.GetAsync(CommentTimeoutSecondsKey, ct).ConfigureAwait(false);
 
         var bootstrap = _bootstrap.Douyin;
         var bc = bootstrap.Comment;
@@ -157,6 +159,7 @@ public sealed class DouyinOptionsService
             ReplyPerDay = ParseInt(cdRaw, bc.ReplyPerDay),
             ReplyIntervalSeconds = ParseNonNegativeInt(ciRaw, bc.ReplyIntervalSeconds),
             ReplyOncePerTarget = coRaw is null ? bc.ReplyOncePerTarget : IsTrue(coRaw),
+            TimeoutSeconds = ParseInt(ctRaw, bc.TimeoutSeconds),
         };
 
         // null = 从未配置（用启动配置兜底）；"" = 显式清除（不能再用启动配置复活）；
@@ -201,13 +204,14 @@ public sealed class DouyinOptionsService
             _current.Driver == DouyinDriver.Web ? "浏览器 / douyin-web-sidecar" : "douyin-im（旧底座，仅回退档位；sidecar 已从仓库移除）");
 
         _logger.Information(
-            "抖音评论区配置：写={Write} 通知={Notice} 自动回={Auto} 日配额={PerDay} 间隔={Interval}s 同人一次={Once}",
+            "抖音评论区配置：写={Write} 通知={Notice} 自动回={Auto} 日配额={PerDay} 间隔={Interval}s 同人一次={Once} 超时={Timeout}s",
             comment.WriteEnabled ? "开" : "关",
             comment.NoticeEnabled ? "开" : "关",
             comment.NoticeAutoReplyEnabled ? "开" : "关",
             comment.ReplyPerDay,
             comment.ReplyIntervalSeconds,
-            comment.ReplyOncePerTarget ? "是" : "否");
+            comment.ReplyOncePerTarget ? "是" : "否",
+            comment.TimeoutSeconds);
     }
 
     /// <summary>
@@ -256,6 +260,7 @@ public sealed class DouyinOptionsService
     /// <param name="commentNoticeAutoReplyEnabled">是否把评论区的 @ 投给 Agent 自动回；<c>null</c> = 不改。</param>
     /// <param name="commentReplyPerDay">评论回复的日配额；<c>null</c> = 不改。</param>
     /// <param name="commentReplyIntervalSeconds">两次评论回复的最小间隔（秒，0 = 不限）；<c>null</c> = 不改。</param>
+    /// <param name="commentTimeoutSeconds">单次评论请求超时（秒，5~600）；<c>null</c> = 不改。</param>
     /// <param name="commentReplyOncePerTarget">同一个人是否只回一次；<c>null</c> = 不改。</param>
     /// <remarks>
     /// ⚠️ <paramref name="driver"/> 插在 <paramref name="ct"/> 之前（位置参数时代的老调用方会错位），
@@ -276,6 +281,7 @@ public sealed class DouyinOptionsService
         int? commentReplyPerDay = null,
         int? commentReplyIntervalSeconds = null,
         bool? commentReplyOncePerTarget = null,
+        int? commentTimeoutSeconds = null,
         CancellationToken ct = default)
     {
         var changed = new List<string>();
@@ -381,6 +387,13 @@ public sealed class DouyinOptionsService
             await _settings.SetAsync(CommentReplyIntervalSecondsKey, ci.ToString(), ct).ConfigureAwait(false);
             nextComment = nextComment with { ReplyIntervalSeconds = ci };
             changed.Add("commentReplyIntervalSeconds");
+        }
+
+        if (commentTimeoutSeconds is { } ctm && ctm >= 5 && ctm <= 600 && ctm != nextComment.TimeoutSeconds)
+        {
+            await _settings.SetAsync(CommentTimeoutSecondsKey, ctm.ToString(), ct).ConfigureAwait(false);
+            nextComment = nextComment with { TimeoutSeconds = ctm };
+            changed.Add("commentTimeoutSeconds");
         }
 
         if (commentReplyOncePerTarget is { } co && co != nextComment.ReplyOncePerTarget)

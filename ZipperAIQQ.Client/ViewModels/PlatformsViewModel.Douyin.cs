@@ -37,6 +37,7 @@ public sealed partial class PlatformsViewModel : ObservableObject
     // 以前这几个只有 server.yaml 里的 douyin.comment* 能配（而且默认全关），界面上没有入口。
     private const int DefaultCommentReplyPerDay = 10;
     private const int DefaultCommentReplyIntervalSeconds = 30;
+    private const int DefaultCommentTimeoutSeconds = 180;
 
     /// <summary>回评论写开关（关 = douyin_comment_reply 工具不出现）。</summary>
     [ObservableProperty]
@@ -61,6 +62,10 @@ public sealed partial class PlatformsViewModel : ObservableObject
     /// <summary>两次评论回复的最小间隔（秒）。</summary>
     [ObservableProperty]
     public partial double DouyinCommentReplyIntervalSeconds { get; set; } = DefaultCommentReplyIntervalSeconds;
+
+    /// <summary>单次评论请求（读评论 / 回评论）的超时秒数（5~600，默认 180）。</summary>
+    [ObservableProperty]
+    public partial double DouyinCommentTimeoutSeconds { get; set; } = DefaultCommentTimeoutSeconds;
 
     [ObservableProperty]
     public partial string DouyinStatus { get; set; } = string.Empty;
@@ -185,6 +190,7 @@ public sealed partial class PlatformsViewModel : ObservableObject
         DouyinCommentReplyOncePerTarget = comment?.ReplyOncePerTarget ?? true;
         DouyinCommentReplyPerDay = comment is { ReplyPerDay: > 0 } ? comment.ReplyPerDay : DefaultCommentReplyPerDay;
         DouyinCommentReplyIntervalSeconds = comment is { ReplyIntervalSeconds: >= 0 and var sec } ? sec : DefaultCommentReplyIntervalSeconds;
+        DouyinCommentTimeoutSeconds = comment is { TimeoutSeconds: >= 5 and var timeout } ? timeout : DefaultCommentTimeoutSeconds;
 
         DouyinConnected = douyin.Connected;
         DouyinOffline = !douyin.Connected;
@@ -651,6 +657,7 @@ public sealed partial class PlatformsViewModel : ObservableObject
                 ["commentReplyOncePerTarget"] = DouyinCommentReplyOncePerTarget,
                 ["commentReplyPerDay"] = ToPositiveInt(DouyinCommentReplyPerDay, DefaultCommentReplyPerDay),
                 ["commentReplyIntervalSeconds"] = ToNonNegativeInt(DouyinCommentReplyIntervalSeconds, DefaultCommentReplyIntervalSeconds),
+                ["commentTimeoutSeconds"] = Math.Clamp(ToPositiveInt(DouyinCommentTimeoutSeconds, DefaultCommentTimeoutSeconds), 5, 600),
             };
 
             var token = DouyinTokenInput.Trim();

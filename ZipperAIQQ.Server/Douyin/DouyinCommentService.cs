@@ -131,7 +131,7 @@ public sealed class DouyinCommentService : ICommentReader, ICommentReplier
         var options = _optionsProvider();
         var maxPages = Math.Clamp(pages > 0 ? pages : options.MaxPages, 1, HardMaxPages);
         var maxComments = Math.Clamp(limit > 0 ? limit : options.MaxComments, 1, HardMaxComments);
-        var timeoutMs = Math.Clamp(options.TimeoutSeconds, 5, 180) * 1000;
+        var timeoutMs = Math.Clamp(options.TimeoutSeconds, 5, 600) * 1000;
 
         var list = await _source
             .ListAsync(itemId, maxPages, maxComments, timeoutMs, ct)
@@ -260,7 +260,7 @@ public sealed class DouyinCommentService : ICommentReader, ICommentReplier
             }
         }
 
-        var timeoutMs = Math.Clamp(options.TimeoutSeconds, 5, 180) * 1000;
+        var timeoutMs = Math.Clamp(options.TimeoutSeconds, 5, 600) * 1000;
 
         DouyinCommentReplyResult result;
         try

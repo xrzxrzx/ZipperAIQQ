@@ -746,11 +746,13 @@ export async function openCommentPanel(page: Page, itemId: string): Promise<void
     page.url().includes(`/video/${itemId}`) || page.url().includes(`modal_id=${itemId}`);
 
   if (!alreadyThere) {
-    await page.goto(wanted, { waitUntil: "domcontentloaded", timeout: 60_000 });
+    // 2026-12-19 真机：视频页 domcontentloaded 慢到 ~57 秒，60 秒的 goto 上限太紧 —— 放到 120 秒。
+    await page.goto(wanted, { waitUntil: "domcontentloaded", timeout: 120_000 });
     await page.waitForTimeout(2_000);
   }
 
-  const deadline = Date.now() + 25_000;
+  // 评论懒加载慢：等 60 秒（原 25 秒，视频页加载完往往已花掉几十秒）；服务端默认给 180+15 秒。
+  const deadline = Date.now() + 60_000;
   let scrolled = 0;
 
   while (Date.now() < deadline) {

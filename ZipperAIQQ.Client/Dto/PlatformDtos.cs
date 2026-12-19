@@ -187,6 +187,10 @@ public sealed class DouyinCommentSettingsDto
     /// <summary>同一个人是否只回一次。</summary>
     [JsonPropertyName("replyOncePerTarget")]
     public bool ReplyOncePerTarget { get; set; } = true;
+
+    /// <summary>单次评论请求超时（秒，默认 180，5~600）。</summary>
+    [JsonPropertyName("timeoutSeconds")]
+    public int TimeoutSeconds { get; set; } = 180;
 }
 
 /// <summary>浏览器体征（<c>getPlatforms.douyin.browser</c>）。</summary>

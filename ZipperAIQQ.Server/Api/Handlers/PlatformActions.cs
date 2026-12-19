@@ -124,6 +124,7 @@ public sealed class GetPlatformsAction : IApiAction
                     replyPerDay = douyin.Comment.ReplyPerDay,
                     replyIntervalSeconds = douyin.Comment.ReplyIntervalSeconds,
                     replyOncePerTarget = douyin.Comment.ReplyOncePerTarget,
+                    timeoutSeconds = douyin.Comment.TimeoutSeconds,
                 },
                 // sidecar 要连的端点：给客户端显示，便于用户对着配 sidecar
                 endpoint = "/ws/channel",
@@ -255,6 +256,11 @@ public sealed class SaveDouyinAction : IApiAction
         var commentReplyPerDay = ReadPositiveInt(payload, "commentReplyPerDay", max: 1000);
         var commentReplyIntervalSeconds = ReadNonNegativeInt(payload, "commentReplyIntervalSeconds", max: 86400);
         var commentReplyOncePerTarget = ReadOptionalBool(payload, "commentReplyOncePerTarget");
+        var commentTimeoutSeconds = ReadNonNegativeInt(payload, "commentTimeoutSeconds", max: 600);
+        if (commentTimeoutSeconds is { } to && to < 5)
+        {
+            throw new ApiException(ApiResponse.BadRequest, "commentTimeoutSeconds 必须在 5~600 之间。");
+        }
 
         IReadOnlyList<string> changed;
         try
@@ -273,6 +279,7 @@ public sealed class SaveDouyinAction : IApiAction
                 commentReplyPerDay: commentReplyPerDay,
                 commentReplyIntervalSeconds: commentReplyIntervalSeconds,
                 commentReplyOncePerTarget: commentReplyOncePerTarget,
+                commentTimeoutSeconds: commentTimeoutSeconds,
                 ct: ct).ConfigureAwait(false);
         }
         catch (ArgumentException ex)
