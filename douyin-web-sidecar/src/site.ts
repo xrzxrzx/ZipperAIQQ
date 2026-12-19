@@ -983,7 +983,7 @@ export async function findCommentInput(page: Page): Promise<ElementHandle> {
     }
 
     const box = await handle.boundingBox().catch(() => null);
-    if (!box || box.x < 520 || box.width < 80) {
+    if (!box || box.width < 80 || box.height < 10) {
       continue;
     }
 

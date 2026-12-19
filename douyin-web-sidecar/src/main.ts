@@ -30,6 +30,7 @@ import {
   parseCommentBlocks,
   pickCommentTarget,
 } from "./comment.js";
+import { CommentPublishHeaders, publishCommentReply } from "./comment-api.js";
 import { InboundListener } from "./inbound.js";
 import { LoginFlow } from "./login.js";
 import {
@@ -623,6 +624,9 @@ async function main(): Promise<void> {
   // ── 会话坐标（入站帧里学，出站 API 用）──
   const conversations = new ConversationRegistry();
 
+  // 评论发布接口路线（2026-12-19）：旁听页面自己的请求，攒 bd-ticket-guard-* / csrf / dtrait 头。
+  const commentHeaders = new CommentPublishHeaders();
+
   // ── 出站 API（页面上下文里 fetch）──
   const protoPath = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..", "proto", "im.proto");
   const sendApi = new DouyinSendApi({
@@ -670,6 +674,7 @@ async function main(): Promise<void> {
 
   browser.onPage((page) => {
     void inbound.attach(page);
+    commentHeaders.attach(page.context());
   });
 
   // [研究 2026-12-19] 评论发布接口侦察：旁听网页自己发出去的评论发布请求（只读，不拦截不改写）。
@@ -1201,6 +1206,40 @@ async function main(): Promise<void> {
     if (!itemId || !text) {
       reply(inFrame, { ok: false, error: "comment.reply 缺少 itemId 或 text", code: "args" });
       return;
+    }
+
+    // ── 接口优先（2026-12-19）：/aweme/v1/web/comment/publish ──
+    // 互动事件里带了 commentId ⇒ 直接当 reply_id 用，不用打开视频页滚 DOM 找评论。
+    // 头是旁听页面自己的请求攒的（CommentPublishHeaders）；缺头 / 接口失败就退回下面的 DOM 路径。
+    const replyId = target.commentId;
+    if (replyId) {
+      if (!commit && commentHeaders.ready) {
+        reply(inFrame, {
+          ok: true, error: null, itemId, dryRun: true, matchedBy: "api", readback: false,
+          note: "干跑：接口路径的头已齐；未提交（不碰页面）",
+        });
+        return;
+      }
+
+      if (commit) {
+        const apiOutcome = await publishCommentReply(
+          browser.browserContext,
+          commentHeaders,
+          { awemeId: itemId, text, replyId },
+          30_000,
+        );
+        if (apiOutcome.ok) {
+          log.info(`comment.reply 接口成功：id=${itemId} replyId=${replyId} cid=${apiOutcome.cid ?? "-"}`);
+          reply(inFrame, {
+            ok: true, error: null, itemId, dryRun: false, matchedBy: "api", readback: true,
+            echoId: apiOutcome.cid,
+            note: `已通过评论发布接口回复（cid=${apiOutcome.cid ?? "-"}）`,
+          });
+          return;
+        }
+
+        log.warn(`comment.reply 接口未成功（${apiOutcome.error}），退回 DOM 路径`);
+      }
     }
 
     try {
