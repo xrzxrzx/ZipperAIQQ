@@ -117,6 +117,13 @@ public static class VideoTools
                     return [new TextContent($"取这条视频失败：{ex.Message}")];
                 }
 
+                // 图文作品（note）：没有可抽帧的视频画面（video.play_addr 是配乐 mp3）—— 给标题 + 图片数 + 图片地址，别再走抽帧
+                if (brief.IsNote)
+                {
+                    var imageList = brief.Images ?? [];
+                    var shown = string.Join(" ", imageList.Take(3));
+                    return [new TextContent($"《{brief.Title}》是图文作品（不是视频），共 {imageList.Count} 张图片，没有可抽帧的视频画面。图片地址：{shown}")];
+                }
                 // 「等分」与「区间到结尾」都要时长：拿不到就报明白，别按一个瞎猜的长度算
                 var times = ResolveTimes(plan, brief.DurationMs, out var timeError);
                 if (times is null)
@@ -186,6 +193,23 @@ public static class VideoTools
                 var fromMs = (long)Math.Round(start * 1000);
                 var toMs = (long)Math.Round(end * 1000);
 
+                // 图文作品（note）：没有语音可转写；先定位一下，是图文就直接说明
+                try
+                {
+                    var brief = await reader.LocateAsync(itemId, ct).ConfigureAwait(false);
+                    if (brief.IsNote)
+                    {
+                        return $"《{brief.Title}》是图文作品（不是视频），共 {brief.Images?.Count ?? 0} 张图片，没有语音可转写。";
+                    }
+                }
+                catch (OperationCanceledException)
+                {
+                    throw;
+                }
+                catch (Exception ex)
+                {
+                    logger.Warning("douyin_transcript 取详情失败：itemId={ItemId} {Message}", itemId, ex.Message);
+                }
                 var outcome = await reader.TranscribeAsync(itemId, fromMs, toMs, ct).ConfigureAwait(false);
                 if (outcome.Error is { } error)
                 {

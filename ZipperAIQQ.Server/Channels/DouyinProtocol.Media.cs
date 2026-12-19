@@ -38,11 +38,25 @@ public static partial class DouyinProtocol
             }
         }
 
+        var images = new List<string>();
+        if (video["images"] is JsonArray imageArray)
+        {
+            foreach (var node in imageArray)
+            {
+                if (node is JsonValue iv && iv.TryGetValue<string>(out var imageUrl) && !string.IsNullOrWhiteSpace(imageUrl))
+                {
+                    images.Add(imageUrl);
+                }
+            }
+        }
+
         return new DouyinVideoInfo(
             itemId,
             GetNonEmpty(video, "title") ?? string.Empty,
             GetLong(video, "durationMs") ?? 0,
-            urls);
+            urls,
+            images,
+            GetBool(video, "isNote") ?? false);
     }
 
     /// <summary>解析 <c>media.frames</c> 的结果；有任何一帧解不出来就整体 <c>null</c>。</summary>

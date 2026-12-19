@@ -108,7 +108,7 @@ public sealed class VideoReadService : IVideoReader
             .ResolveVideoAsync(itemId, TimeoutMs, ct)
             .ConfigureAwait(false);
 
-        return new VideoBrief(info.ItemId, info.Title, info.DurationMs);
+        return new VideoBrief(info.ItemId, info.Title, info.DurationMs, info.IsNote, info.Images);
     }
 
     /// <inheritdoc />

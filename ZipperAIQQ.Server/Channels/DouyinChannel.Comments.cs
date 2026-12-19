@@ -188,7 +188,10 @@ public sealed partial class DouyinChannel
 
         var text =
             $"[抖音评论] 有人{action}（作品 id={notice.ItemId}，评论 id={notice.CommentId}，"
-            + $"来自 {notice.FromNickname ?? "某人"}（{notice.FromUid ?? UnknownUser}））：{notice.Text}";
+            + $"来自 {notice.FromNickname ?? "某人"}（{notice.FromUid ?? UnknownUser}））：{notice.Text}"
+            + (string.IsNullOrWhiteSpace(notice.FromNickname)
+                ? string.Empty
+                : $" 回复时请调 douyin_comment_reply 并把 author 传成「{notice.FromNickname}」（会自动在开头 @ 它）。");
 
         return new IncomingMessage
         {
