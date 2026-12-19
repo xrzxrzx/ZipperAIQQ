@@ -324,27 +324,6 @@ public sealed class DouyinCommentServiceTests
             Pinned: false,
             Mentions: mentions);
 
-    [Fact]
-    public async Task Reply_prepends_at_author_when_text_has_no_at()
-    {
-        var source = new FakeSource();
-        var service = CreateService(source, ownerName: "拉链");
-        var outcome = await service.ReplyAsync(new CommentReplyRequest(
-            ItemId, "这就来喵", CommentId: "7720923146723328817", Author: "拉链"));
-        Assert.True(outcome.Ok);
-        Assert.Equal("@拉链 这就来喵", source.LastReply?.Text);
-    }
-
-    [Fact]
-    public async Task Reply_keeps_leading_at_when_text_already_mentions()
-    {
-        var source = new FakeSource();
-        var service = CreateService(source, ownerName: "拉链");
-        var outcome = await service.ReplyAsync(new CommentReplyRequest(
-            ItemId, "@拉链 已经带了", CommentId: "7720923146723328817", Author: "拉链"));
-        Assert.True(outcome.Ok);
-        Assert.Equal("@拉链 已经带了", source.LastReply?.Text);
-    }
     private static DouyinCommentService CreateService(
         FakeSource source,
         string? ownerName,

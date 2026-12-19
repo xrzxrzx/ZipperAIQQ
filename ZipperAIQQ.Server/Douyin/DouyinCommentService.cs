@@ -227,13 +227,6 @@ public sealed class DouyinCommentService : ICommentReader, ICommentReplier
             return CommentReplyOutcome.Failed("回复正文是空的，没发。");
         }
 
-        // 2026-12-19：接口直发的回复正文不带 @ 时，被回复人的账号看不到、也收不到通知（真机）。
-        // 先统一在开头补「@作者 」（作者 = 调用方传的 author；已以 @ 开头的不重复加）。
-        var authorName = (request.Author ?? string.Empty).Trim();
-        if (authorName.Length > 0 && !text.StartsWith("@", StringComparison.Ordinal))
-        {
-            text = $"@{authorName} {text}";
-        }
         if (text.Length > MaxReplyChars)
         {
             // 截断一条**对外发言**是最糟的处理：话被砍一半比"没发"更容易得罪人

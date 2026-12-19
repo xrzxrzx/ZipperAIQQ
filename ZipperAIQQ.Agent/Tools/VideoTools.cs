@@ -117,12 +117,26 @@ public static class VideoTools
                     return [new TextContent($"取这条视频失败：{ex.Message}")];
                 }
 
-                // 图文作品（note）：没有可抽帧的视频画面（video.play_addr 是配乐 mp3）—— 给标题 + 图片数 + 图片地址，别再走抽帧
+                // 图文作品（note）：没有视频可抽帧 —— 但要把图片本身给模型看（只给 URL 它看不到图）
                 if (brief.IsNote)
                 {
-                    var imageList = brief.Images ?? [];
-                    var shown = string.Join(" ", imageList.Take(3));
-                    return [new TextContent($"《{brief.Title}》是图文作品（不是视频），共 {imageList.Count} 张图片，没有可抽帧的视频画面。图片地址：{shown}")];
+                    var imageOutcome = await reader.FramesAsync(itemId, new long[] { 0 }, ct).ConfigureAwait(false);
+                    if (imageOutcome.Error is { } imageError)
+                    {
+                        logger.Warning("douyin_video 图文取图失败：itemId={ItemId} {Message}", itemId, imageError);
+                        return [new TextContent($"图文取图失败：{imageError}")];
+                    }
+
+                    var imageContents = new List<AIContent>(imageOutcome.Frames.Count + 1)
+                    {
+                        new TextContent($"《{brief.Title}》是图文作品（不是视频）。{imageOutcome.Note}"),
+                    };
+                    foreach (var img in imageOutcome.Frames)
+                    {
+                        imageContents.Add(new DataContent(img.Bytes, img.Mime));
+                    }
+
+                    return imageContents.ToArray();
                 }
                 // 「等分」与「区间到结尾」都要时长：拿不到就报明白，别按一个瞎猜的长度算
                 var times = ResolveTimes(plan, brief.DurationMs, out var timeError);

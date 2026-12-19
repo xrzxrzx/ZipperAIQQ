@@ -52,6 +52,19 @@ public sealed class VideoReadService : IVideoReader
 
     private readonly IDouyinMediaSource _source;
     private readonly IDeepSeekMediaClient _media;
+
+    /// <summary>图文取图用的 HttpClient（图片 CDN；带浏览器 UA/Referer，30 秒超时）。</summary>
+    private static readonly HttpClient ImageHttp = CreateImageHttp();
+
+    private static HttpClient CreateImageHttp()
+    {
+        var client = new HttpClient { Timeout = TimeSpan.FromSeconds(30) };
+        client.DefaultRequestHeaders.TryAddWithoutValidation(
+            "User-Agent",
+            "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/159.0.0.0 Safari/537.36");
+        client.DefaultRequestHeaders.Referrer = new Uri("https://www.douyin.com/");
+        return client;
+    }
     private readonly DouyinVideoOptions _options;
     private readonly ILogger _logger;
 
@@ -131,6 +144,44 @@ public sealed class VideoReadService : IVideoReader
         }
 
         var width = Math.Clamp(_options.FrameMaxWidth, 120, HardMaxFrameWidth);
+        // 图文作品（note）没有可抽帧的视频画面（video.play_addr 是配乐 mp3）—— 直接把图片字节下载回来当"帧"给模型看。
+        try
+        {
+            var info = await _source.ResolveVideoAsync(itemId, TimeoutMs, ct).ConfigureAwait(false);
+            if (info.IsNote)
+            {
+                var urls = (info.Images ?? []).Take(cap).ToList();
+                if (urls.Count == 0)
+                {
+                    return VideoFramesOutcome.Failed("这条图文作品没有可取到的图片地址。");
+                }
+
+                var images = new List<VideoFrameImage>();
+                for (var i = 0; i < urls.Count; i += 1)
+                {
+                    using var response = await ImageHttp.GetAsync(urls[i], HttpCompletionOption.ResponseContentRead, ct).ConfigureAwait(false);
+                    response.EnsureSuccessStatusCode();
+                    var bytes = await response.Content.ReadAsByteArrayAsync(ct).ConfigureAwait(false);
+                    var mime = response.Content.Headers.ContentType?.MediaType ?? "image/jpeg";
+                    images.Add(new VideoFrameImage(i, 0, bytes, mime));
+                }
+
+                var total = info.Images?.Count ?? urls.Count;
+                var countNote = urls.Count < total
+                    ? $"共 {total} 张，一次最多给 {cap} 张，先给前 {urls.Count} 张。"
+                    : $"共 {urls.Count} 张，全部给出。";
+                return new VideoFramesOutcome(images, $"这是图文作品（不是视频抽帧）的图片：{countNote}", null);
+            }
+        }
+        catch (OperationCanceledException) when (ct.IsCancellationRequested)
+        {
+            throw;
+        }
+        catch (Exception ex)
+        {
+            _logger.Warning(ex, "图文取图失败：itemId={ItemId}", itemId);
+            return VideoFramesOutcome.Failed($"图文取图失败：{ex.Message}");
+        }
 
         try
         {
