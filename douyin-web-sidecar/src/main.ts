@@ -60,6 +60,7 @@ import {
 } from "./protocol.js";
 import {
   clickCommentReply,
+  clickReplyByCommentId,
   ConversationNameCache,
   findCommentInput,
   listConversations,
@@ -72,6 +73,7 @@ import {
   scrollCommentPanel,
   SITE,
   submitComment,
+  waitForCommentInput,
   clearCommentInput,
 } from "./site.js";
 
@@ -1298,7 +1300,25 @@ async function main(): Promise<void> {
         }
 
         await clickCommentReply(page, block);
-        const input = await findCommentInput(page);
+        let input: Awaited<ReturnType<typeof findCommentInput>>;
+        try {
+          input = await waitForCommentInput(page, 4_000);
+        } catch (inputError) {
+          // 2026-12-19 晚真机：坐标点 replyBox 后评论面板整个消失（快照 dataE2e 里没有 comment-item）
+          // → 改用 DOM 在带目标 commentId 的评论块里点「回复」按钮兜底，再等编辑器出现。
+          let domClicked = false;
+          if (target.commentId) {
+            domClicked = await clickReplyByCommentId(page, target.commentId).catch(() => false);
+          }
+          log.warn(
+            `comment.reply 点回复后输入框没出现（${inputError instanceof Error ? inputError.message : String(inputError)}），` +
+              `DOM 兜底点击：${domClicked ? "已点" : "没点到（评论面板可能已被关掉）"}`,
+          );
+          if (!domClicked) {
+            throw inputError;
+          }
+          input = await waitForCommentInput(page, 6_000);
+        }
         await input.click({ timeout: 5_000 }).catch(() => undefined);
         await page.waitForTimeout(300);
 

@@ -1015,6 +1015,48 @@ export async function findCommentInput(page: Page): Promise<ElementHandle> {
   return best.handle;
 }
 
+/** 等评论输入框出现（点「回复」后编辑器可能异步渲染）：轮询 findCommentInput 直到超时。 */
+export async function waitForCommentInput(page: Page, timeoutMs = 6_000): Promise<ElementHandle> {
+  const stopAt = Date.now() + timeoutMs;
+  let lastError: unknown = new Error("找不到评论输入框（「回复」没点中，或页面没进入评论态）");
+  for (;;) {
+    try {
+      return await findCommentInput(page);
+    } catch (error) {
+      lastError = error;
+    }
+    if (Date.now() >= stopAt) {
+      throw lastError instanceof Error ? lastError : new Error(String(lastError));
+    }
+    await page.waitForTimeout(250);
+  }
+}
+
+/**
+ * 用 DOM 直接点某条评论块里的「回复」按钮（按 commentId 找评论块，不靠坐标）。
+ * 2026-12-19 真机：坐标点击 replyBox 后评论面板整个消失（快照 dataE2e 里没有 comment-item）→ 用这个兜底。
+ * @returns 是否找到并点击了按钮
+ */
+export async function clickReplyByCommentId(page: Page, commentId: string): Promise<boolean> {
+  return page.evaluate((cid) => {
+    const items = Array.from(document.querySelectorAll<HTMLElement>('[data-e2e="comment-item"]'));
+    const hasCid = (el: Element): boolean => Array.from(el.attributes).some((a) => (a.value ?? "").includes(cid));
+    const item =
+      items.find((el) => hasCid(el)) ??
+      items.find((el) => Array.from(el.querySelectorAll("*")).slice(0, 80).some(hasCid));
+    if (!item) {
+      return false;
+    }
+    const btn = Array.from(item.querySelectorAll<HTMLElement>("span, div, button, p, a")).find(
+      (el) => el.children.length === 0 && (el.textContent ?? "").trim() === "回复",
+    );
+    if (!btn) {
+      return false;
+    }
+    btn.click();
+    return true;
+  }, commentId);
+}
 /** 读输入框里的当前内容（textarea 取 value，contenteditable 取 innerText）。 */
 export async function readCommentInput(input: ElementHandle): Promise<string> {
   return input.evaluate((el) => {
