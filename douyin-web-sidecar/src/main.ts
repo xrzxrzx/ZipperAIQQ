@@ -1093,6 +1093,39 @@ async function main(): Promise<void> {
   };
 
   /** 进作品页 → 做事 → **一定**回到私信页（读评论不能把入站订阅弄哑）。 */
+  /** 评论区异常时的现场快照（写进 sidecar 日志：下次再失败能直接看清是验证页 / 空面板 / 导航打断）。 */
+  const commentDiag = async (page: Page, label: string): Promise<void> => {
+    try {
+      const diag = await page.evaluate(() => {
+        const t = document.body?.innerText ?? "";
+        return {
+          href: location.href,
+          title: document.title,
+          textLen: t.length,
+          hasVerify: /验证|captcha|滑块/.test(t),
+          dataE2e: [...new Set([...document.querySelectorAll("[data-e2e]")].map((e) => e.getAttribute("data-e2e") ?? ""))].slice(0, 24),
+          tail: t.replace(/\s+/g, " ").slice(-180),
+        };
+      });
+      log.warn(`${label} 现场快照：${JSON.stringify(diag)}`);
+    } catch (error) {
+      log.warn(`${label} 现场快照失败：${error instanceof Error ? error.message : String(error)}`);
+    }
+  };
+
+  /** 等浏览器自愈重建结束：先看到 isStarted=false（recycle 中），再等它回到 true。 */
+  const waitBrowserRebuilt = async (timeoutMs: number): Promise<boolean> => {
+    const stopAt = Date.now() + timeoutMs;
+    let sawDown = false;
+    while (Date.now() < stopAt) {
+      const up = browser.isStarted;
+      if (!up) sawDown = true;
+      if (sawDown && up) return true;
+      await new Promise((resolve) => setTimeout(resolve, 400));
+    }
+    return false;
+  };
+
   const withCommentPage = async <T>(
     itemId: string,
     label: string,
@@ -1100,19 +1133,51 @@ async function main(): Promise<void> {
   ): Promise<T> => {
     // 2026-12-19：评论操作改在**独立标签页**里做 —— 不再把 /chat 私信页导航走。
     // 原因：网页版只在私信页挂 frontier-im WS；共用一页时切到作品页会让 WS 断几秒，
-    // 那几秒里到达的 @ / 互动通知会丢（没有补拉）。独立标签页让私信页的 WS 一直在线。
+    // 那几秒里到达的 @ / 互动通知会丢。独立标签页让私信页的 WS 一直在线。
     await browser.ensureChatPage(SITE.chatUrl);
-    const page = await browser.browserContext.newPage();
+
+    const runOnce = async (): Promise<T> => {
+      const page = await browser.browserContext.newPage();
+      try {
+        await openCommentPanel(page, itemId);
+        return await action(page);
+      } catch (error) {
+        await commentDiag(page, label);
+        throw error;
+      } finally {
+        await page.close().catch((error: unknown) => {
+          log.warn(`${label} 之后关闭评论页失败：${error instanceof Error ? error.message : String(error)}`);
+        });
+      }
+    };
+
     try {
-      await openCommentPanel(page, itemId);
-      return await action(page);
-    } finally {
-      await page.close().catch((error: unknown) => {
-        log.warn(`${label} 之后关闭评论页失败：${error instanceof Error ? error.message : String(error)}`);
-      });
+      return await runOnce();
+    } catch (firstError) {
+      const reason = firstError instanceof Error ? firstError.message : String(firstError);
+      // 只对「页面级」失败自愈（读不到评论块 / 上下文被导航打断 / 页面被关）；业务错误照原样抛
+      const panelBroken =
+        /评论区没能打开|读不到任何评论块|Execution context was destroyed|Target page, context or browser has been closed|frame was detached/i.test(reason);
+      if (!panelBroken) {
+        throw firstError;
+      }
+
+      // 2026-12-19 真机：同一条图文探针 8 秒出 4~40 个评论块，生产常驻页却 105 秒 0 块、第二次还报
+      // Execution context destroyed —— 判断是常驻页面反复做评论/媒体操作后不稳。关页不够，直接重建浏览器再试一次。
+      log.warn(`${label} 第一次失败（${reason}）→ 关页并请求重建浏览器后重试一次`);
+      browser.requestRebuild(`${label} 评论页异常`);
+      const rebuilt = await waitBrowserRebuilt(90_000);
+      log.warn(`${label} 浏览器自愈${rebuilt ? "完成" : "等待超时（继续用当前上下文重试）"}`);
+
+      try {
+        await browser.ensureChatPage(SITE.chatUrl);
+      } catch (error) {
+        log.warn(`${label} 重建后 ensureChatPage 失败（忽略，继续试）：${error instanceof Error ? error.message : String(error)}`);
+      }
+
+      return await runOnce();
     }
   };
-
   /** 回一条失败的结果（**必须带人话原因**：服务端会原样递给模型）。 */
   const failComment = (
     inFrame: Frame,
