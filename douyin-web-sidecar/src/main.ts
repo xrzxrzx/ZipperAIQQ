@@ -15,7 +15,7 @@
  * 鉴权：`?token=` query（与既有 sidecar 同口径：Node 内置 WebSocket 不支持自定义头）。
  */
 
-import { existsSync } from "node:fs";
+import { appendFileSync, existsSync } from "node:fs";
 import { readFile } from "node:fs/promises";
 import path from "node:path";
 import process from "node:process";
@@ -670,6 +670,44 @@ async function main(): Promise<void> {
 
   browser.onPage((page) => {
     void inbound.attach(page);
+  });
+
+  // [研究 2026-12-19] 评论发布接口侦察：旁听网页自己发出去的评论发布请求（只读，不拦截不改写）。
+  // 仅当 URL 命中 /aweme/v1/web/comment/publish 时把请求与响应摘要追加到服务器本地文件
+  // data/comment-publish-capture.jsonl（不入库）；Cookie 头不落盘。
+  const commentPublishCapturePath = path.join(path.dirname(protoPath), "..", "data", "comment-publish-capture.jsonl");
+  const captureCommentPublish = (record: Record<string, unknown>): void => {
+    try {
+      appendFileSync(commentPublishCapturePath, JSON.stringify(record) + "\\n", "utf8");
+    } catch (error) {
+      log.warn(`评论发布请求旁听落盘失败（忽略）：${error instanceof Error ? error.message : String(error)}`);
+    }
+  };
+  browser.onPage((page) => {
+    page.on("request", (request) => {
+      const url = request.url();
+      if (!url.includes("/aweme/v1/web/comment/publish")) {
+        return;
+      }
+      const headers: Record<string, string> = {};
+      for (const [k, v] of Object.entries(request.headers())) {
+        if (k.toLowerCase() !== "cookie") headers[k] = v;
+      }
+      captureCommentPublish({
+        at: new Date().toISOString(), kind: "request", method: request.method(), url, headers,
+        postData: request.postData(),
+      });
+      log.info("评论发布请求已旁听（data/comment-publish-capture.jsonl）");
+    });
+    page.on("response", (response) => {
+      if (!response.url().includes("/aweme/v1/web/comment/publish")) {
+        return;
+      }
+      const status = response.status();
+      void response.text().then((body) => {
+        captureCommentPublish({ at: new Date().toISOString(), kind: "response", status, url: response.url(), body: body.slice(0, 2000) });
+      }).catch(() => undefined);
+    });
   });
 
   // ── 出站 ──
