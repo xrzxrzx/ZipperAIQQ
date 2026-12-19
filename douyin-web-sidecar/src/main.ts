@@ -70,7 +70,6 @@ import {
   pageHealth,
   readCommentBlocks,
   readCommentInput,
-  restoreChatPage,
   scrollCommentPanel,
   SITE,
   submitComment,
@@ -622,7 +621,8 @@ async function main(): Promise<void> {
   });
 
   // ── 会话坐标（入站帧里学，出站 API 用）──
-  const conversations = new ConversationRegistry();
+  // 坐标落盘（data/conversations.json）：sidecar 重启后私聊照样发得出去，不用等对方先发一条。
+  const conversations = new ConversationRegistry(path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..", "data", "conversations.json"));
 
   // 评论发布接口路线（2026-12-19）：旁听页面自己的请求，攒 bd-ticket-guard-* / csrf / dtrait 头。
   const commentHeaders = new CommentPublishHeaders();
@@ -1101,15 +1101,17 @@ async function main(): Promise<void> {
     label: string,
     action: (page: Page) => Promise<T>,
   ): Promise<T> => {
-    const page = await browser.ensureChatPage(SITE.chatUrl);
+    // 2026-12-19：评论操作改在**独立标签页**里做 —— 不再把 /chat 私信页导航走。
+    // 原因：网页版只在私信页挂 frontier-im WS；共用一页时切到作品页会让 WS 断几秒，
+    // 那几秒里到达的 @ / 互动通知会丢（没有补拉）。独立标签页让私信页的 WS 一直在线。
+    await browser.ensureChatPage(SITE.chatUrl);
+    const page = await browser.browserContext.newPage();
     try {
       await openCommentPanel(page, itemId);
       return await action(page);
     } finally {
-      await restoreChatPage(page).catch((error: unknown) => {
-        log.warn(
-          `${label} 之后没能回到私信页（入站可能暂时收不到）：${error instanceof Error ? error.message : String(error)}`,
-        );
+      await page.close().catch((error: unknown) => {
+        log.warn(`${label} 之后关闭评论页失败：${error instanceof Error ? error.message : String(error)}`);
       });
     }
   };

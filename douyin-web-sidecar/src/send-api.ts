@@ -47,12 +47,22 @@ export interface ConversationRef {
 export class ConversationRegistry {
   private readonly map = new Map<string, ConversationRef>();
 
+  /**
+   * @param persistPath 给了就把登记表落盘到该 JSON 文件，启动时读回。
+   *   坐标只在**入站帧**里学得到；sidecar 一重启内存表就空了，私聊要等到"对方再发一条消息"才恢复
+   *   （2026-12-19 真机：部署重启后所有私聊出站都报「还没有这个会话的坐标」）。落盘后重启不再丢。
+   */
+  constructor(private readonly persistPath?: string) {
+    this.load();
+  }
+
   remember(threadId: string, ref: ConversationRef): void {
     if (!threadId || !ref.conversationId) {
       return;
     }
 
     this.map.set(threadId, { ...this.map.get(threadId), ...ref });
+    this.persist();
   }
 
   get(threadId: string): ConversationRef | undefined {
@@ -67,10 +77,53 @@ export class ConversationRegistry {
     }
 
     this.map.set(threadId, { ...current, lastSent: text.trim().slice(0, 40) });
+    this.persist();
   }
 
   get size(): number {
     return this.map.size;
+  }
+
+  /** 读回上次落盘的坐标（文件不存在 / 损坏都当空表，不抛）。 */
+  private load(): void {
+    if (!this.persistPath) {
+      return;
+    }
+
+    try {
+      const raw = JSON.parse(readFileSync(this.persistPath, "utf8")) as Record<string, unknown>;
+      if (!raw || typeof raw !== "object") {
+        return;
+      }
+
+      for (const [threadId, value] of Object.entries(raw)) {
+        const ref = value as Partial<ConversationRef> | null;
+        if (ref && typeof ref.conversationId === "string" && ref.conversationId.length > 0) {
+          this.map.set(threadId, {
+            conversationId: ref.conversationId,
+            conversationShortId: ref.conversationShortId,
+            conversationType: typeof ref.conversationType === "number" ? ref.conversationType : 1,
+            lastText: ref.lastText,
+            lastSent: ref.lastSent,
+          });
+        }
+      }
+    } catch {
+      // 首次运行没有文件 / 文件坏了：当空表
+    }
+  }
+
+  /** 落盘（失败只忽略：落不了盘不该影响出站）。 */
+  private persist(): void {
+    if (!this.persistPath) {
+      return;
+    }
+
+    try {
+      writeFileSync(this.persistPath, JSON.stringify(Object.fromEntries(this.map), null, 2), "utf8");
+    } catch {
+      // ignore
+    }
   }
 }
 
