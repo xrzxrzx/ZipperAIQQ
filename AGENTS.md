@@ -154,6 +154,23 @@ git status --porcelain -uall      # ← -uall 不能省
 
 - 若当前不在 `dev`：**停下问**，不要自行切换分支或新建分支。
 - `docs/`、`.github/`、`README.md` 等文档改动同样走 `dev`。
+### 6.4 提交要求（每次提交都照此）
+
+- **约定式提交**：`feat(scope): …` / `fix(scope): …` / `docs: …` / `chore: …` / `refactor: …` / `test: …`；标题一句话说清「改了什么、为什么」。
+- **一次提交只做一件事**：代码提交与记忆/文档提交分开；功能与回退分开（例如加功能一个提交、回退该功能另起一个 `fix:` 提交）。
+- **先自测再提交**：提交/推送前跑本地 CI（`pwsh -NoProfile -File tmp/ci-local.ps1`，六道门含 C# 测试 / sidecar 类型检查 + 单测 / 客户端构建），**全绿才提交**；提交信息里写清测试结果（如 `C# 1495 / sidecar 108`）。
+- **显式 `git add <文件…>`**：禁止 `git add -A` / `git add .`；提交后 `git status --porcelain -uall` 应为空（临时文件、探针、日志不入库）。
+- **禁止改写历史**：不 `--amend` / `rebase` / `force-push` 已推送到远端的提交；要修正就新增提交。
+- **不直接推 `main`**：AI 的代码与文档只进 `dev`；`main` 只能通过 `dev → main` 的 PR 由用户（或用户明确批准）合并。
+- **机密不入库**：服务器 IP / 账号 / token / 真实抓包里的 cookie 与签名头一律不写进提交（见 §七）。
+
+### 6.5 修 Bug 的分支规矩
+
+- **小修 / 热修**：直接在 `dev` 上改、跑 CI、写 `fix(scope): …` 提交并推送（本项目当前的实际做法）。
+- **需要独立分支修时**：先从最新 `dev` 切 `fix/<简短英文描述>`（如 `fix/comment-reply-note`）；**不得从 `main` 切修复分支**，不得把修复直接推到 `main`。
+- 修完：推 `fix/…` 分支 → 开 PR 合回 `dev`（真实 merge，不 rebase、不 squash）→ 合完删除分支；由 `dev` 再按发布流程进入 `main`。
+- 修复若对应已发布版本的回归：同样先合 `dev`；是否发补丁版（`vX.Y.Z+1`）由用户决定，AI 不自行改版本号/打 tag。
+- 切分支 / 新建分支前若当前不在 `dev`，按 §6.3 停下问，不擅自切换。
 
 
 ---
@@ -167,3 +184,19 @@ git status --porcelain -uall      # ← -uall 不能省
 - **⚠️ 模型文件不入库**：`*.onnx` 等大文件（体积可达百 MB）通过部署流程单独获取，已在 `.gitignore` 排除
 - **QQ 密码不落盘**：优先扫码登录
 - 服务端监听非 loopback 时**必须**配 token（见 §二）
+
+---
+
+## 八、发布流程（发版清单，缺一不可）
+
+> **「先部署」≠「发布」**。用户只说先部署/先上线时：只在 `dev` 提交 + 全量部署，**不改版本号、不写 CHANGELOG、不打 tag、不建 GitHub Release**；只有用户明确说「发版 / 发布 vX.Y.Z」才走下面全流程。
+
+1. **版本号 + CHANGELOG + 发布说明**：改服务端版本号（`PingAction.ServerVersion` 等，全仓一致）；更新 `CHANGELOG.md`；新建 `docs/发布/vX.Y.Z.md`。
+2. **本地 CI 六道门全绿**：`pwsh -NoProfile -File tmp/ci-local.ps1`（输出重定向到文件再读尾，避免截断）。
+3. **推 `dev` → 开 PR（`dev → main`）→ 等 GitHub CI 三关（文档 / 构建测试 / 客户端）全绿** 才合并。
+4. **真实 Merge，不 Squash**：走 PR 用 `gh pr merge --merge`（`--merge` 是 `gh` 的参数，不是 `git merge` 的）；本地等价 `git merge --no-ff`。
+5. **打附注标签并推**：`git tag -a vX.Y.Z <merge-commit> -m "ZipperAIQQ vX.Y.Z"` → `git push origin vX.Y.Z`。
+6. **建 GitHub Release（历史上漏过一次，别漏）**：`gh release create vX.Y.Z --title "ZipperAIQQ vX.Y.Z · <主题>" --notes-file docs/发布/vX.Y.Z.md --latest`。
+7. **全量部署**：`pwsh -NoProfile -File scripts/deploy-server.local.ps1`。⚠️ 不要用 `-SkipBody`：本体不停会占着 SQLite，备份校验失败会让脚本中途退出（sidecar 已被停）。记下脚本输出的备份目录（`bak-…`）与回滚命令。
+8. **发布后验收**：`POST /api` 的 `ping` 核对 `serverVersion` 为新版本号；`getPlatforms` 核对通道在线（`qqbot`、`douyin online`）；看服务端与 sidecar 日志无异常后向用户汇报（版本、提交/merge、tag、Release、备份目录、验收结果）。
+9. **发布后发现问题的修复**：按 §6.5 在 `dev` 上 `fix(…)` 提交 → 需要对外发补丁版时重复本清单（版本号 `+1`、重新走 PR/CI/tag/Release/部署）；不改写已推送的 tag 或历史。
