@@ -743,7 +743,7 @@ const NO_COMMENT_TEXTS = ["暂无评论", "还没有评论", "快来评论", "�
 export async function openCommentPanel(page: Page, itemId: string): Promise<void> {
   const wanted = `${SITE.videoUrlPrefix}${itemId}`;
   const alreadyThere =
-    page.url().includes(`/video/${itemId}`) || page.url().includes(`modal_id=${itemId}`);
+    page.url().includes(`/video/${itemId}`) || page.url().includes(`/note/${itemId}`) || page.url().includes(`modal_id=${itemId}`);
 
   if (!alreadyThere) {
     // 2026-12-19 真机：视频页 domcontentloaded 慢到 ~57 秒，60 秒的 goto 上限太紧 —— 放到 120 秒。
@@ -752,29 +752,45 @@ export async function openCommentPanel(page: Page, itemId: string): Promise<void
   }
 
   // 评论懒加载慢：等 60 秒（原 25 秒，视频页加载完往往已花掉几十秒）；服务端默认给 180+15 秒。
-  const deadline = Date.now() + 60_000;
-  let scrolled = 0;
+  // 2026-12-19 真机：图文/视频页偶发一个评论块都不渲染（同一条图文 4 次探针里 2 次 0 块；reload 后 8 秒就出 40 块）。
+  // 所以等满一轮还空 → 重新加载再等一轮。返回 "blocks"（有评论块）/ "empty"（真没有评论）/ "timeout"（还是没渲染）。
+  const waitForBlocks = async (ms: number): Promise<"blocks" | "empty" | "timeout"> => {
+    const deadline = Date.now() + ms;
+    let scrolled = 0;
+    while (Date.now() < deadline) {
+      if ((await readCommentBlocks(page)).length > 0) {
+        return "blocks";
+      }
 
-  while (Date.now() < deadline) {
-    if ((await readCommentBlocks(page)).length > 0) {
-      return;
+      // 空评论区不是故障：把「真的没有」与「没渲染出来」分开（模型据此别乱猜）
+      const body = (await page.locator("body").innerText().catch(() => "")).replace(/\s+/g, " ");
+      if (NO_COMMENT_TEXTS.some((text) => body.includes(text))) {
+        return "empty";
+      }
+
+      await clickCommentsTab(page);
+
+      // 评论懒加载：往下滚两下再看（scrolled 只用于避免无限滚）
+      if (scrolled < 6) {
+        await scrollCommentPanel(page, 1);
+        scrolled += 1;
+      }
+
+      await page.waitForTimeout(800);
     }
 
-    // 空评论区不是故障：把「真的没有」与「没渲染出来」分开（模型据此别乱猜）
-    const body = (await page.locator("body").innerText().catch(() => "")).replace(/\s+/g, " ");
-    if (NO_COMMENT_TEXTS.some((text) => body.includes(text))) {
-      return;
-    }
+    return "timeout";
+  };
 
-    await clickCommentsTab(page);
+  if ((await waitForBlocks(60_000)) !== "timeout") {
+    return;
+  }
 
-    // 评论懒加载：往下滚两下再看（scrolled 只用于避免无限滚）
-    if (scrolled < 6) {
-      await scrollCommentPanel(page, 1);
-      scrolled += 1;
-    }
-
-    await page.waitForTimeout(800);
+  // 第一轮超时：重新加载页面（等价于重开作品页）再等一轮
+  await page.reload({ waitUntil: "domcontentloaded", timeout: 120_000 }).catch(() => undefined);
+  await page.waitForTimeout(2_000);
+  if ((await waitForBlocks(45_000)) !== "timeout") {
+    return;
   }
 
   throw new Error(
