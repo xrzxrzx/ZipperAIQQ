@@ -1324,12 +1324,15 @@ async function main(): Promise<void> {
 
         // ⚠️ 实测踩过的坑：点「回复」后输入框自带 `@某人`，覆盖式写入会把它冲掉 ⇒ 变成顶层评论
         const prefix = await readCommentInput(input);
-        if (!hasAtPrefix(prefix)) {
+        // 2026-12-19 晚真机：新版回复编辑器（Draft 的 div[contenteditable]）点「回复」后本来就是空的（"\n"），
+        // 不再自动塞 `@某人` 前缀 —— 回复关系由「点了哪条评论的回复」+ reply_id 维持。
+        // 旧版 textarea 才会带 @ 前缀。所以：带 @ 前缀 → 照旧保留；空 → 放行（不强行要 @）；其他内容 → 还是停。
+        const hadAtPrefix = hasAtPrefix(prefix);
+        if (!hadAtPrefix && collapse(prefix).length > 0) {
           return {
             ok: false as const,
             code: "no_at_prefix",
-            error:
-              "点「回复」后输入框里没有 @ 前缀：这样发出去会变成一条独立评论而不是回复，已停止（什么都没发）。",
+            error: `点「回复」后输入框里有意外内容（不是 @ 前缀也不是空）：「${collapse(prefix).slice(0, 40)}」——已停止，什么都没发。`,
           };
         }
 
@@ -1339,14 +1342,15 @@ async function main(): Promise<void> {
         await page.waitForTimeout(300);
 
         const filled = await readCommentInput(input);
-        if (!hasAtPrefix(filled) || !collapse(filled).includes(collapse(text).slice(0, 6))) {
+        const bodyOk = collapse(filled).includes(collapse(text).slice(0, 6));
+        const prefixOk = !hadAtPrefix || hasAtPrefix(filled);
+        if (!prefixOk || !bodyOk) {
           return {
             ok: false as const,
             code: "input",
-            error: `输入框内容不对（@ 前缀或正文丢了），已停止：当前是「${collapse(filled).slice(0, 60)}」`,
+            error: `输入框内容不对（正文丢了/前缀变了），已停止：当前是「${collapse(filled).slice(0, 60)}」`,
           };
         }
-
         if (!commit) {
           await clearCommentInput(page);
           await page.keyboard.press("Escape");
@@ -1355,7 +1359,7 @@ async function main(): Promise<void> {
             dryRun: true,
             matchedBy: hit.matchedBy,
             filled: collapse(filled),
-            note: "干跑：已点开回复、写入并校验 @ 前缀，但没有提交（对方看不到任何东西）",
+            note: "干跑：已点开回复、写入并校验正文（带 @ 前缀的布局会保留前缀），但没有提交（对方看不到任何东西）",
           };
         }
 
