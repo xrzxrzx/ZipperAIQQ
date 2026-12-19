@@ -49,7 +49,10 @@ public sealed class DouyinCommentService : ICommentReader, ICommentReplier
     private const int MaxReplyChars = 300;
 
     private readonly IDouyinCommentSource _source;
-    private readonly DouyinCommentOptions _options;
+    /// <summary>
+    /// 每次现取当前配置：客户端在「第三方平台 → 抖音」里改了开关 / 配额并保存后立即生效，不必重启。
+    /// </summary>
+    private readonly Func<DouyinCommentOptions> _optionsProvider;
     private readonly IWriteGate _gate;
     private readonly IOwnerLookup? _owner;
     private readonly ILogger _logger;
@@ -60,28 +63,52 @@ public sealed class DouyinCommentService : ICommentReader, ICommentReplier
         IWriteGate gate,
         ILogger logger,
         IOwnerLookup? owner = null)
+        : this(source, () => options, gate, logger, owner)
+    {
+    }
+
+    /// <summary>
+    /// 用运行期可热更新的配置（DI 走这个）：每次都读 <see cref="DouyinOptionsService.Current"/> 的评论段。
+    /// </summary>
+    public DouyinCommentService(
+        IDouyinCommentSource source,
+        DouyinOptionsService optionsService,
+        IWriteGate gate,
+        ILogger logger,
+        IOwnerLookup? owner = null)
+        : this(source, () => optionsService.Current.Comment, gate, logger, owner)
+    {
+        ArgumentNullException.ThrowIfNull(optionsService);
+    }
+
+    private DouyinCommentService(
+        IDouyinCommentSource source,
+        Func<DouyinCommentOptions> optionsProvider,
+        IWriteGate gate,
+        ILogger logger,
+        IOwnerLookup? owner)
     {
         ArgumentNullException.ThrowIfNull(source);
-        ArgumentNullException.ThrowIfNull(options);
+        ArgumentNullException.ThrowIfNull(optionsProvider);
         ArgumentNullException.ThrowIfNull(gate);
         ArgumentNullException.ThrowIfNull(logger);
 
         _source = source;
-        _options = options;
+        _optionsProvider = optionsProvider;
         _gate = gate;
         _logger = logger;
         _owner = owner;
     }
 
     /// <inheritdoc />
-    public bool CanRead => _options.Enabled && _source.IsReady;
+    public bool CanRead => _optionsProvider().Enabled && _source.IsReady;
 
     /// <inheritdoc />
     public string UnavailableReason
     {
         get
         {
-            if (!_options.Enabled)
+            if (!_optionsProvider().Enabled)
             {
                 return "读评论没开（douyin.commentEnabled=false）。";
             }
@@ -101,9 +128,10 @@ public sealed class DouyinCommentService : ICommentReader, ICommentReplier
             throw new InvalidOperationException(UnavailableReason);
         }
 
-        var maxPages = Math.Clamp(pages > 0 ? pages : _options.MaxPages, 1, HardMaxPages);
-        var maxComments = Math.Clamp(limit > 0 ? limit : _options.MaxComments, 1, HardMaxComments);
-        var timeoutMs = Math.Clamp(_options.TimeoutSeconds, 5, 180) * 1000;
+        var options = _optionsProvider();
+        var maxPages = Math.Clamp(pages > 0 ? pages : options.MaxPages, 1, HardMaxPages);
+        var maxComments = Math.Clamp(limit > 0 ? limit : options.MaxComments, 1, HardMaxComments);
+        var timeoutMs = Math.Clamp(options.TimeoutSeconds, 5, 180) * 1000;
 
         var list = await _source
             .ListAsync(itemId, maxPages, maxComments, timeoutMs, ct)
@@ -152,14 +180,15 @@ public sealed class DouyinCommentService : ICommentReader, ICommentReplier
     // ─────────────────────────── 写：回一条评论（G3 闸门） ───────────────────────────
 
     /// <inheritdoc />
-    public bool CanReply => CanRead && _options.WriteEnabled;
+    public bool CanReply => CanRead && _optionsProvider().WriteEnabled;
 
     /// <inheritdoc />
     public string ReplyUnavailableReason
     {
         get
         {
-            if (!_options.Enabled)
+            var options = _optionsProvider();
+            if (!options.Enabled)
             {
                 return "读评论没开（douyin.commentEnabled=false）。";
             }
@@ -169,7 +198,7 @@ public sealed class DouyinCommentService : ICommentReader, ICommentReplier
                 return _source.NotReadyReason;
             }
 
-            return _options.WriteEnabled
+            return options.WriteEnabled
                 ? string.Empty
                 : "回评论没开（douyin.commentWriteEnabled=false）：写回复默认关闭，打开后才受日配额约束。";
         }
@@ -205,11 +234,12 @@ public sealed class DouyinCommentService : ICommentReader, ICommentReplier
                 $"回复太长（{text.Length} 字 > 上限 {MaxReplyChars} 字）：写短一点再发。");
         }
 
+        var options = _optionsProvider();
         var quota = new WriteQuota(
             Action: ReplyAction,
-            PerDay: _options.ReplyPerDay,
-            MinIntervalMs: Math.Max(0, _options.ReplyIntervalSeconds) * 1000,
-            OncePerTarget: _options.ReplyOncePerTarget);
+            PerDay: options.ReplyPerDay,
+            MinIntervalMs: Math.Max(0, options.ReplyIntervalSeconds) * 1000,
+            OncePerTarget: options.ReplyOncePerTarget);
 
         var targetKey = TargetKeyOf(request);
         var now = DateTimeOffset.UtcNow;
@@ -230,7 +260,7 @@ public sealed class DouyinCommentService : ICommentReader, ICommentReplier
             }
         }
 
-        var timeoutMs = Math.Clamp(_options.TimeoutSeconds, 5, 180) * 1000;
+        var timeoutMs = Math.Clamp(options.TimeoutSeconds, 5, 180) * 1000;
 
         DouyinCommentReplyResult result;
         try

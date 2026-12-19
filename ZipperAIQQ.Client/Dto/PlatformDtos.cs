@@ -155,6 +155,38 @@ public sealed class DouyinPlatformDto
     /// <summary>浏览器体征（<c>browser.state</c>）；旧 sidecar / im 底座时为 null。</summary>
     [JsonPropertyName("browser")]
     public DouyinBrowserDto? Browser { get; set; }
+
+    /// <summary>评论区回复（开关 + 配额）；旧服务端不返回 → null（按默认值显示）。</summary>
+    [JsonPropertyName("comment")]
+    public DouyinCommentSettingsDto? Comment { get; set; }
+}
+
+/// <summary>评论区回复设置（<c>getPlatforms.douyin.comment</c>）：客户端「抖音」页可改，保存即生效。</summary>
+public sealed class DouyinCommentSettingsDto
+{
+    /// <summary>回评论写开关（关 = 回评论工具不出现）。</summary>
+    [JsonPropertyName("writeEnabled")]
+    public bool WriteEnabled { get; set; }
+
+    /// <summary>是否记录评论区的 @ 通知。</summary>
+    [JsonPropertyName("noticeEnabled")]
+    public bool NoticeEnabled { get; set; }
+
+    /// <summary>收到评论 @ 时是否投给 Agent 自动回（需同时打开写开关）。</summary>
+    [JsonPropertyName("noticeAutoReplyEnabled")]
+    public bool NoticeAutoReplyEnabled { get; set; }
+
+    /// <summary>评论回复日配额。</summary>
+    [JsonPropertyName("replyPerDay")]
+    public int ReplyPerDay { get; set; } = 10;
+
+    /// <summary>两次评论回复的最小间隔（秒）。</summary>
+    [JsonPropertyName("replyIntervalSeconds")]
+    public int ReplyIntervalSeconds { get; set; } = 30;
+
+    /// <summary>同一个人是否只回一次。</summary>
+    [JsonPropertyName("replyOncePerTarget")]
+    public bool ReplyOncePerTarget { get; set; } = true;
 }
 
 /// <summary>浏览器体征（<c>getPlatforms.douyin.browser</c>）。</summary>
