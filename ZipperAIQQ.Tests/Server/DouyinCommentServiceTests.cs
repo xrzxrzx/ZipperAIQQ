@@ -238,7 +238,7 @@ public sealed class DouyinCommentServiceTests
     }
 
     [Fact]
-    public async Task Reply_target_key_prefers_the_author_for_once_per_person()
+    public async Task Reply_target_key_prefers_the_comment_id_for_once_per_comment()
     {
         var gate = new FakeGate();
 
@@ -246,7 +246,7 @@ public sealed class DouyinCommentServiceTests
         await service.ReplyAsync(new CommentReplyRequest(
             ItemId, "在的", CommentId: "7412345678901234567", Author: " 拉链 "));
 
-        Assert.Equal("a:拉链", Assert.Single(gate.Records).Target);
+        Assert.Equal("c:7412345678901234567", Assert.Single(gate.Records).Target);
     }
 
     [Fact]

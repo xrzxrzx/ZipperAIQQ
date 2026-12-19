@@ -321,19 +321,28 @@ public sealed class DouyinCommentService : ICommentReader, ICommentReplier
     }
 
     /// <summary>
-    /// 配额键：优先**作者**（「同人一次」按人算），其次**评论 id**（同一条只回一次）。
+    /// 配额键：**评论 id 优先**（同一条评论只回一次）；没有评论 id 时才退回「视频 id + 作者」。
     /// </summary>
+    /// <remarks>
+    /// 2026-12-19 真机：旧口径是「作者优先」——同一主人不同评论/不同视频的 @，只要带了 author
+    /// 就撞上旧的 `a:拉链` 记录被「同一目标已写过」误拦（不带 author 时又是 `c:…`，两种结果）。
+    /// 现在以评论 id 为准；没有 id 时把作者限定在作品内，避免跨评论互相污染。
+    /// </remarks>
     private static string TargetKeyOf(CommentReplyRequest request)
     {
-        if (!string.IsNullOrWhiteSpace(request.Author))
+        if (!string.IsNullOrWhiteSpace(request.CommentId))
         {
-            return $"a:{request.Author.Trim()}";
+            return $"c:{request.CommentId.Trim()}";
         }
 
-        return !string.IsNullOrWhiteSpace(request.CommentId)
-            ? $"c:{request.CommentId.Trim()}"
-            : "unknown";
+        if (!string.IsNullOrWhiteSpace(request.Author))
+        {
+            return $"a:{request.ItemId.Trim()}:{request.Author.Trim()}";
+        }
+
+        return "unknown";
     }
+
 
     /// <summary>把底座的一条评论映射成给模型看的形状（截断 + <c>@主人</c> 判定）。</summary>
     private static CommentItem Map(
