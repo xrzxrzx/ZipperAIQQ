@@ -1113,19 +1113,6 @@ async function main(): Promise<void> {
     }
   };
 
-  /** 等浏览器自愈重建结束：先看到 isStarted=false（recycle 中），再等它回到 true。 */
-  const waitBrowserRebuilt = async (timeoutMs: number): Promise<boolean> => {
-    const stopAt = Date.now() + timeoutMs;
-    let sawDown = false;
-    while (Date.now() < stopAt) {
-      const up = browser.isStarted;
-      if (!up) sawDown = true;
-      if (sawDown && up) return true;
-      await new Promise((resolve) => setTimeout(resolve, 400));
-    }
-    return false;
-  };
-
   const withCommentPage = async <T>(
     itemId: string,
     label: string,
@@ -1164,17 +1151,28 @@ async function main(): Promise<void> {
 
       // 2026-12-19 真机：同一条图文探针 8 秒出 4~40 个评论块，生产常驻页却 105 秒 0 块、第二次还报
       // Execution context destroyed —— 判断是常驻页面反复做评论/媒体操作后不稳。关页不够，直接重建浏览器再试一次。
-      log.warn(`${label} 第一次失败（${reason}）→ 关页并请求重建浏览器后重试一次`);
-      browser.requestRebuild(`${label} 评论页异常`);
-      const rebuilt = await waitBrowserRebuilt(90_000);
-      log.warn(`${label} 浏览器自愈${rebuilt ? "完成" : "等待超时（继续用当前上下文重试）"}`);
+      log.warn(`${label} 第一次失败（${reason}）→ 关页并直接重建浏览器（await recycle）后重试一次`);
 
-      try {
-        await browser.ensureChatPage(SITE.chatUrl);
-      } catch (error) {
-        log.warn(`${label} 重建后 ensureChatPage 失败（忽略，继续试）：${error instanceof Error ? error.message : String(error)}`);
+      // 2026-12-19 晚：原来用 requestRebuild（延迟调度）+ 轮询 isStarted 会过早返回 —— context 刚建、
+      // ensureChatPage 还没完成时就重试，撞上 ERR_ABORTED；随后排期的重建又把并发请求打断。
+      // 现在直接 await browser.recycle：它内部 await ensureChatPage，成功才返回、失败会 throw，我们自己最多再试一次。
+      let rebuilt = false;
+      for (let attempt = 1; attempt <= 2 && !rebuilt; attempt += 1) {
+        try {
+          await browser.recycle(`${label} 评论页异常（第${attempt}次）`, SITE.chatUrl);
+          rebuilt = true;
+        } catch (error) {
+          const msg = error instanceof Error ? error.message : String(error);
+          log.warn(`${label} 浏览器重建第 ${attempt} 次失败：${msg}`);
+          if (attempt < 2) {
+            await new Promise((resolve) => setTimeout(resolve, 1500));
+          }
+        }
       }
-
+      if (!rebuilt) {
+        throw new Error(`${label} 失败：${reason}；随后浏览器重建两次都没成功`);
+      }
+      log.warn(`${label} 浏览器重建完成，重试一次`);
       return await runOnce();
     }
   };
