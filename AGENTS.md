@@ -191,9 +191,14 @@ git status --porcelain -uall      # ← -uall 不能省
 
 > **「先部署」≠「发布」**。用户只说先部署/先上线时：只在 `dev` 提交 + 全量部署，**不改版本号、不写 CHANGELOG、不打 tag、不建 GitHub Release**；只有用户明确说「发版 / 发布 vX.Y.Z」才走下面全流程。
 
-1. **版本号 + CHANGELOG + 发布说明**：改服务端版本号（`PingAction.ServerVersion` 等，全仓一致）；更新 `CHANGELOG.md`；新建 `docs/发布/vX.Y.Z.md`。
+1. **版本号 + CHANGELOG + 发布说明**：改服务端版本号（`PingAction.ServerVersion`，全仓一致；发版前用 `git grep` 确认没有遗漏的旧版本号）；更新 `CHANGELOG.md`（新增 `## [vX.Y.Z] - 日期` 段）；新建 `docs/发布/vX.Y.Z.md`（主题、修了什么、升级注意、验收口径）。发版提交信息写清版本号变更与本地 CI 结果（例 `release: v0.7.3 · <主题>`）。
 2. **本地 CI 六道门全绿**：`pwsh -NoProfile -File tmp/ci-local.ps1`（输出重定向到文件再读尾，避免截断）。
-3. **推 `dev` → 开 PR（`dev → main`）→ 等 GitHub CI 三关（文档 / 构建测试 / 客户端）全绿** 才合并。
+3. **推 `dev` → 开 PR（`dev → main`）**。**合并之前必须先「看一眼」**：
+   - 看 PR 的 diff 概要 / `git log origin/main..dev` 与 `git diff --stat`，确认没有夹带无关或未完成的改动；
+   - 等 **GitHub CI 三关（文档 / 构建测试 / 客户端）全绿**；
+   - 等 **GitHub Copilot 的 PR 评审反馈**（它可能需要几分钟才出现，用 `gh pr view <n> --json reviews,comments` / `gh api repos/{owner}/{repo}/pulls/<n>/comments` 轮询；用户也明确要求看它有没有报 bug）；
+   - **逐条核实 Copilot 的反馈**：属实的问题（bug / 回归）修掉并重新走 CI；不属实的也要在 PR 里回复说明原因，不得无视。
+   - 以上都过了才合并。
 4. **真实 Merge，不 Squash**：走 PR 用 `gh pr merge --merge`（`--merge` 是 `gh` 的参数，不是 `git merge` 的）；本地等价 `git merge --no-ff`。
 5. **打附注标签并推**：`git tag -a vX.Y.Z <merge-commit> -m "ZipperAIQQ vX.Y.Z"` → `git push origin vX.Y.Z`。
 6. **建 GitHub Release（历史上漏过一次，别漏）**：`gh release create vX.Y.Z --title "ZipperAIQQ vX.Y.Z · <主题>" --notes-file docs/发布/vX.Y.Z.md --latest`。
