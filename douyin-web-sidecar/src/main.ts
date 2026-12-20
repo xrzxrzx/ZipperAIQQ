@@ -60,6 +60,7 @@ import {
 } from "./protocol.js";
 import {
   clickCommentReply,
+  clickReplyByCommentId,
   ConversationNameCache,
   findCommentInput,
   listConversations,
@@ -69,10 +70,10 @@ import {
   pageHealth,
   readCommentBlocks,
   readCommentInput,
-  restoreChatPage,
   scrollCommentPanel,
   SITE,
   submitComment,
+  waitForCommentInput,
   clearCommentInput,
 } from "./site.js";
 
@@ -146,6 +147,9 @@ const COMMENT_HARD_LIMITS = {
   /** 单次评论请求的超时。 */
   timeoutMs: 90_000,
 } as const;
+
+/** 回评论时找目标评论最多往下滚几轮（每轮 2 步，每步 900px；对齐 comment.list 的翻页上限）。 */
+const REPLY_SEARCH_ROUNDS = 40;
 
 async function loadConfig(log: Logger): Promise<SidecarConfig> {
   const fromEnv = str(process.env.ZIPPER_DOUYIN_WEB_CONFIG);
@@ -618,7 +622,10 @@ async function main(): Promise<void> {
   });
 
   // ── 会话坐标（入站帧里学，出站 API 用）──
-  const conversations = new ConversationRegistry();
+  // 坐标落盘（data/conversations.json）：sidecar 重启后私聊照样发得出去，不用等对方先发一条。
+  const conversations = new ConversationRegistry(path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..", "data", "conversations.json"));
+
+  // 评论发布接口路线（2026-12-19）：旁听页面自己的请求，攒 bd-ticket-guard-* / csrf / dtrait 头。
 
   // ── 出站 API（页面上下文里 fetch）──
   const protoPath = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..", "proto", "im.proto");
@@ -1050,24 +1057,94 @@ async function main(): Promise<void> {
   };
 
   /** 进作品页 → 做事 → **一定**回到私信页（读评论不能把入站订阅弄哑）。 */
+  /** 评论区异常时的现场快照（写进 sidecar 日志：下次再失败能直接看清是验证页 / 空面板 / 导航打断）。 */
+  const commentDiag = async (page: Page, label: string): Promise<void> => {
+    try {
+      const diag = await page.evaluate(() => {
+        const t = document.body?.innerText ?? "";
+        return {
+          href: location.href,
+          title: document.title,
+          textLen: t.length,
+          hasVerify: /验证|captcha|滑块/.test(t),
+          dataE2e: [...new Set([...document.querySelectorAll("[data-e2e]")].map((e) => e.getAttribute("data-e2e") ?? ""))].slice(0, 24),
+          tail: t.replace(/\s+/g, " ").slice(-180),
+        };
+      });
+      log.warn(`${label} 现场快照：${JSON.stringify(diag)}`);
+    } catch (error) {
+      log.warn(`${label} 现场快照失败：${error instanceof Error ? error.message : String(error)}`);
+    }
+  };
+
   const withCommentPage = async <T>(
     itemId: string,
     label: string,
     action: (page: Page) => Promise<T>,
+    deadlineAt?: number,
   ): Promise<T> => {
-    const page = await browser.ensureChatPage(SITE.chatUrl);
+    // 2026-12-19：评论操作改在**独立标签页**里做 —— 不再把 /chat 私信页导航走。
+    // 原因：网页版只在私信页挂 frontier-im WS；共用一页时切到作品页会让 WS 断几秒，
+    // 那几秒里到达的 @ / 互动通知会丢。独立标签页让私信页的 WS 一直在线。
+    await browser.ensureChatPage(SITE.chatUrl);
+
+    const runOnce = async (): Promise<T> => {
+      const page = await browser.browserContext.newPage();
+      try {
+        await openCommentPanel(page, itemId, deadlineAt);
+        return await action(page);
+      } catch (error) {
+        await commentDiag(page, label);
+        throw error;
+      } finally {
+        await page.close().catch((error: unknown) => {
+          log.warn(`${label} 之后关闭评论页失败：${error instanceof Error ? error.message : String(error)}`);
+        });
+      }
+    };
+
     try {
-      await openCommentPanel(page, itemId);
-      return await action(page);
-    } finally {
-      await restoreChatPage(page).catch((error: unknown) => {
-        log.warn(
-          `${label} 之后没能回到私信页（入站可能暂时收不到）：${error instanceof Error ? error.message : String(error)}`,
-        );
-      });
+      return await runOnce();
+    } catch (firstError) {
+      const reason = firstError instanceof Error ? firstError.message : String(firstError);
+      // 只对「页面级」失败自愈（读不到评论块 / 上下文被导航打断 / 页面被关）；业务错误照原样抛
+      const panelBroken =
+        /评论区没能打开|读不到任何评论块|Execution context was destroyed|Target page, context or browser has been closed|frame was detached/i.test(reason);
+      if (!panelBroken) {
+        throw firstError;
+      }
+      if (deadlineAt !== undefined && Date.now() + 25_000 > deadlineAt) {
+        log.warn(`${label} 剩余时间不足以重建浏览器（deadline 将近），不再重试：${reason}`);
+        throw firstError;
+      }
+
+      // 2026-12-19 真机：同一条图文探针 8 秒出 4~40 个评论块，生产常驻页却 105 秒 0 块、第二次还报
+      // Execution context destroyed —— 判断是常驻页面反复做评论/媒体操作后不稳。关页不够，直接重建浏览器再试一次。
+      log.warn(`${label} 第一次失败（${reason}）→ 关页并直接重建浏览器（await recycle）后重试一次`);
+
+      // 2026-12-19 晚：原来用 requestRebuild（延迟调度）+ 轮询 isStarted 会过早返回 —— context 刚建、
+      // ensureChatPage 还没完成时就重试，撞上 ERR_ABORTED；随后排期的重建又把并发请求打断。
+      // 现在直接 await browser.recycle：它内部 await ensureChatPage，成功才返回、失败会 throw，我们自己最多再试一次。
+      let rebuilt = false;
+      for (let attempt = 1; attempt <= 2 && !rebuilt; attempt += 1) {
+        try {
+          await browser.recycle(`${label} 评论页异常（第${attempt}次）`, SITE.chatUrl);
+          rebuilt = true;
+        } catch (error) {
+          const msg = error instanceof Error ? error.message : String(error);
+          log.warn(`${label} 浏览器重建第 ${attempt} 次失败：${msg}`);
+          if (attempt < 2) {
+            await new Promise((resolve) => setTimeout(resolve, 1500));
+          }
+        }
+      }
+      if (!rebuilt) {
+        throw new Error(`${label} 失败：${reason}；随后浏览器重建两次都没成功`);
+      }
+      log.warn(`${label} 浏览器重建完成，重试一次`);
+      return await runOnce();
     }
   };
-
   /** 回一条失败的结果（**必须带人话原因**：服务端会原样递给模型）。 */
   const failComment = (
     inFrame: Frame,
@@ -1162,14 +1239,20 @@ async function main(): Promise<void> {
       return;
     }
 
+    // 服务端等 result 的时限（commentTimeoutSeconds）随帧下发；留 5 秒余量，超时前必须停手（别在服务端记失败后又真发出去）
+    const frameTimeoutMs = num(inFrame.data?.timeoutMs);
+    const deadlineAt = Date.now() + (frameTimeoutMs !== undefined && frameTimeoutMs > 0 ? frameTimeoutMs : 180_000) - 5_000;
+
     try {
       const outcome = await withCommentPage(itemId, "comment.reply", async (page) => {
+        // 找目标评论：评论区是懒加载 + 虚拟滚动，目标可能排在很后面。
+        // 2026-12-19 真机：主人的 @ 是第 66 条，旧逻辑只往下滚 3 步就报「找不到这条评论」；
+        // 现在像 comment.list 一样边滚边找（最多 REPLY_SEARCH_ROUNDS 轮 × 每轮 2 步）。
         let blocks = await readCommentBlocks(page);
         let hit = pickCommentTarget(blocks, target);
 
-        // 没命中就往下滚几屏再找一次：目标可能在后面的楼层
-        if (hit.index < 0) {
-          await scrollCommentPanel(page, 3);
+        for (let round = 0; hit.index < 0 && round < REPLY_SEARCH_ROUNDS; round += 1) {
+          await scrollCommentPanel(page, 2);
           blocks = await readCommentBlocks(page);
           hit = pickCommentTarget(blocks, target);
         }
@@ -1188,18 +1271,39 @@ async function main(): Promise<void> {
         }
 
         await clickCommentReply(page, block);
-        const input = await findCommentInput(page);
+        let input: Awaited<ReturnType<typeof findCommentInput>>;
+        try {
+          input = await waitForCommentInput(page, 4_000);
+        } catch (inputError) {
+          // 2026-12-19 晚真机：坐标点 replyBox 后评论面板整个消失（快照 dataE2e 里没有 comment-item）
+          // → 改用 DOM 在带目标 commentId 的评论块里点「回复」按钮兜底，再等编辑器出现。
+          let domClicked = false;
+          if (target.commentId) {
+            domClicked = await clickReplyByCommentId(page, target.commentId).catch(() => false);
+          }
+          log.warn(
+            `comment.reply 点回复后输入框没出现（${inputError instanceof Error ? inputError.message : String(inputError)}），` +
+              `DOM 兜底点击：${domClicked ? "已点" : "没点到（评论面板可能已被关掉）"}`,
+          );
+          if (!domClicked) {
+            throw inputError;
+          }
+          input = await waitForCommentInput(page, 6_000);
+        }
         await input.click({ timeout: 5_000 }).catch(() => undefined);
         await page.waitForTimeout(300);
 
         // ⚠️ 实测踩过的坑：点「回复」后输入框自带 `@某人`，覆盖式写入会把它冲掉 ⇒ 变成顶层评论
         const prefix = await readCommentInput(input);
-        if (!hasAtPrefix(prefix)) {
+        // 2026-12-19 晚真机：新版回复编辑器（Draft 的 div[contenteditable]）点「回复」后本来就是空的（"\n"），
+        // 不再自动塞 `@某人` 前缀 —— 回复关系由「点了哪条评论的回复」+ reply_id 维持。
+        // 旧版 textarea 才会带 @ 前缀。所以：带 @ 前缀 → 照旧保留；空 → 放行（不强行要 @）；其他内容 → 还是停。
+        const hadAtPrefix = hasAtPrefix(prefix);
+        if (!hadAtPrefix && collapse(prefix).length > 0) {
           return {
             ok: false as const,
             code: "no_at_prefix",
-            error:
-              "点「回复」后输入框里没有 @ 前缀：这样发出去会变成一条独立评论而不是回复，已停止（什么都没发）。",
+            error: `点「回复」后输入框里有意外内容（不是 @ 前缀也不是空）：「${collapse(prefix).slice(0, 40)}」——已停止，什么都没发。`,
           };
         }
 
@@ -1209,14 +1313,15 @@ async function main(): Promise<void> {
         await page.waitForTimeout(300);
 
         const filled = await readCommentInput(input);
-        if (!hasAtPrefix(filled) || !collapse(filled).includes(collapse(text).slice(0, 6))) {
+        const bodyOk = collapse(filled).includes(collapse(text).slice(0, 6));
+        const prefixOk = !hadAtPrefix || hasAtPrefix(filled);
+        if (!prefixOk || !bodyOk) {
           return {
             ok: false as const,
             code: "input",
-            error: `输入框内容不对（@ 前缀或正文丢了），已停止：当前是「${collapse(filled).slice(0, 60)}」`,
+            error: `输入框内容不对（正文丢了/前缀变了），已停止：当前是「${collapse(filled).slice(0, 60)}」`,
           };
         }
-
         if (!commit) {
           await clearCommentInput(page);
           await page.keyboard.press("Escape");
@@ -1225,7 +1330,15 @@ async function main(): Promise<void> {
             dryRun: true,
             matchedBy: hit.matchedBy,
             filled: collapse(filled),
-            note: "干跑：已点开回复、写入并校验 @ 前缀，但没有提交（对方看不到任何东西）",
+            note: "干跑：已点开回复、写入并校验正文（带 @ 前缀的布局会保留前缀），但没有提交（对方看不到任何东西）",
+          };
+        }
+
+        if (Date.now() >= deadlineAt) {
+          return {
+            ok: false as const,
+            code: "timeout",
+            error: "已超过服务端等待时限，未提交（避免服务端已记超时后再发出造成重复回复）。",
           };
         }
 
@@ -1255,7 +1368,7 @@ async function main(): Promise<void> {
             ? "已回读确认：这条回复出现在评论区"
             : "已提交，但没在页面上回读到（可能还在加载）：别断言对方一定看到了",
         };
-      });
+      }, deadlineAt);
 
       if (!outcome.ok) {
         log.warn(`comment.reply 失败（code=${outcome.code}）：${outcome.error}`);

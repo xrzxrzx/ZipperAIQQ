@@ -3,6 +3,25 @@
 本项目遵循 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，
 版本号遵循 [语义化版本](https://semver.org/lang/zh-CN/)。
 
+## [0.7.3] - 2026-12-20
+
+完整的发布说明见 [`docs/发布/v0.7.3.md`](docs/发布/v0.7.3.md)。
+
+### Added
+- **评论区回复设置客户端可配**：写入开关 / 通知开关 / 自动回开关 / 日配额 / 最小间隔 / 同一目标只回一次 / 评论超时，`saveDouyin` 保存即生效
+- **图文作品（note）适配**：`douyin_video` 识别图文后下载图片字节以视觉输入交给模型（不再把配乐 mp3 当视频）；`douyin_transcript` 对图文明确「无语音可转写」
+- **评论页失败诊断快照**：读不到评论块时记录 URL / 标题 / 正文长度 / 是否验证页 / `data-e2e` 列表，便于排查
+
+### Fixed
+- **回评论 DOM 流程**：点「回复」后轮询等输入框、DOM 点击兜底、允许新版 Draft 编辑器空前缀（不再被 `@` 前缀校验误拦）；评论操作改独立标签页，不再切断 `/chat` 入站 WS；搜索目标评论最多 40 轮
+- **评论页偶发读不到评论块**：`openCommentPanel` 首轮超时后 reload 再等一轮；`withCommentPage` 页面级失败时 `await browser.recycle` 重建浏览器并重试一次
+- **写闸门**：配额 / 间隔 / 最早时间只统计成功写（`Ok=1`），修「越重试越被拒」死循环；目标键改为 `commentId` 优先（`c:<id>`），没有 id 时用 `作品 id + 作者`，修跨评论误拦
+- **抖音私聊坐标**：`ConversationRegistry` 落盘到 `data/conversations.json`，sidecar 重启后不丢（重启后首次仍要一条入站消息种下坐标）
+- 新增 `docs/03-设计/评论回复-API弃用说明.md`（为何停用 `comment/publish` API，改走 DOM 原生提交）；`AGENTS.md` 补 §6.4 提交要求、§6.5 修 Bug 分支规矩、§八 发布流程
+
+- **按 Copilot PR #22 评审修复**：移除 API 研究期遗留的评论发布旁听落盘（`comment-publish-capture.jsonl`：含签名头与正文）；`comment.reply` 由服务端下发的 `timeoutMs` 约束全程 deadline（等待/重载/自愈按剩余时间裁剪，超时前未提交即放弃，避免服务端已记失败后又发出造成重复）；客户端文案改为「同一条评论只回一次（换一条评论可再回）」
+### Changed
+- `comment.reply` 停用 `comment/publish` 接口直发（能发但被风控、被回复人不可见/无通知）；`comment-api.ts` 保留为研究模块，生产不调用
 ## [0.7.2] - 2026-12-15
 
 完整的发布说明见 [`docs/发布/v0.7.2.md`](docs/发布/v0.7.2.md)。

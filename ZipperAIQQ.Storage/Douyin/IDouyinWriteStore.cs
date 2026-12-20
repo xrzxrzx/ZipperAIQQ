@@ -12,13 +12,13 @@ public interface IDouyinWriteStore
     /// <summary>追加一条（返回新行 id）。**失败也要写**（被闸门拒绝也算事实）。</summary>
     Task<long> AppendAsync(DouyinWriteAction action, CancellationToken ct = default);
 
-    /// <summary>某动作在窗口内的条数（配额用）。</summary>
+    /// <summary>某动作在窗口内**成功**（<c>Ok=1</c>）的条数（配额用）；被拒/失败的留痕（<c>Ok=0</c>）只供核账，不占配额。</summary>
     Task<int> CountSinceAsync(string action, DateTimeOffset since, CancellationToken ct = default);
 
-    /// <summary>某动作在窗口内**最早**的一条时间（算「配额什么时候回血」用）。</summary>
+    /// <summary>某动作在窗口内**最早一条成功写**的时间（算「配额什么时候回血」用）。</summary>
     Task<DateTimeOffset?> OldestSinceAsync(string action, DateTimeOffset since, CancellationToken ct = default);
 
-    /// <summary>某动作最后一次的时间（算「离上次写多久」用）。</summary>
+    /// <summary>某动作**最后一次成功写**的时间（算「离上次写多久」用）；被拒/失败的尝试不算。</summary>
     Task<DateTimeOffset?> LastAtAsync(string action, CancellationToken ct = default);
 
     /// <summary>某动作是否在窗口内对同一目标写过（「同人一次」用）。</summary>

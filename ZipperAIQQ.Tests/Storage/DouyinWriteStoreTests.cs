@@ -97,6 +97,27 @@ public sealed class DouyinWriteStoreTests : IAsyncLifetime
     }
 
     [Fact]
+    public async Task Quota_and_interval_only_count_successful_rows()
+    {
+        // 2026-12-19 真机事故：被拒的尝试也会留痕（Ok=0）。之前 COUNT / MAX / MIN 没过滤 Ok=1，
+        // 于是每次被拒都重置 30 秒间隔、还吃掉日配额 → 越试越拒。
+        var okAt = Now.AddMinutes(-5);
+        await Add("commentReply", "c:成功那条", okAt, ok: true);
+        await Add("commentReply", "c:被拒1", Now.AddSeconds(-2), ok: false);
+        await Add("commentReply", "c:被拒2", Now.AddSeconds(-1), ok: false);
+        await Add("commentReply", "c:失败", Now, ok: false);
+        var since = Now.AddHours(-24);
+
+        Assert.Equal(1, await _store.CountSinceAsync("commentReply", since));
+        var oldest = await _store.OldestSinceAsync("commentReply", since);
+        Assert.NotNull(oldest);
+        Assert.Equal(okAt.ToUnixTimeMilliseconds(), oldest!.Value.ToUnixTimeMilliseconds());
+        var last = await _store.LastAtAsync("commentReply");
+        Assert.NotNull(last);
+        Assert.Equal(okAt.ToUnixTimeMilliseconds(), last!.Value.ToUnixTimeMilliseconds());
+    }
+
+    [Fact]
     public async Task Actions_do_not_share_counters()
     {
         await Add("commentReply", "a:甲", Now);

@@ -740,39 +740,76 @@ export async function openMostRecentConversation(page: Page): Promise<string | n
 const NO_COMMENT_TEXTS = ["暂无评论", "还没有评论", "快来评论", "评论 0"];
 
 /** 打开作品页并等评论区渲染出可见的评论块。 */
-export async function openCommentPanel(page: Page, itemId: string): Promise<void> {
+export async function openCommentPanel(page: Page, itemId: string, deadlineAt?: number): Promise<void> {
+  // 截止时间（Copilot 评审 2026-12-19）：服务端只等 timeoutMs + 宽限；超时前没提交就必须放弃，
+  // 否则服务端已记失败、sidecar 事后却真发出回复 → 再来一次就重复。给了 deadlineAt 时所有等待都按剩余时间裁剪。
+  const left = (): number => (deadlineAt === undefined ? Number.MAX_SAFE_INTEGER : deadlineAt - Date.now());
+  const budget = (cap: number): number => Math.max(0, Math.min(cap, left()));
+  const deadlineError = (): Error =>
+    new Error("回评论操作超过服务端等待时限（deadline），已中止（避免服务端已判超时后又提交造成重复回复）");
+
   const wanted = `${SITE.videoUrlPrefix}${itemId}`;
   const alreadyThere =
-    page.url().includes(`/video/${itemId}`) || page.url().includes(`modal_id=${itemId}`);
+    page.url().includes(`/video/${itemId}`) || page.url().includes(`/note/${itemId}`) || page.url().includes(`modal_id=${itemId}`);
 
   if (!alreadyThere) {
-    await page.goto(wanted, { waitUntil: "domcontentloaded", timeout: 60_000 });
+    // 2026-12-19 真机：视频页 domcontentloaded 慢到 ~57 秒，60 秒的 goto 上限太紧 —— 放到 120 秒。
+    if (left() < 5_000) {
+      throw deadlineError();
+    }
+    await page.goto(wanted, { waitUntil: "domcontentloaded", timeout: Math.max(5_000, budget(120_000)) });
     await page.waitForTimeout(2_000);
   }
 
-  const deadline = Date.now() + 25_000;
-  let scrolled = 0;
+  // 评论懒加载慢：等 60 秒（原 25 秒，视频页加载完往往已花掉几十秒）；服务端默认给 180+15 秒。
+  // 2026-12-19 真机：图文/视频页偶发一个评论块都不渲染（同一条图文 4 次探针里 2 次 0 块；reload 后 8 秒就出 40 块）。
+  // 所以等满一轮还空 → 重新加载再等一轮。返回 "blocks"（有评论块）/ "empty"（真没有评论）/ "timeout"（还是没渲染）。
+  const waitForBlocks = async (ms: number): Promise<"blocks" | "empty" | "timeout"> => {
+    const deadline = Date.now() + ms;
+    let scrolled = 0;
+    while (Date.now() < deadline) {
+      if ((await readCommentBlocks(page)).length > 0) {
+        return "blocks";
+      }
 
-  while (Date.now() < deadline) {
-    if ((await readCommentBlocks(page)).length > 0) {
-      return;
+      // 空评论区不是故障：把「真的没有」与「没渲染出来」分开（模型据此别乱猜）
+      const body = (await page.locator("body").innerText().catch(() => "")).replace(/\s+/g, " ");
+      if (NO_COMMENT_TEXTS.some((text) => body.includes(text))) {
+        return "empty";
+      }
+
+      await clickCommentsTab(page);
+
+      // 评论懒加载：往下滚两下再看（scrolled 只用于避免无限滚）
+      if (scrolled < 6) {
+        await scrollCommentPanel(page, 1);
+        scrolled += 1;
+      }
+
+      await page.waitForTimeout(800);
     }
 
-    // 空评论区不是故障：把「真的没有」与「没渲染出来」分开（模型据此别乱猜）
-    const body = (await page.locator("body").innerText().catch(() => "")).replace(/\s+/g, " ");
-    if (NO_COMMENT_TEXTS.some((text) => body.includes(text))) {
-      return;
-    }
+    return "timeout";
+  };
 
-    await clickCommentsTab(page);
+  if ((await waitForBlocks(budget(60_000))) !== "timeout") {
+    return;
+  }
 
-    // 评论懒加载：往下滚两下再看（scrolled 只用于避免无限滚）
-    if (scrolled < 6) {
-      await scrollCommentPanel(page, 1);
-      scrolled += 1;
-    }
-
-    await page.waitForTimeout(800);
+  // 第一轮超时：重新加载页面（等价于重开作品页）再等一轮 —— 但剩余时间不够（reload + 第二轮等不起）就直接放弃
+  if (left() < 30_000) {
+    throw deadlineError();
+  }
+  await page.reload({ waitUntil: "domcontentloaded", timeout: Math.max(5_000, budget(120_000)) }).catch(() => undefined);
+  await page.waitForTimeout(2_000);
+  if (left() <= 3_000) {
+    throw deadlineError();
+  }
+  if ((await waitForBlocks(budget(45_000))) !== "timeout") {
+    return;
+  }
+  if (left() <= 0) {
+    throw deadlineError();
   }
 
   throw new Error(
@@ -981,7 +1018,7 @@ export async function findCommentInput(page: Page): Promise<ElementHandle> {
     }
 
     const box = await handle.boundingBox().catch(() => null);
-    if (!box || box.x < 520 || box.width < 80) {
+    if (!box || box.width < 80 || box.height < 10) {
       continue;
     }
 
@@ -997,6 +1034,48 @@ export async function findCommentInput(page: Page): Promise<ElementHandle> {
   return best.handle;
 }
 
+/** 等评论输入框出现（点「回复」后编辑器可能异步渲染）：轮询 findCommentInput 直到超时。 */
+export async function waitForCommentInput(page: Page, timeoutMs = 6_000): Promise<ElementHandle> {
+  const stopAt = Date.now() + timeoutMs;
+  let lastError: unknown = new Error("找不到评论输入框（「回复」没点中，或页面没进入评论态）");
+  for (;;) {
+    try {
+      return await findCommentInput(page);
+    } catch (error) {
+      lastError = error;
+    }
+    if (Date.now() >= stopAt) {
+      throw lastError instanceof Error ? lastError : new Error(String(lastError));
+    }
+    await page.waitForTimeout(250);
+  }
+}
+
+/**
+ * 用 DOM 直接点某条评论块里的「回复」按钮（按 commentId 找评论块，不靠坐标）。
+ * 2026-12-19 真机：坐标点击 replyBox 后评论面板整个消失（快照 dataE2e 里没有 comment-item）→ 用这个兜底。
+ * @returns 是否找到并点击了按钮
+ */
+export async function clickReplyByCommentId(page: Page, commentId: string): Promise<boolean> {
+  return page.evaluate((cid) => {
+    const items = Array.from(document.querySelectorAll<HTMLElement>('[data-e2e="comment-item"]'));
+    const hasCid = (el: Element): boolean => Array.from(el.attributes).some((a) => (a.value ?? "").includes(cid));
+    const item =
+      items.find((el) => hasCid(el)) ??
+      items.find((el) => Array.from(el.querySelectorAll("*")).slice(0, 80).some(hasCid));
+    if (!item) {
+      return false;
+    }
+    const btn = Array.from(item.querySelectorAll<HTMLElement>("span, div, button, p, a")).find(
+      (el) => el.children.length === 0 && (el.textContent ?? "").trim() === "回复",
+    );
+    if (!btn) {
+      return false;
+    }
+    btn.click();
+    return true;
+  }, commentId);
+}
 /** 读输入框里的当前内容（textarea 取 value，contenteditable 取 innerText）。 */
 export async function readCommentInput(input: ElementHandle): Promise<string> {
   return input.evaluate((el) => {

@@ -217,7 +217,8 @@ public static partial class ServiceRegistration
 
         services.AddSingleton(sp => new Douyin.DouyinCommentService(
             sp.GetRequiredService<Douyin.IDouyinCommentSource>(),
-            sp.GetRequiredService<Configuration.ServerOptions>().Douyin.Comment,
+            // 配置走运行期快照（客户端可改、保存即生效）；启动值 = 库 > server.yaml > 默认
+            sp.GetRequiredService<DouyinOptionsService>(),
             sp.GetRequiredService<Douyin.IWriteGate>(),
             sp.GetRequiredService<ILogger>(),
             sp.GetService<ZipperAIQQ.Agent.IOwnerLookup>()));

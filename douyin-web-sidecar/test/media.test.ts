@@ -266,3 +266,24 @@ test("extractAudioWindow：窗口区间不合法先抛 args（两条路都不该
   );
   assert.equal(calls(), 0);
 });
+
+test("parseVideoDetail 识别图文（note）：images/isNote，playUrls 为空不再把配乐 mp3 当视频", () => {
+  const note = {
+    aweme_details: [
+      {
+        aweme_id: "7399000000000000002",
+        desc: "安徽单招数学",
+        images: [
+          { url_list: ["https://p9-pic.example/a.jpg", "https://p9-pic.example/b.jpg"] },
+          { url_list: ["https://p9-pic.example/c.jpg"] },
+        ],
+        video: { duration: 0, play_addr: { url_list: ["https://lf9-music-east.douyinstatic.com/x.mp3"] } },
+      },
+    ],
+  };
+  const d = parseVideoDetail(note, "7399000000000000002");
+  assert.ok(d);
+  assert.equal(d.isNote, true);
+  assert.equal(d.playUrls.length, 0);
+  assert.deepEqual(d.images, ["https://p9-pic.example/a.jpg", "https://p9-pic.example/c.jpg"]);
+});

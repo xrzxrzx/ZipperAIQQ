@@ -44,9 +44,16 @@ public sealed record DouyinCommentOptions
     /// <remarks>每条评论都要进上下文；30 条已经够回答「大家在说什么」了。</remarks>
     public int MaxComments { get; init; } = 30;
 
-    /// <summary>单次评论请求超时（秒，默认 60）。</summary>
-    /// <remarks>要导航到作品页 + 等懒加载 + 滚动分页，比普通查询慢得多，不能共用 <c>douyin.queryTimeoutMs</c>。</remarks>
-    public int TimeoutSeconds { get; init; } = 60;
+    /// <summary>单次评论请求超时（秒，默认 180；客户端可改，5~600）。</summary>
+    /// <remarks>
+    /// <para>要导航到作品页 + 等懒加载 + 滚动分页，比普通查询慢得多，不能共用 <c>douyin.queryTimeoutMs</c>。</para>
+    /// <para>
+    /// 2026-12-19 真机：一次 <c>douyin_comment_reply</c> 在 <b>75000ms</b>（= 60s + 15s 宽限）被服务端掐断，
+    /// sidecar 那边又过了 ~14 秒才走完「打开视频页 → 等评论区」（视频页 <c>domcontentloaded</c> 花了约 57 秒）。
+    /// 60 秒对评论区这种要开页面 + 懒加载的动作太小了，默认提到 180 秒（服务端实际等 180+15=195 秒）。
+    /// </para>
+    /// </remarks>
+    public int TimeoutSeconds { get; init; } = 180;
 
     /// <summary>
     /// 是否允许 <c>douyin_comment_reply</c>（默认**关**）。

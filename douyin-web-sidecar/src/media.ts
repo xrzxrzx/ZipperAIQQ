@@ -113,8 +113,12 @@ export interface VideoDetail {
   title: string;
   /** 时长（毫秒）；取不到时为 0。 */
   durationMs: number;
-  /** 候选播放地址（已按「先 mp4」排过序）。 */
+  /** 候选播放地址（已按「先 mp4」排过序）；图文作品为空数组（video.play_addr 是配乐 mp3，不能当视频）。 */
   playUrls: string[];
+  /** 图文作品（note）的图片地址（每张取第一个可用 URL）；普通视频为空数组。 */
+  images: string[];
+  /** 是否图文作品：没有视频画面/人声可抽，只有 images。 */
+  isNote: boolean;
 }
 
 /** 一张抽帧。 */
@@ -179,8 +183,19 @@ export function parseVideoDetail(raw: unknown, itemId: string): VideoDetail | nu
         .filter((item): item is string => item !== undefined && item.startsWith("http"))
     : [];
 
-  // 播放地址是**唯一硬要求**：没有它，后面三件事全能做（下载/抽帧/抽音）都会失败
-  if (urls.length === 0) {
+  // 图文作品（note）：images 里是内容图；此时 video.play_addr 是**配乐 mp3**，不是视频
+  const rawImages = Array.isArray(first.images) ? first.images : [];
+  const images = rawImages
+    .map((img) => {
+      const rec = asRecord(img);
+      const list = Array.isArray(rec?.url_list) ? rec.url_list : [];
+      return list.map((u) => str(u)).find((u): u is string => u !== undefined && u.startsWith("http"));
+    })
+    .filter((u): u is string => u !== undefined);
+  const isNote = images.length > 0;
+
+  // 播放地址与图片都空才失败：没有播放地址（普通视频）后面下载/抽帧/抽音都没法做；图文除外
+  if (urls.length === 0 && !isNote) {
     return null;
   }
 
@@ -193,8 +208,10 @@ export function parseVideoDetail(raw: unknown, itemId: string): VideoDetail | nu
   return {
     itemId: realId,
     title: str(first.desc) ?? "",
-    durationMs,
-    playUrls: sortPlayUrls(urls),
+    durationMs: isNote ? 0 : durationMs,
+    playUrls: isNote ? [] : sortPlayUrls(urls),
+    images,
+    isNote,
   };
 }
 

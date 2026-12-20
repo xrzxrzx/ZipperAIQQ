@@ -311,6 +311,38 @@
                                                Value="{x:Bind Vm.DouyinQueryTimeoutMs, Mode=TwoWay}" />
                                 </Grid>
 
+                                <!-- 评论区回复（客户端可改，保存即生效）-->
+                                <TextBlock Text="评论区回复" Style="{StaticResource SectionHeaderStyle}" />
+                                <TextBlock Style="{StaticResource CaptionStyle}" TextWrapping="Wrap"
+                                           Text="评论区里有人 @ 了主人时怎么回：要记录通知、要自动交给 AI 回，下面三个开关都要打开。回复以主人账号公开发出，受日配额 / 间隔 / 同一条评论只回一次约束（同一位作者的其它评论不受影响）。" />
+                                <ToggleSwitch Header="允许回评论（写能力；关掉后 AI 不能回评论）"
+                                              IsOn="{x:Bind Vm.DouyinCommentWriteEnabled, Mode=TwoWay}" />
+                                <ToggleSwitch Header="记录评论区的 @ 通知"
+                                              IsOn="{x:Bind Vm.DouyinCommentNoticeEnabled, Mode=TwoWay}" />
+                                <ToggleSwitch Header="收到评论 @ 时自动交给 AI 回复（需同时打开写能力）"
+                                              IsOn="{x:Bind Vm.DouyinCommentNoticeAutoReplyEnabled, Mode=TwoWay}" />
+                                <ToggleSwitch Header="同一条评论只回一次（换一条评论可再回）"
+                                              IsOn="{x:Bind Vm.DouyinCommentReplyOncePerTarget, Mode=TwoWay}" />
+                                <Grid ColumnSpacing="12">
+                                    <Grid.ColumnDefinitions>
+                                        <ColumnDefinition Width="*" />
+                                        <ColumnDefinition Width="*" />
+                                        <ColumnDefinition Width="*" />
+                                    </Grid.ColumnDefinitions>
+                                    <NumberBox Grid.Column="0" Header="每日回复上限（条）"
+                                               Minimum="1" Maximum="1000" SmallChange="1"
+                                               SpinButtonPlacementMode="Compact"
+                                               Value="{x:Bind Vm.DouyinCommentReplyPerDay, Mode=TwoWay}" />
+                                    <NumberBox Grid.Column="1" Header="两次回复最小间隔（秒；0 = 不限）"
+                                               Minimum="0" Maximum="86400" SmallChange="5"
+                                               SpinButtonPlacementMode="Compact"
+                                               Value="{x:Bind Vm.DouyinCommentReplyIntervalSeconds, Mode=TwoWay}" />
+                                    <NumberBox Grid.Column="2" Header="评论超时（秒，5~600）"
+                                               Minimum="5" Maximum="600" SmallChange="15"
+                                               SpinButtonPlacementMode="Compact"
+                                               Value="{x:Bind Vm.DouyinCommentTimeoutSeconds, Mode=TwoWay}" />
+                                </Grid>
+
                                 <StackPanel Orientation="Horizontal" Spacing="10">
                                     <Button Content="保存抖音配置" Style="{StaticResource JpAccentButtonStyle}"
                                             Command="{x:Bind Vm.SaveDouyinCommand}" />

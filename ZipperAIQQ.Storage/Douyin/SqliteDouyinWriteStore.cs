@@ -48,7 +48,9 @@ public sealed class SqliteDouyinWriteStore : IDouyinWriteStore
         {
             await using var cmd = conn.CreateCommand();
             cmd.CommandText =
-                "SELECT COUNT(*) FROM DouyinWrites WHERE Action = @action AND AtMs >= @sinceMs;";
+                // ⚠️ 只统计 Ok=1（真的发出去了）：拒绝/失败的留痕（Ok=0）不能吃日配额
+                //    （2026-12-19 真机：被拒的记录把配额耗光/把间隔一直重置）
+                "SELECT COUNT(*) FROM DouyinWrites WHERE Action = @action AND AtMs >= @sinceMs AND Ok = 1;";
             cmd.Parameters.AddWithValue("@action", action);
             cmd.Parameters.AddWithValue("@sinceMs", since.ToUnixTimeMilliseconds());
 
@@ -66,7 +68,7 @@ public sealed class SqliteDouyinWriteStore : IDouyinWriteStore
         {
             await using var cmd = conn.CreateCommand();
             cmd.CommandText =
-                "SELECT MIN(AtMs) FROM DouyinWrites WHERE Action = @action AND AtMs >= @sinceMs;";
+                "SELECT MIN(AtMs) FROM DouyinWrites WHERE Action = @action AND AtMs >= @sinceMs AND Ok = 1;";
             cmd.Parameters.AddWithValue("@action", action);
             cmd.Parameters.AddWithValue("@sinceMs", since.ToUnixTimeMilliseconds());
 
@@ -85,7 +87,8 @@ public sealed class SqliteDouyinWriteStore : IDouyinWriteStore
         return _db.ReadAsync<DateTimeOffset?>(async (conn, token) =>
         {
             await using var cmd = conn.CreateCommand();
-            cmd.CommandText = "SELECT MAX(AtMs) FROM DouyinWrites WHERE Action = @action;";
+            // 只拿成功写的时间：被拒的尝试也会 Record(Ok=0)，若算进来每次重试都会重置间隔（越试越拒）
+            cmd.CommandText = "SELECT MAX(AtMs) FROM DouyinWrites WHERE Action = @action AND Ok = 1;";
             cmd.Parameters.AddWithValue("@action", action);
 
             var result = await cmd.ExecuteScalarAsync(token).ConfigureAwait(false);

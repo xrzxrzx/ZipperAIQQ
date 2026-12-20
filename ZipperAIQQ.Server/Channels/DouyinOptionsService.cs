@@ -19,6 +19,12 @@ public sealed record DouyinSnapshot(
     int QueryTimeoutMs,
     string Driver = DouyinDriver.Web)
 {
+    /// <summary>
+    /// 评论区回复（写开关 / @ 通知 / 自动回复 / 日配额 …）的当前配置。
+    /// 客户端可在「第三方平台 → 抖音」里改，保存即生效；没配过就沿用启动配置（<c>douyin.comment*</c>）。
+    /// </summary>
+    public DouyinCommentOptions Comment { get; init; } = new();
+
     /// <summary>转成通道用的不可变配置。</summary>
     public DouyinOptions ToOptions() => new()
     {
@@ -28,6 +34,7 @@ public sealed record DouyinSnapshot(
         MaxTextLength = MaxTextLength,
         QueryTimeoutMs = QueryTimeoutMs,
         Driver = Driver,
+        Comment = Comment,
     };
 }
 
@@ -65,6 +72,17 @@ public sealed class DouyinOptionsService
     /// <summary>底座驱动（<c>web</c> / <c>im</c>）：见 <see cref="DouyinDriver"/>。</summary>
     public const string DriverKey = "douyin.driver";
 
+    // ── 评论区回复（B5 / BUG-07）：客户端在「第三方平台 → 抖音」里可改 ──
+    // 以前这几个只从 startup 的 server.yaml 读（DouyinCommentOptions 默认全关），
+    // 界面上改不了，结果"评论区 @ 了也不回"只能在配置文件里摸黑改。
+    public const string CommentWriteEnabledKey = "douyin.commentWriteEnabled";
+    public const string CommentNoticeEnabledKey = "douyin.commentNoticeEnabled";
+    public const string CommentNoticeAutoReplyEnabledKey = "douyin.commentNoticeAutoReplyEnabled";
+    public const string CommentReplyPerDayKey = "douyin.commentReplyPerDay";
+    public const string CommentReplyIntervalSecondsKey = "douyin.commentReplyIntervalSeconds";
+    public const string CommentReplyOncePerTargetKey = "douyin.commentReplyOncePerTarget";
+    public const string CommentTimeoutSecondsKey = "douyin.commentTimeoutSeconds";
+
     /// <summary>迁移目标平台名（与通道一致）。</summary>
     private const string PlatformName = DouyinChannel.PlatformName;
 
@@ -93,7 +111,10 @@ public sealed class DouyinOptionsService
 
         var d = bootstrap.Douyin;
         _current = new DouyinSnapshot(
-            d.Enabled, d.Token, d.SendTimeoutMs, d.MaxTextLength, d.QueryTimeoutMs, d.Driver);
+            d.Enabled, d.Token, d.SendTimeoutMs, d.MaxTextLength, d.QueryTimeoutMs, d.Driver)
+        {
+            Comment = d.Comment,
+        };
     }
 
     /// <summary>当前生效的配置。</summary>
@@ -118,8 +139,28 @@ public sealed class DouyinOptionsService
         var lengthRaw = await _settings.GetAsync(MaxTextLengthKey, ct).ConfigureAwait(false);
         var queryRaw = await _settings.GetAsync(QueryTimeoutKey, ct).ConfigureAwait(false);
         var driverRaw = await _settings.GetAsync(DriverKey, ct).ConfigureAwait(false);
+        var cwRaw = await _settings.GetAsync(CommentWriteEnabledKey, ct).ConfigureAwait(false);
+        var cnRaw = await _settings.GetAsync(CommentNoticeEnabledKey, ct).ConfigureAwait(false);
+        var caRaw = await _settings.GetAsync(CommentNoticeAutoReplyEnabledKey, ct).ConfigureAwait(false);
+        var cdRaw = await _settings.GetAsync(CommentReplyPerDayKey, ct).ConfigureAwait(false);
+        var ciRaw = await _settings.GetAsync(CommentReplyIntervalSecondsKey, ct).ConfigureAwait(false);
+        var coRaw = await _settings.GetAsync(CommentReplyOncePerTargetKey, ct).ConfigureAwait(false);
+        var ctRaw = await _settings.GetAsync(CommentTimeoutSecondsKey, ct).ConfigureAwait(false);
 
         var bootstrap = _bootstrap.Douyin;
+        var bc = bootstrap.Comment;
+
+        // 评论区回复：库里没有的键沿用启动配置（server.yaml 的 douyin.comment*，再没有就是默认值）
+        var comment = bc with
+        {
+            WriteEnabled = cwRaw is null ? bc.WriteEnabled : IsTrue(cwRaw),
+            NoticeEnabled = cnRaw is null ? bc.NoticeEnabled : IsTrue(cnRaw),
+            NoticeAutoReplyEnabled = caRaw is null ? bc.NoticeAutoReplyEnabled : IsTrue(caRaw),
+            ReplyPerDay = ParseInt(cdRaw, bc.ReplyPerDay),
+            ReplyIntervalSeconds = ParseNonNegativeInt(ciRaw, bc.ReplyIntervalSeconds),
+            ReplyOncePerTarget = coRaw is null ? bc.ReplyOncePerTarget : IsTrue(coRaw),
+            TimeoutSeconds = ParseInt(ctRaw, bc.TimeoutSeconds),
+        };
 
         // null = 从未配置（用启动配置兜底）；"" = 显式清除（不能再用启动配置复活）；
         // 非空 = 密文（解不开才退回启动配置，并告警）
@@ -148,7 +189,10 @@ public sealed class DouyinOptionsService
             SendTimeoutMs: ParseInt(sendRaw, bootstrap.SendTimeoutMs),
             MaxTextLength: ParseInt(lengthRaw, bootstrap.MaxTextLength),
             QueryTimeoutMs: ParseInt(queryRaw, bootstrap.QueryTimeoutMs),
-            Driver: ParseDriver(driverRaw, bootstrap.Driver));
+            Driver: ParseDriver(driverRaw, bootstrap.Driver))
+        {
+            Comment = comment,
+        };
 
         _logger.Information(
             "抖音配置已加载：启用={Enabled} token={TokenState}",
@@ -158,6 +202,16 @@ public sealed class DouyinOptionsService
         _logger.Information("抖音底座驱动：{Driver}（{Meaning}）",
             _current.Driver,
             _current.Driver == DouyinDriver.Web ? "浏览器 / douyin-web-sidecar" : "douyin-im（旧底座，仅回退档位；sidecar 已从仓库移除）");
+
+        _logger.Information(
+            "抖音评论区配置：写={Write} 通知={Notice} 自动回={Auto} 日配额={PerDay} 间隔={Interval}s 同人一次={Once} 超时={Timeout}s",
+            comment.WriteEnabled ? "开" : "关",
+            comment.NoticeEnabled ? "开" : "关",
+            comment.NoticeAutoReplyEnabled ? "开" : "关",
+            comment.ReplyPerDay,
+            comment.ReplyIntervalSeconds,
+            comment.ReplyOncePerTarget ? "是" : "否",
+            comment.TimeoutSeconds);
     }
 
     /// <summary>
@@ -201,6 +255,13 @@ public sealed class DouyinOptionsService
     /// <param name="driver">
     /// 底座驱动（<c>web</c> / <c>im</c>）；<c>null</c> = 不改，认不出的值抛 <see cref="ArgumentException"/>。
     /// </param>
+    /// <param name="commentWriteEnabled">评论区回评论的写开关；<c>null</c> = 不改。</param>
+    /// <param name="commentNoticeEnabled">是否记录评论区的 @ 通知；<c>null</c> = 不改。</param>
+    /// <param name="commentNoticeAutoReplyEnabled">是否把评论区的 @ 投给 Agent 自动回；<c>null</c> = 不改。</param>
+    /// <param name="commentReplyPerDay">评论回复的日配额；<c>null</c> = 不改。</param>
+    /// <param name="commentReplyIntervalSeconds">两次评论回复的最小间隔（秒，0 = 不限）；<c>null</c> = 不改。</param>
+    /// <param name="commentTimeoutSeconds">单次评论请求超时（秒，5~600）；<c>null</c> = 不改。</param>
+    /// <param name="commentReplyOncePerTarget">同一个人是否只回一次；<c>null</c> = 不改。</param>
     /// <remarks>
     /// ⚠️ <paramref name="driver"/> 插在 <paramref name="ct"/> 之前（位置参数时代的老调用方会错位），
     /// 因此**调用点必须用具名参数** —— 见 <c>SaveDouyinAction</c>。
@@ -214,6 +275,13 @@ public sealed class DouyinOptionsService
         int? maxTextLength,
         int? queryTimeoutMs,
         string? driver,
+        bool? commentWriteEnabled = null,
+        bool? commentNoticeEnabled = null,
+        bool? commentNoticeAutoReplyEnabled = null,
+        int? commentReplyPerDay = null,
+        int? commentReplyIntervalSeconds = null,
+        bool? commentReplyOncePerTarget = null,
+        int? commentTimeoutSeconds = null,
         CancellationToken ct = default)
     {
         var changed = new List<string>();
@@ -283,12 +351,67 @@ public sealed class DouyinOptionsService
             }
         }
 
+        // ── 评论区回复（客户端可改，保存即生效）──
+        var nextComment = current.Comment;
+
+        if (commentWriteEnabled is { } cw && cw != nextComment.WriteEnabled)
+        {
+            await _settings.SetAsync(CommentWriteEnabledKey, cw ? "1" : "0", ct).ConfigureAwait(false);
+            nextComment = nextComment with { WriteEnabled = cw };
+            changed.Add("commentWriteEnabled");
+        }
+
+        if (commentNoticeEnabled is { } cn && cn != nextComment.NoticeEnabled)
+        {
+            await _settings.SetAsync(CommentNoticeEnabledKey, cn ? "1" : "0", ct).ConfigureAwait(false);
+            nextComment = nextComment with { NoticeEnabled = cn };
+            changed.Add("commentNoticeEnabled");
+        }
+
+        if (commentNoticeAutoReplyEnabled is { } ca && ca != nextComment.NoticeAutoReplyEnabled)
+        {
+            await _settings.SetAsync(CommentNoticeAutoReplyEnabledKey, ca ? "1" : "0", ct).ConfigureAwait(false);
+            nextComment = nextComment with { NoticeAutoReplyEnabled = ca };
+            changed.Add("commentNoticeAutoReplyEnabled");
+        }
+
+        if (commentReplyPerDay is { } cd && cd > 0 && cd != nextComment.ReplyPerDay)
+        {
+            await _settings.SetAsync(CommentReplyPerDayKey, cd.ToString(), ct).ConfigureAwait(false);
+            nextComment = nextComment with { ReplyPerDay = cd };
+            changed.Add("commentReplyPerDay");
+        }
+
+        if (commentReplyIntervalSeconds is { } ci && ci >= 0 && ci != nextComment.ReplyIntervalSeconds)
+        {
+            await _settings.SetAsync(CommentReplyIntervalSecondsKey, ci.ToString(), ct).ConfigureAwait(false);
+            nextComment = nextComment with { ReplyIntervalSeconds = ci };
+            changed.Add("commentReplyIntervalSeconds");
+        }
+
+        if (commentTimeoutSeconds is { } ctm && ctm >= 5 && ctm <= 600 && ctm != nextComment.TimeoutSeconds)
+        {
+            await _settings.SetAsync(CommentTimeoutSecondsKey, ctm.ToString(), ct).ConfigureAwait(false);
+            nextComment = nextComment with { TimeoutSeconds = ctm };
+            changed.Add("commentTimeoutSeconds");
+        }
+
+        if (commentReplyOncePerTarget is { } co && co != nextComment.ReplyOncePerTarget)
+        {
+            await _settings.SetAsync(CommentReplyOncePerTargetKey, co ? "1" : "0", ct).ConfigureAwait(false);
+            nextComment = nextComment with { ReplyOncePerTarget = co };
+            changed.Add("commentReplyOncePerTarget");
+        }
+
         if (changed.Count == 0)
         {
             return changed;
         }
 
-        _current = new DouyinSnapshot(nextEnabled, nextToken, nextSend, nextLength, nextQuery, nextDriver);
+        _current = new DouyinSnapshot(nextEnabled, nextToken, nextSend, nextLength, nextQuery, nextDriver)
+        {
+            Comment = nextComment,
+        };
 
         _logger.Information("抖音配置已更新：{Changed}", string.Join(",", changed));
         Changed?.Invoke();
@@ -300,6 +423,9 @@ public sealed class DouyinOptionsService
 
     private static int ParseInt(string? raw, int fallback) =>
         int.TryParse(raw, out var value) && value > 0 ? value : fallback;
+
+    private static int ParseNonNegativeInt(string? raw, int fallback) =>
+        int.TryParse(raw, out var value) && value >= 0 ? value : fallback;
 
     /// <summary>
     /// 驱动解析：库里的值优先；认不出（老版本 / 手改错）就退回启动配置，
@@ -322,5 +448,3 @@ public sealed class DouyinOptionsService
         return normalized;
     }
 }
-
-

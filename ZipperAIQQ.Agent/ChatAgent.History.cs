@@ -88,5 +88,5 @@ public sealed partial class ChatAgent
         {
             _history.RemoveRange(0, _history.Count - max);
         }
-        }
+    }
 }

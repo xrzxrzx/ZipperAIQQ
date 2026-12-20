@@ -4,11 +4,13 @@ using Serilog;
 using ZipperAIQQ.Channel.Filtering;
 using ZipperAIQQ.Channel;
 using ZipperAIQQ.Channel.Models;
+using ZipperAIQQ.Agent.Comments;
 using ZipperAIQQ.Server.Api;
 using ZipperAIQQ.Server.Api.Handlers;
 using ZipperAIQQ.Server.Channels;
 using ZipperAIQQ.Server.Config;
 using ZipperAIQQ.Server.Configuration;
+using ZipperAIQQ.Server.Douyin;
 using ZipperAIQQ.Server.Dto;
 using ZipperAIQQ.Server.Mail;
 using ZipperAIQQ.Storage;
@@ -331,6 +333,122 @@ public sealed class PlatformActionsTests : IAsyncLifetime
 
     // ─────────────────────────── 辅助 ───────────────────────────
 
+    // ─────────────────────────── 评论区回复（客户端可改）───────────────────────────
+
+    [Fact]
+    public async Task SaveDouyin_CommentSettings_PersistExposeAndReload()
+    {
+        var action = new SaveDouyinAction(_douyinOptions, _douyin, _configs);
+
+        var json = ToJson(await action.HandleAsync(Payload("""
+            {
+              "commentWriteEnabled": true,
+              "commentNoticeEnabled": true,
+              "commentNoticeAutoReplyEnabled": true,
+              "commentReplyPerDay": 30,
+              "commentReplyIntervalSeconds": 15,
+              "commentReplyOncePerTarget": false,
+              "commentTimeoutSeconds": 240
+            }
+            """), CancellationToken.None));
+
+        var changed = json.GetProperty("changed").EnumerateArray().Select(x => x.GetString()).ToList();
+        Assert.Contains("commentWriteEnabled", changed);
+        Assert.Contains("commentNoticeAutoReplyEnabled", changed);
+        Assert.Contains("commentReplyPerDay", changed);
+
+        // 内存快照立即生效（通道 / 评论服务读的都是它）
+        var current = _douyinOptions.Current.Comment;
+        Assert.True(current.WriteEnabled);
+        Assert.True(current.NoticeEnabled);
+        Assert.True(current.NoticeAutoReplyEnabled);
+        Assert.Equal(30, current.ReplyPerDay);
+        Assert.Equal(15, current.ReplyIntervalSeconds);
+        Assert.False(current.ReplyOncePerTarget);
+        Assert.Equal(240, current.TimeoutSeconds);
+        Assert.Equal(30, _douyinOptions.Current.ToOptions().Comment.ReplyPerDay);
+        Assert.Equal(240, _douyinOptions.Current.ToOptions().Comment.TimeoutSeconds);
+
+        // getPlatforms 回传给客户端界面
+        var get = new GetPlatformsAction(
+            _channel, _douyin, _douyinOptions, new SqliteMailRepository(_db), _mailSwitch, _settings);
+        var read = ToJson(await get.HandleAsync(EmptyPayload(), CancellationToken.None));
+        var comment = read.GetProperty("douyin").GetProperty("comment");
+        Assert.True(comment.GetProperty("writeEnabled").GetBoolean());
+        Assert.Equal(30, comment.GetProperty("replyPerDay").GetInt32());
+        Assert.False(comment.GetProperty("replyOncePerTarget").GetBoolean());
+        Assert.Equal(240, comment.GetProperty("timeoutSeconds").GetInt32());
+
+        // 重启后仍从库里读回（不能只活在内存快照里）
+        var bootstrap = new ServerOptions
+        {
+            LlmApiKey = "test-key",
+            LlmBaseUrl = "http://127.0.0.1:0",
+            LlmModel = "test-model",
+            Douyin = new DouyinOptions { Enabled = true, Token = TokenPlain },
+        };
+        var reloaded = new DouyinOptionsService(_settings, bootstrap, _protector, Logger);
+        await reloaded.InitializeAsync();
+        var after = reloaded.Current.Comment;
+        Assert.True(after.NoticeAutoReplyEnabled);
+        Assert.Equal(30, after.ReplyPerDay);
+        Assert.Equal(15, after.ReplyIntervalSeconds);
+        Assert.False(after.ReplyOncePerTarget);
+        Assert.Equal(240, after.TimeoutSeconds);
+    }
+
+    [Fact]
+    public async Task SaveDouyin_CommentReplyPerDay_OutOfRangeOrWrongType_IsBadRequest()
+    {
+        var action = new SaveDouyinAction(_douyinOptions, _douyin, _configs);
+
+        foreach (var json in new[]
+                 {
+                     """{ "commentReplyPerDay": 0 }""",
+                     """{ "commentReplyPerDay": 5000 }""",
+                     """{ "commentReplyPerDay": "30" }""",
+                     """{ "commentWriteEnabled": "yes" }""",
+                     """{ "commentTimeoutSeconds": 4 }""",
+                     """{ "commentTimeoutSeconds": 601 }""",
+                     """{ "commentTimeoutSeconds": "120" }""",
+                 })
+        {
+            var ex = await Assert.ThrowsAsync<ApiException>(() =>
+                action.HandleAsync(Payload(json), CancellationToken.None));
+            Assert.Equal(ApiResponse.BadRequest, ex.Code);
+        }
+
+        Assert.Equal(10, _douyinOptions.Current.Comment.ReplyPerDay); // 没被改
+        Assert.Equal(180, _douyinOptions.Current.Comment.TimeoutSeconds); // 新默认 180
+    }
+
+    [Fact]
+    public async Task DouyinCommentService_FollowsDynamicOptions_WithoutRestart()
+    {
+        // 同一个服务实例：写开关 / 日配额在保存后立刻按新值判（不再吃构造时的旧副本）
+        var gate = new CapturingGate();
+        var service = new DouyinCommentService(new ReadyCommentSource(), _douyinOptions, gate, Logger);
+
+        Assert.False(service.CanReply); // 默认关
+
+        await _douyinOptions.UpdateAsync(
+            enabled: null, token: null, sendTimeoutMs: null, maxTextLength: null, queryTimeoutMs: null, driver: null,
+            commentWriteEnabled: true,
+            commentNoticeEnabled: true,
+            commentNoticeAutoReplyEnabled: true,
+            commentReplyPerDay: 30,
+            ct: CancellationToken.None);
+
+        Assert.True(service.CanReply);
+
+        var outcome = await service.ReplyAsync(new CommentReplyRequest(
+            ItemId: "7720592746888662299", Text: "test reply", CommentId: "c1"));
+
+        Assert.True(outcome.Ok);
+        Assert.NotNull(gate.LastQuota);
+        Assert.Equal(30, gate.LastQuota!.PerDay); // 日配额确实放宽到 30
+    }
+
     private static JsonElement EmptyPayload() => JsonDocument.Parse("{}").RootElement;
 
     private static JsonElement Payload(string json) => JsonDocument.Parse(json).RootElement;
@@ -347,6 +465,41 @@ public sealed class PlatformActionsTests : IAsyncLifetime
             string.IsNullOrEmpty(cipher) ? null
             : cipher.StartsWith("enc:", StringComparison.Ordinal) ? cipher[4..]
             : null;
+    }
+
+    /// <summary>只读就绪的评论源：不碰网络，专门喂动态选项测试。</summary>
+    private sealed class ReadyCommentSource : IDouyinCommentSource
+    {
+        public bool IsReady => true;
+
+        public string NotReadyReason => string.Empty;
+
+        public Task<DouyinCommentList> ListAsync(
+            string itemId, int maxPages, int maxComments, int timeoutMs, CancellationToken ct = default) =>
+            throw new NotSupportedException();
+
+        public Task<DouyinCommentReplyResult> ReplyAsync(
+            DouyinCommentReplyRequest request, int timeoutMs, CancellationToken ct = default) =>
+            Task.FromResult(new DouyinCommentReplyResult(
+                request.ItemId, DryRun: !request.Commit, MatchedBy: "id", Readback: true, Note: null));
+    }
+
+    /// <summary>记下最后一次 CheckAsync 的配额，用来断言动态选项真的传到了闸门。</summary>
+    private sealed class CapturingGate : IWriteGate
+    {
+        public WriteQuota? LastQuota { get; private set; }
+
+        public Task<WriteDecision> CheckAsync(
+            WriteQuota quota, string targetKey, DateTimeOffset now, CancellationToken ct = default)
+        {
+            LastQuota = quota;
+            return Task.FromResult(WriteDecision.Allow());
+        }
+
+        public Task RecordAsync(
+            WriteQuota quota, string targetKey, string? itemId, string? commentId,
+            bool ok, string? note, DateTimeOffset now, CancellationToken ct = default) =>
+            Task.CompletedTask;
     }
 
     /// <summary>假通道：两个平台，各自有自己的 selfId。</summary>

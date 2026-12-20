@@ -139,7 +139,9 @@ public sealed class ChannelRecoveryLoop
                         _monitor.OpenedAt);
                 }
 
-                var wait = _policy.DelayFor(attempt++);
+                // DelayFor 的入参从 0 起（0 = 第一次重试）；日志里的 Attempt 从 1 起（给人看的「第几次」）。
+                var wait = _policy.DelayFor(attempt);
+                attempt++;
                 if (attempt <= 2)
                 {
                     // 1~3 秒的短暂断开是平台轮换常态：前两次重试只记 Information，避免刷 WRN。

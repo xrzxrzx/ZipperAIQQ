@@ -115,6 +115,17 @@ public sealed class GetPlatformsAction : IApiAction
                 sendTimeoutMs = douyin.SendTimeoutMs,
                 maxTextLength = douyin.MaxTextLength,
                 queryTimeoutMs = douyin.QueryTimeoutMs,
+                // 评论区回复（客户端可改）：开关 + 配额。以前只能在 server.yaml 里配，界面上根本没有入口
+                comment = new
+                {
+                    writeEnabled = douyin.Comment.WriteEnabled,
+                    noticeEnabled = douyin.Comment.NoticeEnabled,
+                    noticeAutoReplyEnabled = douyin.Comment.NoticeAutoReplyEnabled,
+                    replyPerDay = douyin.Comment.ReplyPerDay,
+                    replyIntervalSeconds = douyin.Comment.ReplyIntervalSeconds,
+                    replyOncePerTarget = douyin.Comment.ReplyOncePerTarget,
+                    timeoutSeconds = douyin.Comment.TimeoutSeconds,
+                },
                 // sidecar 要连的端点：给客户端显示，便于用户对着配 sidecar
                 endpoint = "/ws/channel",
                 // 登录管理（2026-10-28）：online / waitingQr / loggedOut / error / unknown
@@ -238,6 +249,19 @@ public sealed class SaveDouyinAction : IApiAction
 
         // 会话白名单不在这里改（2026-10-28）：统一走 setAccess 的 access.douyin.whitelist，
         // 配置入口在客户端「人员与名单」。老的 allowedSessions 入参**忽略**（不报错，兼容旧客户端）。
+        // 评论区回复（客户端可改）：缺省 = 不改；给了非法类型直接 400，别静默吞掉
+        var commentWriteEnabled = ReadOptionalBool(payload, "commentWriteEnabled");
+        var commentNoticeEnabled = ReadOptionalBool(payload, "commentNoticeEnabled");
+        var commentNoticeAutoReplyEnabled = ReadOptionalBool(payload, "commentNoticeAutoReplyEnabled");
+        var commentReplyPerDay = ReadPositiveInt(payload, "commentReplyPerDay", max: 1000);
+        var commentReplyIntervalSeconds = ReadNonNegativeInt(payload, "commentReplyIntervalSeconds", max: 86400);
+        var commentReplyOncePerTarget = ReadOptionalBool(payload, "commentReplyOncePerTarget");
+        var commentTimeoutSeconds = ReadNonNegativeInt(payload, "commentTimeoutSeconds", max: 600);
+        if (commentTimeoutSeconds is { } to && to < 5)
+        {
+            throw new ApiException(ApiResponse.BadRequest, "commentTimeoutSeconds 必须在 5~600 之间。");
+        }
+
         IReadOnlyList<string> changed;
         try
         {
@@ -249,6 +273,13 @@ public sealed class SaveDouyinAction : IApiAction
                 maxTextLength: ReadPositiveInt(payload, "maxTextLength"),
                 queryTimeoutMs: ReadPositiveInt(payload, "queryTimeoutMs"),
                 driver: driver,
+                commentWriteEnabled: commentWriteEnabled,
+                commentNoticeEnabled: commentNoticeEnabled,
+                commentNoticeAutoReplyEnabled: commentNoticeAutoReplyEnabled,
+                commentReplyPerDay: commentReplyPerDay,
+                commentReplyIntervalSeconds: commentReplyIntervalSeconds,
+                commentReplyOncePerTarget: commentReplyOncePerTarget,
+                commentTimeoutSeconds: commentTimeoutSeconds,
                 ct: ct).ConfigureAwait(false);
         }
         catch (ArgumentException ex)
@@ -287,6 +318,51 @@ public sealed class SaveDouyinAction : IApiAction
         }
 
         throw new ApiException(ApiResponse.BadRequest, $"{name} 必须是正整数。");
+    }
+
+    /// <summary>可选的正整数（带上限）：给了非正数 / 超上限就 400（配额不能静默变回默认）。</summary>
+    private static int? ReadPositiveInt(JsonElement payload, string name, int max)
+    {
+        var value = ReadPositiveInt(payload, name);
+        if (value is { } v && v > max)
+        {
+            throw new ApiException(ApiResponse.BadRequest, $"{name} 不能大于 {max}。");
+        }
+
+        return value;
+    }
+
+    /// <summary>可选的非负整数（0 合法，带上限）；缺失 / null → <c>null</c>（= 不改）。</summary>
+    private static int? ReadNonNegativeInt(JsonElement payload, string name, int max)
+    {
+        if (!payload.TryGetProperty(name, out var element) || element.ValueKind == JsonValueKind.Null)
+        {
+            return null;
+        }
+
+        if (element.ValueKind == JsonValueKind.Number && element.TryGetInt32(out var number)
+            && number >= 0 && number <= max)
+        {
+            return number;
+        }
+
+        throw new ApiException(ApiResponse.BadRequest, $"{name} 必须是 0~{max} 的整数。");
+    }
+
+    /// <summary>可选布尔字段：缺失 / null → <c>null</c>（= 不改）；给了非布尔 → 400。</summary>
+    private static bool? ReadOptionalBool(JsonElement payload, string name)
+    {
+        if (!payload.TryGetProperty(name, out var element) || element.ValueKind == JsonValueKind.Null)
+        {
+            return null;
+        }
+
+        return element.ValueKind switch
+        {
+            JsonValueKind.True => true,
+            JsonValueKind.False => false,
+            _ => throw new ApiException(ApiResponse.BadRequest, $"{name} 必须是布尔值。"),
+        };
     }
 }
 

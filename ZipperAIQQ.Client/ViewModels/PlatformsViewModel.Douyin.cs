@@ -33,6 +33,40 @@ public sealed partial class PlatformsViewModel : ObservableObject
     [ObservableProperty]
     public partial double DouyinQueryTimeoutMs { get; set; } = DefaultQueryTimeoutMs;
 
+    // ── 评论区回复（客户端可改，保存即生效）────────────────────────
+    // 以前这几个只有 server.yaml 里的 douyin.comment* 能配（而且默认全关），界面上没有入口。
+    private const int DefaultCommentReplyPerDay = 10;
+    private const int DefaultCommentReplyIntervalSeconds = 30;
+    private const int DefaultCommentTimeoutSeconds = 180;
+
+    /// <summary>回评论写开关（关 = douyin_comment_reply 工具不出现）。</summary>
+    [ObservableProperty]
+    public partial bool DouyinCommentWriteEnabled { get; set; }
+
+    /// <summary>是否记录评论区的 @ 通知。</summary>
+    [ObservableProperty]
+    public partial bool DouyinCommentNoticeEnabled { get; set; }
+
+    /// <summary>收到评论 @ 时是否投给 Agent 自动回复（需同时打开写开关与通知）。</summary>
+    [ObservableProperty]
+    public partial bool DouyinCommentNoticeAutoReplyEnabled { get; set; }
+
+    /// <summary>同一个人是否只回一次。</summary>
+    [ObservableProperty]
+    public partial bool DouyinCommentReplyOncePerTarget { get; set; } = true;
+
+    /// <summary>评论回复日配额（NumberBox 用 double）。</summary>
+    [ObservableProperty]
+    public partial double DouyinCommentReplyPerDay { get; set; } = DefaultCommentReplyPerDay;
+
+    /// <summary>两次评论回复的最小间隔（秒）。</summary>
+    [ObservableProperty]
+    public partial double DouyinCommentReplyIntervalSeconds { get; set; } = DefaultCommentReplyIntervalSeconds;
+
+    /// <summary>单次评论请求（读评论 / 回评论）的超时秒数（5~600，默认 180）。</summary>
+    [ObservableProperty]
+    public partial double DouyinCommentTimeoutSeconds { get; set; } = DefaultCommentTimeoutSeconds;
+
     [ObservableProperty]
     public partial string DouyinStatus { get; set; } = string.Empty;
 
@@ -147,6 +181,16 @@ public sealed partial class PlatformsViewModel : ObservableObject
         DouyinSendTimeoutMs = douyin.SendTimeoutMs > 0 ? douyin.SendTimeoutMs : DefaultSendTimeoutMs;
         DouyinMaxTextLength = douyin.MaxTextLength > 0 ? douyin.MaxTextLength : DefaultMaxTextLength;
         DouyinQueryTimeoutMs = douyin.QueryTimeoutMs > 0 ? douyin.QueryTimeoutMs : DefaultQueryTimeoutMs;
+
+        // 旧服务端不返回 comment 块 → 给默认值（关闭状态），保存时服务端会忽略或按旧口径处理
+        var comment = douyin.Comment;
+        DouyinCommentWriteEnabled = comment?.WriteEnabled ?? false;
+        DouyinCommentNoticeEnabled = comment?.NoticeEnabled ?? false;
+        DouyinCommentNoticeAutoReplyEnabled = comment?.NoticeAutoReplyEnabled ?? false;
+        DouyinCommentReplyOncePerTarget = comment?.ReplyOncePerTarget ?? true;
+        DouyinCommentReplyPerDay = comment is { ReplyPerDay: > 0 } ? comment.ReplyPerDay : DefaultCommentReplyPerDay;
+        DouyinCommentReplyIntervalSeconds = comment is { ReplyIntervalSeconds: >= 0 and var sec } ? sec : DefaultCommentReplyIntervalSeconds;
+        DouyinCommentTimeoutSeconds = comment is { TimeoutSeconds: >= 5 and var timeout } ? timeout : DefaultCommentTimeoutSeconds;
 
         DouyinConnected = douyin.Connected;
         DouyinOffline = !douyin.Connected;
@@ -606,6 +650,14 @@ public sealed partial class PlatformsViewModel : ObservableObject
                 ["queryTimeoutMs"] = ToPositiveInt(DouyinQueryTimeoutMs, DefaultQueryTimeoutMs),
                 // 底座驱动：web（浏览器 sidecar）/ im（douyin-im sidecar）
                 ["driver"] = DouyinUseWebDriver ? "web" : "im",
+                // 评论区回复（客户端可改）
+                ["commentWriteEnabled"] = DouyinCommentWriteEnabled,
+                ["commentNoticeEnabled"] = DouyinCommentNoticeEnabled,
+                ["commentNoticeAutoReplyEnabled"] = DouyinCommentNoticeAutoReplyEnabled,
+                ["commentReplyOncePerTarget"] = DouyinCommentReplyOncePerTarget,
+                ["commentReplyPerDay"] = ToPositiveInt(DouyinCommentReplyPerDay, DefaultCommentReplyPerDay),
+                ["commentReplyIntervalSeconds"] = ToNonNegativeInt(DouyinCommentReplyIntervalSeconds, DefaultCommentReplyIntervalSeconds),
+                ["commentTimeoutSeconds"] = Math.Clamp(ToPositiveInt(DouyinCommentTimeoutSeconds, DefaultCommentTimeoutSeconds), 5, 600),
             };
 
             var token = DouyinTokenInput.Trim();
@@ -641,6 +693,17 @@ public sealed partial class PlatformsViewModel : ObservableObject
     private static int ToPositiveInt(double value, int fallback)
     {
         if (double.IsNaN(value) || value < 1)
+        {
+            return fallback;
+        }
+
+        return value > int.MaxValue ? int.MaxValue : (int)Math.Round(value);
+    }
+
+    /// <summary>NumberBox 的 double → 非负整数字段（间隔可以是 0 = 不限；NaN / 负数用默认值兜底）。</summary>
+    private static int ToNonNegativeInt(double value, int fallback)
+    {
+        if (double.IsNaN(value) || value < 0)
         {
             return fallback;
         }
