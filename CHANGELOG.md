@@ -19,6 +19,7 @@
 - **抖音私聊坐标**：`ConversationRegistry` 落盘到 `data/conversations.json`，sidecar 重启后不丢（重启后首次仍要一条入站消息种下坐标）
 - 新增 `docs/03-设计/评论回复-API弃用说明.md`（为何停用 `comment/publish` API，改走 DOM 原生提交）；`AGENTS.md` 补 §6.4 提交要求、§6.5 修 Bug 分支规矩、§八 发布流程
 
+- **按 Copilot PR #22 评审修复**：移除 API 研究期遗留的评论发布旁听落盘（`comment-publish-capture.jsonl`：含签名头与正文）；`comment.reply` 由服务端下发的 `timeoutMs` 约束全程 deadline（等待/重载/自愈按剩余时间裁剪，超时前未提交即放弃，避免服务端已记失败后又发出造成重复）；客户端文案改为「同一条评论只回一次（换一条评论可再回）」
 ### Changed
 - `comment.reply` 停用 `comment/publish` 接口直发（能发但被风控、被回复人不可见/无通知）；`comment-api.ts` 保留为研究模块，生产不调用
 ## [0.7.2] - 2026-12-15

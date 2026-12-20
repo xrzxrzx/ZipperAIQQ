@@ -740,14 +740,24 @@ export async function openMostRecentConversation(page: Page): Promise<string | n
 const NO_COMMENT_TEXTS = ["暂无评论", "还没有评论", "快来评论", "评论 0"];
 
 /** 打开作品页并等评论区渲染出可见的评论块。 */
-export async function openCommentPanel(page: Page, itemId: string): Promise<void> {
+export async function openCommentPanel(page: Page, itemId: string, deadlineAt?: number): Promise<void> {
+  // 截止时间（Copilot 评审 2026-12-19）：服务端只等 timeoutMs + 宽限；超时前没提交就必须放弃，
+  // 否则服务端已记失败、sidecar 事后却真发出回复 → 再来一次就重复。给了 deadlineAt 时所有等待都按剩余时间裁剪。
+  const left = (): number => (deadlineAt === undefined ? Number.MAX_SAFE_INTEGER : deadlineAt - Date.now());
+  const budget = (cap: number): number => Math.max(0, Math.min(cap, left()));
+  const deadlineError = (): Error =>
+    new Error("回评论操作超过服务端等待时限（deadline），已中止（避免服务端已判超时后又提交造成重复回复）");
+
   const wanted = `${SITE.videoUrlPrefix}${itemId}`;
   const alreadyThere =
     page.url().includes(`/video/${itemId}`) || page.url().includes(`/note/${itemId}`) || page.url().includes(`modal_id=${itemId}`);
 
   if (!alreadyThere) {
     // 2026-12-19 真机：视频页 domcontentloaded 慢到 ~57 秒，60 秒的 goto 上限太紧 —— 放到 120 秒。
-    await page.goto(wanted, { waitUntil: "domcontentloaded", timeout: 120_000 });
+    if (left() < 5_000) {
+      throw deadlineError();
+    }
+    await page.goto(wanted, { waitUntil: "domcontentloaded", timeout: Math.max(5_000, budget(120_000)) });
     await page.waitForTimeout(2_000);
   }
 
@@ -782,15 +792,24 @@ export async function openCommentPanel(page: Page, itemId: string): Promise<void
     return "timeout";
   };
 
-  if ((await waitForBlocks(60_000)) !== "timeout") {
+  if ((await waitForBlocks(budget(60_000))) !== "timeout") {
     return;
   }
 
-  // 第一轮超时：重新加载页面（等价于重开作品页）再等一轮
-  await page.reload({ waitUntil: "domcontentloaded", timeout: 120_000 }).catch(() => undefined);
+  // 第一轮超时：重新加载页面（等价于重开作品页）再等一轮 —— 但剩余时间不够（reload + 第二轮等不起）就直接放弃
+  if (left() < 30_000) {
+    throw deadlineError();
+  }
+  await page.reload({ waitUntil: "domcontentloaded", timeout: Math.max(5_000, budget(120_000)) }).catch(() => undefined);
   await page.waitForTimeout(2_000);
-  if ((await waitForBlocks(45_000)) !== "timeout") {
+  if (left() <= 3_000) {
+    throw deadlineError();
+  }
+  if ((await waitForBlocks(budget(45_000))) !== "timeout") {
     return;
+  }
+  if (left() <= 0) {
+    throw deadlineError();
   }
 
   throw new Error(

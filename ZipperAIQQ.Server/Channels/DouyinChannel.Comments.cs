@@ -71,8 +71,12 @@ public sealed partial class DouyinChannel
         ArgumentException.ThrowIfNullOrWhiteSpace(request.ItemId);
         ArgumentException.ThrowIfNullOrWhiteSpace(request.Text);
 
+        // sidecar 按这个时限给自己设截止时间：超时前没提交就必须放弃，别在服务端记了超时之后又真发出去（会造成重复）。
+        var payload = request.ToPayload();
+        payload["timeoutMs"] = Math.Max(1_000, timeoutMs);
+
         var result = await QueryAsync(
-                DouyinFrameTypes.CommentReply, "回评论", request.ToPayload(), timeoutMs + MediaGraceMs, ct)
+                DouyinFrameTypes.CommentReply, "回评论", payload, timeoutMs + MediaGraceMs, ct)
             .ConfigureAwait(false);
 
         var reply = DouyinProtocol.ParseCommentReply(result.Data)

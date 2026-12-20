@@ -15,7 +15,7 @@
  * 鉴权：`?token=` query（与既有 sidecar 同口径：Node 内置 WebSocket 不支持自定义头）。
  */
 
-import { appendFileSync, existsSync } from "node:fs";
+import { existsSync } from "node:fs";
 import { readFile } from "node:fs/promises";
 import path from "node:path";
 import process from "node:process";
@@ -676,44 +676,6 @@ async function main(): Promise<void> {
     void inbound.attach(page);
   });
 
-  // [研究 2026-12-19] 评论发布接口侦察：旁听网页自己发出去的评论发布请求（只读，不拦截不改写）。
-  // 仅当 URL 命中 /aweme/v1/web/comment/publish 时把请求与响应摘要追加到服务器本地文件
-  // data/comment-publish-capture.jsonl（不入库）；Cookie 头不落盘。
-  const commentPublishCapturePath = path.join(path.dirname(protoPath), "..", "data", "comment-publish-capture.jsonl");
-  const captureCommentPublish = (record: Record<string, unknown>): void => {
-    try {
-      appendFileSync(commentPublishCapturePath, JSON.stringify(record) + "\\n", "utf8");
-    } catch (error) {
-      log.warn(`评论发布请求旁听落盘失败（忽略）：${error instanceof Error ? error.message : String(error)}`);
-    }
-  };
-  browser.onPage((page) => {
-    page.on("request", (request) => {
-      const url = request.url();
-      if (!url.includes("/aweme/v1/web/comment/publish")) {
-        return;
-      }
-      const headers: Record<string, string> = {};
-      for (const [k, v] of Object.entries(request.headers())) {
-        if (k.toLowerCase() !== "cookie") headers[k] = v;
-      }
-      captureCommentPublish({
-        at: new Date().toISOString(), kind: "request", method: request.method(), url, headers,
-        postData: request.postData(),
-      });
-      log.info("评论发布请求已旁听（data/comment-publish-capture.jsonl）");
-    });
-    page.on("response", (response) => {
-      if (!response.url().includes("/aweme/v1/web/comment/publish")) {
-        return;
-      }
-      const status = response.status();
-      void response.text().then((body) => {
-        captureCommentPublish({ at: new Date().toISOString(), kind: "response", status, url: response.url(), body: body.slice(0, 2000) });
-      }).catch(() => undefined);
-    });
-  });
-
   // ── 出站 ──
   const uploader = new DouyinImageUploader({ log, selfUid: () => currentSelfUid() });
 
@@ -1119,6 +1081,7 @@ async function main(): Promise<void> {
     itemId: string,
     label: string,
     action: (page: Page) => Promise<T>,
+    deadlineAt?: number,
   ): Promise<T> => {
     // 2026-12-19：评论操作改在**独立标签页**里做 —— 不再把 /chat 私信页导航走。
     // 原因：网页版只在私信页挂 frontier-im WS；共用一页时切到作品页会让 WS 断几秒，
@@ -1128,7 +1091,7 @@ async function main(): Promise<void> {
     const runOnce = async (): Promise<T> => {
       const page = await browser.browserContext.newPage();
       try {
-        await openCommentPanel(page, itemId);
+        await openCommentPanel(page, itemId, deadlineAt);
         return await action(page);
       } catch (error) {
         await commentDiag(page, label);
@@ -1148,6 +1111,10 @@ async function main(): Promise<void> {
       const panelBroken =
         /评论区没能打开|读不到任何评论块|Execution context was destroyed|Target page, context or browser has been closed|frame was detached/i.test(reason);
       if (!panelBroken) {
+        throw firstError;
+      }
+      if (deadlineAt !== undefined && Date.now() + 25_000 > deadlineAt) {
+        log.warn(`${label} 剩余时间不足以重建浏览器（deadline 将近），不再重试：${reason}`);
         throw firstError;
       }
 
@@ -1272,6 +1239,10 @@ async function main(): Promise<void> {
       return;
     }
 
+    // 服务端等 result 的时限（commentTimeoutSeconds）随帧下发；留 5 秒余量，超时前必须停手（别在服务端记失败后又真发出去）
+    const frameTimeoutMs = num(inFrame.data?.timeoutMs);
+    const deadlineAt = Date.now() + (frameTimeoutMs !== undefined && frameTimeoutMs > 0 ? frameTimeoutMs : 180_000) - 5_000;
+
     try {
       const outcome = await withCommentPage(itemId, "comment.reply", async (page) => {
         // 找目标评论：评论区是懒加载 + 虚拟滚动，目标可能排在很后面。
@@ -1363,6 +1334,14 @@ async function main(): Promise<void> {
           };
         }
 
+        if (Date.now() >= deadlineAt) {
+          return {
+            ok: false as const,
+            code: "timeout",
+            error: "已超过服务端等待时限，未提交（避免服务端已记超时后再发出造成重复回复）。",
+          };
+        }
+
         const submitted = await submitComment(page, input);
         if (!submitted) {
           return {
@@ -1389,7 +1368,7 @@ async function main(): Promise<void> {
             ? "已回读确认：这条回复出现在评论区"
             : "已提交，但没在页面上回读到（可能还在加载）：别断言对方一定看到了",
         };
-      });
+      }, deadlineAt);
 
       if (!outcome.ok) {
         log.warn(`comment.reply 失败（code=${outcome.code}）：${outcome.error}`);
