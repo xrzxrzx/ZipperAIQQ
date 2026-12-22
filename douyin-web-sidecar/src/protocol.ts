@@ -294,6 +294,12 @@ export const MESSAGE_TYPE = {
    * 模型既看不到标题也拿不到 id —— B4 的工具就彻底没抓手了。
    */
   shareCardAlt: 8,
+  /**
+   * 图文（note）分享卡片：2026-12-22 真机主人在私信里分享图文，入站 messageType=77
+   * （不是 105/8）→ 不认它只会显示 `[消息类型:77]`。字段名待抓包定形：按分享卡片解析，
+   * 并用 {@link findAwemeIdDeep} 深度找 19 位作品 id / 作品链接兜底；取不到会打键名形状 warn。
+   */
+  noteShare: 77,
   /** 命令型事件（已读回执等）：**必须丢弃**，否则会被当成消息回给用户。 */
   command: 50001,
 } as const;
@@ -471,13 +477,22 @@ export function normalizePrivateMessage(
     }
 
     case MESSAGE_TYPE.shareCard:
-    case MESSAGE_TYPE.shareCardAlt: {
-      sharedItemId = firstNonEmpty(str(content.itemId), str(content.item_id));
-      const title = firstNonEmpty(str(content.title), str(content.desc), str(content.text));
+    case MESSAGE_TYPE.shareCardAlt:
+    case MESSAGE_TYPE.noteShare: {
+      sharedItemId = firstNonEmpty(str(content.itemId), str(content.item_id), findAwemeIdDeep(content));
+      const title = firstNonEmpty(
+        str(content.title),
+        str(content.desc),
+        str(content.text),
+        str(content.aweme_title),
+        str(content.aweme_desc),
+      );
       // 同 `[视频 id=…]`：id 是 B4 取媒体/转写的唯一抓手，跟着占位符一起给模型
       if (sharedItemId) {
         placeholders.push(title ? `[分享:${title}（id=${sharedItemId}）]` : `[分享卡片（id=${sharedItemId}）]`);
       } else {
+        // 2026-12-22：新卡片类型（如 77）字段名未知，取不到 id 时把 content 的键名形状写进日志（不含值）
+        warn(`分享卡片无法提取 itemId：type=${messageType} ${describeContentShape(content)}`);
         placeholders.push(title ? `[分享:${title}]` : "[分享卡片]");
       }
       break;
@@ -1017,6 +1032,62 @@ function collectMediaUrls(content: Record<string, unknown>): string[] {
  * 为什么不打值：图片 URL 里带 `x-signature` 与 `from=<uid>`，属敏感信息（CI 有真实账号守卫）。
  * 深度只走两层：再深对「定形」没帮助，反倒更容易把签名参数带出来。
  */
+/**
+ * 在 content 里深度找一个作品 id（19 位纯数字，或形如 `https://www.douyin.com/video|note/<19位>` 的链接）。
+ *
+ * 2026-12-22：主人在私信里分享图文，入站 messageType=77 —— 不在文档的 105/8 里，字段名未知。
+ * 先按已知键名（itemId/item_id/...）找，找不到再递归（最多 4 层）兜底；只认 19 位纯数字 / 作品链接，
+ * 不会把 10 位的用户 uid 或签名 URL 参数当成作品 id。
+ */
+function findAwemeIdDeep(value: unknown, depth = 0): string | undefined {
+  if (depth > 4 || value === null || value === undefined) {
+    return undefined;
+  }
+
+  if (typeof value === "string") {
+    const trimmed = value.trim();
+    if (/^\d{19}$/.test(trimmed)) {
+      return trimmed;
+    }
+    const fromUrl = trimmed.match(/\/(?:video|note)\/(\d{19})/);
+    return fromUrl?.[1];
+  }
+
+  if (Array.isArray(value)) {
+    for (const item of value.slice(0, 8)) {
+      const hit = findAwemeIdDeep(item, depth + 1);
+      if (hit) {
+        return hit;
+      }
+    }
+    return undefined;
+  }
+
+  const rec = asRecord(value);
+  if (!rec) {
+    return undefined;
+  }
+
+  for (const key of ["itemId", "item_id", "awemeId", "aweme_id", "awemeIdStr", "aweme_id_str", "noteId", "note_id", "videoId", "video_id"]) {
+    const hit = str(rec[key])?.trim();
+    if (hit && /^\d{19}$/.test(hit)) {
+      return hit;
+    }
+  }
+
+  // 用户/作者/头像这些子树里没有作品 id，跳过省得误取
+  const skip = new Set(["user", "author", "sender", "avatar", "avatar_url", "sec_uid", "uid"]);
+  for (const [key, child] of Object.entries(rec)) {
+    if (skip.has(key)) {
+      continue;
+    }
+    const hit = findAwemeIdDeep(child, depth + 1);
+    if (hit) {
+      return hit;
+    }
+  }
+  return undefined;
+}
 function describeContentShape(content: Record<string, unknown>): string {
   const keys = Object.keys(content).sort();
   if (keys.length === 0) {

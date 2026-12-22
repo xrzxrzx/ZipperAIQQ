@@ -541,3 +541,46 @@ test("classifyFailure：把常见抛出物映射成可重试性判据", () => {
     "readback",
   );
 });
+
+test("normalizePrivateMessage：type=77 图文分享卡片（顶层 itemId / title）", () => {
+  const event = normalizePrivateMessage(
+    {
+      conversationId: CONVERSATION,
+      conversationType: 1,
+      messageType: 77,
+      sender: PEER,
+      content: JSON.stringify({ itemId: "7721422520934468915", title: "某条图文" }),
+    },
+    SELF,
+  );
+
+  assert.equal(event?.sharedItemId, "7721422520934468915");
+  assert.deepEqual(event?.placeholders, ["[分享:某条图文（id=7721422520934468915）]"]);
+});
+
+test("normalizePrivateMessage：type=77 字段名未知时深度找 19 位作品 id / 作品链接", () => {
+  const nested = normalizePrivateMessage(
+    {
+      conversationId: CONVERSATION,
+      conversationType: 1,
+      messageType: MESSAGE_TYPE.noteShare,
+      sender: PEER,
+      content: JSON.stringify({ note_card: { aweme_id_str: "7721422520934468915" } }),
+    },
+    SELF,
+  );
+  assert.equal(nested?.sharedItemId, "7721422520934468915");
+  assert.deepEqual(nested?.placeholders, ["[分享卡片（id=7721422520934468915）]"]);
+
+  const linked = normalizePrivateMessage(
+    {
+      conversationId: CONVERSATION,
+      conversationType: 1,
+      messageType: MESSAGE_TYPE.noteShare,
+      sender: PEER,
+      content: JSON.stringify({ jump_url: "https://www.douyin.com/note/7721422520934468915?from=share" }),
+    },
+    SELF,
+  );
+  assert.equal(linked?.sharedItemId, "7721422520934468915");
+});
