@@ -28,8 +28,11 @@ import {
   hasAtPrefix,
   type ParsedComment,
   parseCommentBlocks,
-  pickCommentTarget,
+  parseCommentBlock,
 } from "./comment.js";
+import {
+  CommentFailure, CommentRequest, commentDeadline, commentRoute, confirmedEcho, runCommentRequest, strictCommentTarget,
+} from "./comment-recovery.js";
 import { InboundListener } from "./inbound.js";
 import { LoginFlow } from "./login.js";
 import {
@@ -59,10 +62,9 @@ import {
   type Frame,
 } from "./protocol.js";
 import {
-  clickCommentReply,
+  isBoundCommentInput,
   clickReplyByCommentId,
   ConversationNameCache,
-  findCommentInput,
   listConversations,
   openChatPage,
   openCommentPanel,
@@ -776,6 +778,7 @@ async function main(): Promise<void> {
   };
 
   const handleOutbound = async (inFrame: Frame): Promise<void> => {
+    const generation = browser.generation;
     const requestId = str(inFrame.data?.requestId);
     if (!requestId) {
       log.warn("outbound 帧缺少 requestId：仍会尝试发送，但无法回 ack");
@@ -810,7 +813,7 @@ async function main(): Promise<void> {
       log.warn(`出站失败：requestId=${requestId ?? "(无)"} code=${failure.code} 原因=${failure.message}`);
 
       // 页面崩了：重建一次，下次发送就恢复正常（不在这里重试本条，避免重复发送）
-      if (failure.code === "page") {
+      if (failure.code === "page" && generation === browser.generation) {
         void browser.recycle("出站遇到页面不可用", SITE.chatUrl).catch(() => undefined);
       }
 
@@ -1043,8 +1046,7 @@ async function main(): Promise<void> {
   // ── 评论区（B5）：读 / 回 ──
   //
   // 两条都是**页面动作**：作品页右侧面板里读 DOM、点「回复」、追加输入、提交后回读。
-  // 评论动作会离开 `/chat`，而网页版只在私信页挂着 `frontier-im` 的 WS ——
-  // 所以每次做完（无论成败）都要回到私信页并重新打开最近会话（见 `withCommentPage` 的 finally）。
+  // 使用独立标签页，避免打断私信订阅。
 
   const commentPages = (inFrame: Frame): number => {
     const wanted = num(inFrame.data?.maxPages) ?? 3;
@@ -1056,94 +1058,43 @@ async function main(): Promise<void> {
     return Math.min(Math.max(Math.round(wanted), 1), COMMENT_HARD_LIMITS.maxComments);
   };
 
-  /** 进作品页 → 做事 → **一定**回到私信页（读评论不能把入站订阅弄哑）。 */
-  /** 评论区异常时的现场快照（写进 sidecar 日志：下次再失败能直接看清是验证页 / 空面板 / 导航打断）。 */
-  const commentDiag = async (page: Page, label: string): Promise<void> => {
-    try {
-      const diag = await page.evaluate(() => {
-        const t = document.body?.innerText ?? "";
-        return {
-          href: location.href,
-          title: document.title,
-          textLen: t.length,
-          hasVerify: /验证|captcha|滑块/.test(t),
-          dataE2e: [...new Set([...document.querySelectorAll("[data-e2e]")].map((e) => e.getAttribute("data-e2e") ?? ""))].slice(0, 24),
-          tail: t.replace(/\s+/g, " ").slice(-180),
-        };
-      });
-      log.warn(`${label} 现场快照：${JSON.stringify(diag)}`);
-    } catch (error) {
-      log.warn(`${label} 现场快照失败：${error instanceof Error ? error.message : String(error)}`);
-    }
-  };
+  let commentSequence = 0;
 
   const withCommentPage = async <T>(
     itemId: string,
     label: string,
-    action: (page: Page) => Promise<T>,
-    deadlineAt?: number,
+    action: (page: Page, request: CommentRequest, isEmpty: boolean) => Promise<T>,
+    deadlineAt: number,
   ): Promise<T> => {
-    // 2026-12-19：评论操作改在**独立标签页**里做 —— 不再把 /chat 私信页导航走。
-    // 原因：网页版只在私信页挂 frontier-im WS；共用一页时切到作品页会让 WS 断几秒，
-    // 那几秒里到达的 @ / 互动通知会丢。独立标签页让私信页的 WS 一直在线。
-    await browser.ensureChatPage(SITE.chatUrl);
-
-    const runOnce = async (): Promise<T> => {
+    const request = new CommentRequest(deadlineAt);
+    const trace = `${label}#${++commentSequence}`;
+    const start = Date.now();
+    return runCommentRequest(request, {
+      get generation() { return browser.generation; },
+      waitForRecycle: () => browser.waitForRecycle(),
+      isBroken: () => !browser.isStarted || ["crashed", "closed"].includes(browser.current.page) ||
+        browser.browserContext.browser()?.isConnected() === false,
+      rebuild: () => browser.recycle(`${label} 浏览器异常`, SITE.chatUrl),
+    }, async () => {
+      const generation = browser.generation;
       const page = await browser.browserContext.newPage();
+      let count: number | undefined;
       try {
-        await openCommentPanel(page, itemId, deadlineAt);
-        return await action(page);
+        page.setDefaultTimeout(request.remaining(10_000));
+        return await request.within(async () => {
+          count = await openCommentPanel(page, itemId, request);
+          if (!commentRoute(page.url(), itemId)) throw new CommentFailure("page", "评论页面已切换作品。");
+          log.info(`${trace} phase=ready generation=${generation} blocks=${count} elapsedMs=${Date.now() - start}`);
+          return action(page, request, count === 0);
+        });
       } catch (error) {
-        await commentDiag(page, label);
+        log.warn(`${trace} phase=${request.submitStarted ? "submit" : count === undefined ? "open" : "action"} ` +
+          `generation=${generation} route=${commentRoute(page.url(), itemId)} remainingMs=${deadlineAt - Date.now()}`);
         throw error;
       } finally {
-        await page.close().catch((error: unknown) => {
-          log.warn(`${label} 之后关闭评论页失败：${error instanceof Error ? error.message : String(error)}`);
-        });
+        await page.close().catch(() => log.warn(`${trace} 关闭评论页失败`));
       }
-    };
-
-    try {
-      return await runOnce();
-    } catch (firstError) {
-      const reason = firstError instanceof Error ? firstError.message : String(firstError);
-      // 只对「页面级」失败自愈（读不到评论块 / 上下文被导航打断 / 页面被关）；业务错误照原样抛
-      const panelBroken =
-        /评论区没能打开|读不到任何评论块|Execution context was destroyed|Target page, context or browser has been closed|frame was detached/i.test(reason);
-      if (!panelBroken) {
-        throw firstError;
-      }
-      if (deadlineAt !== undefined && Date.now() + 25_000 > deadlineAt) {
-        log.warn(`${label} 剩余时间不足以重建浏览器（deadline 将近），不再重试：${reason}`);
-        throw firstError;
-      }
-
-      // 2026-12-19 真机：同一条图文探针 8 秒出 4~40 个评论块，生产常驻页却 105 秒 0 块、第二次还报
-      // Execution context destroyed —— 判断是常驻页面反复做评论/媒体操作后不稳。关页不够，直接重建浏览器再试一次。
-      log.warn(`${label} 第一次失败（${reason}）→ 关页并直接重建浏览器（await recycle）后重试一次`);
-
-      // 2026-12-19 晚：原来用 requestRebuild（延迟调度）+ 轮询 isStarted 会过早返回 —— context 刚建、
-      // ensureChatPage 还没完成时就重试，撞上 ERR_ABORTED；随后排期的重建又把并发请求打断。
-      // 现在直接 await browser.recycle：它内部 await ensureChatPage，成功才返回、失败会 throw，我们自己最多再试一次。
-      let rebuilt = false;
-      for (let attempt = 1; attempt <= 2 && !rebuilt; attempt += 1) {
-        try {
-          await browser.recycle(`${label} 评论页异常（第${attempt}次）`, SITE.chatUrl);
-          rebuilt = true;
-        } catch (error) {
-          const msg = error instanceof Error ? error.message : String(error);
-          log.warn(`${label} 浏览器重建第 ${attempt} 次失败：${msg}`);
-          if (attempt < 2) {
-            await new Promise((resolve) => setTimeout(resolve, 1500));
-          }
-        }
-      }
-      if (!rebuilt) {
-        throw new Error(`${label} 失败：${reason}；随后浏览器重建两次都没成功`);
-      }
-      log.warn(`${label} 浏览器重建完成，重试一次`);
-      return await runOnce();
-    }
+    });
   };
   /** 回一条失败的结果（**必须带人话原因**：服务端会原样递给模型）。 */
   const failComment = (
@@ -1152,9 +1103,9 @@ async function main(): Promise<void> {
     error: unknown,
     extra: Record<string, unknown> = {},
   ): void => {
-    const message = error instanceof Error ? error.message : String(error);
+    const message = error instanceof CommentFailure ? error.message : "评论页面操作失败，请检查浏览器和评论区加载状态。";
     log.warn(`${label} 失败：${message}`);
-    reply(inFrame, { ok: false, error: message, code: "page", ...extra });
+    reply(inFrame, { ok: false, error: message, code: error instanceof CommentFailure ? error.code : "page", ...extra });
   };
 
   const handleCommentList = async (inFrame: Frame): Promise<void> => {
@@ -1168,13 +1119,16 @@ async function main(): Promise<void> {
     const maxComments = commentCount(inFrame);
 
     try {
-      const collected = await withCommentPage(itemId, "comment.list", async (page) => {
+      const collected = await withCommentPage(itemId, "comment.list", async (page, request, isEmpty) => {
         const seen = new Set<string>();
         const comments: ParsedComment[] = [];
         let pages = 0;
+        if (isEmpty) return { comments, pages: 1 };
 
         for (let i = 0; i < maxPages; i += 1) {
+          request.remaining();
           const parsed = parseCommentBlocks(await readCommentBlocks(page));
+          if (!commentRoute(page.url(), itemId)) throw new CommentFailure("page", "评论页面已切换作品。");
           let added = 0;
           for (const comment of parsed) {
             if (seen.has(comment.key)) {
@@ -1196,17 +1150,18 @@ async function main(): Promise<void> {
             break;
           }
 
-          await scrollCommentPanel(page, 2);
+          if (i + 1 < maxPages) await scrollCommentPanel(page, 2);
         }
 
+        if (!comments.length) throw new CommentFailure("page", "评论块暂不可读，未确认空评论。");
         return { comments, pages };
-      });
+      }, commentDeadline(num(inFrame.data?.timeoutMs)));
 
       const sliced = collected.comments.slice(0, maxComments);
       const truncated = collected.comments.length > maxComments;
 
       log.info(
-        `comment.list 成功：id=${itemId} 页数=${collected.pages} 条数=${sliced.length} ` +
+        `comment.list 成功：页数=${collected.pages} 条数=${sliced.length} ` +
           `置顶=${sliced.filter((comment) => comment.pinned).length}`,
       );
 
@@ -1220,7 +1175,7 @@ async function main(): Promise<void> {
         note: truncated ? `只回了前 ${maxComments} 条（后面还有）` : null,
       });
     } catch (error) {
-      failComment(inFrame, `comment.list(${itemId})`, error, { comments: [] });
+      failComment(inFrame, "comment.list", error, { comments: [] });
     }
   };
 
@@ -1240,21 +1195,22 @@ async function main(): Promise<void> {
     }
 
     // 服务端等 result 的时限（commentTimeoutSeconds）随帧下发；留 5 秒余量，超时前必须停手（别在服务端记失败后又真发出去）
-    const frameTimeoutMs = num(inFrame.data?.timeoutMs);
-    const deadlineAt = Date.now() + (frameTimeoutMs !== undefined && frameTimeoutMs > 0 ? frameTimeoutMs : 180_000) - 5_000;
+    const deadlineAt = commentDeadline(num(inFrame.data?.timeoutMs));
 
     try {
-      const outcome = await withCommentPage(itemId, "comment.reply", async (page) => {
+      const outcome = await withCommentPage(itemId, "comment.reply", async (page, request, isEmpty) => {
+        if (isEmpty) return { ok: false as const, code: "target", error: "当前作品暂无评论，未提交。" };
         // 找目标评论：评论区是懒加载 + 虚拟滚动，目标可能排在很后面。
         // 2026-12-19 真机：主人的 @ 是第 66 条，旧逻辑只往下滚 3 步就报「找不到这条评论」；
         // 现在像 comment.list 一样边滚边找（最多 REPLY_SEARCH_ROUNDS 轮 × 每轮 2 步）。
         let blocks = await readCommentBlocks(page);
-        let hit = pickCommentTarget(blocks, target);
+        let hit = strictCommentTarget(blocks, target);
 
-        for (let round = 0; hit.index < 0 && round < REPLY_SEARCH_ROUNDS; round += 1) {
+        for (let round = 0; hit.canSearch && round < REPLY_SEARCH_ROUNDS; round += 1) {
+          request.remaining();
           await scrollCommentPanel(page, 2);
           blocks = await readCommentBlocks(page);
-          hit = pickCommentTarget(blocks, target);
+          hit = strictCommentTarget(blocks, target);
         }
 
         if (hit.index < 0) {
@@ -1270,56 +1226,42 @@ async function main(): Promise<void> {
           };
         }
 
-        await clickCommentReply(page, block);
-        let input: Awaited<ReturnType<typeof findCommentInput>>;
-        try {
-          input = await waitForCommentInput(page, 4_000);
-        } catch (inputError) {
-          // 2026-12-19 晚真机：坐标点 replyBox 后评论面板整个消失（快照 dataE2e 里没有 comment-item）
-          // → 改用 DOM 在带目标 commentId 的评论块里点「回复」按钮兜底，再等编辑器出现。
-          let domClicked = false;
-          if (target.commentId) {
-            domClicked = await clickReplyByCommentId(page, target.commentId).catch(() => false);
-          }
-          log.warn(
-            `comment.reply 点回复后输入框没出现（${inputError instanceof Error ? inputError.message : String(inputError)}），` +
-              `DOM 兜底点击：${domClicked ? "已点" : "没点到（评论面板可能已被关掉）"}`,
-          );
-          if (!domClicked) {
-            throw inputError;
-          }
-          input = await waitForCommentInput(page, 6_000);
+        if (!commentRoute(page.url(), itemId)) throw new CommentFailure("page", "评论页面已切换作品。");
+        const parsedTarget = parseCommentBlock(block);
+        const parentId = target.commentId ?? parsedTarget?.id;
+        if (!parentId || !parsedTarget || !(await clickReplyByCommentId(page, parentId))) {
+          return { ok: false as const, code: "target", error: "未找到唯一且明确绑定目标的回复按钮，未提交。" };
         }
-        await input.click({ timeout: 5_000 }).catch(() => undefined);
+        const input = await waitForCommentInput(page, parentId, request.remaining(6_000));
+        await input.click({ timeout: request.remaining(5_000) });
         await page.waitForTimeout(300);
 
         // ⚠️ 实测踩过的坑：点「回复」后输入框自带 `@某人`，覆盖式写入会把它冲掉 ⇒ 变成顶层评论
         const prefix = await readCommentInput(input);
-        // 2026-12-19 晚真机：新版回复编辑器（Draft 的 div[contenteditable]）点「回复」后本来就是空的（"\n"），
-        // 不再自动塞 `@某人` 前缀 —— 回复关系由「点了哪条评论的回复」+ reply_id 维持。
-        // 旧版 textarea 才会带 @ 前缀。所以：带 @ 前缀 → 照旧保留；空 → 放行（不强行要 @）；其他内容 → 还是停。
+        // 空编辑器仅在有明确回复关系时允许；旧版 @ 前缀还要与目标作者一致。
         const hadAtPrefix = hasAtPrefix(prefix);
-        if (!hadAtPrefix && collapse(prefix).length > 0) {
+        if (!(await isBoundCommentInput(input, parentId, true)) ||
+          (collapse(prefix) && (!hadAtPrefix || collapse(prefix).replace(/[:：]$/, "").trim() !== `@${collapse(parsedTarget.author)}`))) {
           return {
             ok: false as const,
             code: "no_at_prefix",
-            error: `点「回复」后输入框里有意外内容（不是 @ 前缀也不是空）：「${collapse(prefix).slice(0, 40)}」——已停止，什么都没发。`,
+            error: "点回复后输入框里有意外内容，已停止，未提交。",
           };
         }
 
-        // 只在已有内容后**追加**：End 把光标放到末尾，再逐字打（不用 fill）
+        // type 中的换行可能变成回车，干跑也必须只插入文本。
         await page.keyboard.press("End");
-        await page.keyboard.type(text, { delay: 12 });
+        await page.keyboard.insertText(text);
         await page.waitForTimeout(300);
 
         const filled = await readCommentInput(input);
-        const bodyOk = collapse(filled).includes(collapse(text).slice(0, 6));
+        const bodyOk = collapse(filled) === collapse(prefix + text) || collapse(filled) === collapse(`${prefix} ${text}`);
         const prefixOk = !hadAtPrefix || hasAtPrefix(filled);
         if (!prefixOk || !bodyOk) {
           return {
             ok: false as const,
             code: "input",
-            error: `输入框内容不对（正文丢了/前缀变了），已停止：当前是「${collapse(filled).slice(0, 60)}」`,
+            error: "输入框正文或前缀校验失败，未提交。",
           };
         }
         if (!commit) {
@@ -1334,56 +1276,49 @@ async function main(): Promise<void> {
           };
         }
 
-        if (Date.now() >= deadlineAt) {
-          return {
-            ok: false as const,
-            code: "timeout",
-            error: "已超过服务端等待时限，未提交（避免服务端已记超时后再发出造成重复回复）。",
-          };
+        const before = await readCommentBlocks(page);
+        const fresh = strictCommentTarget(before, target);
+        const current = before[fresh.index];
+        if (!current || !current.ids.includes(parentId) || current.authorId !== block.authorId ||
+          !(await isBoundCommentInput(input, parentId, true)) || !commentRoute(page.url(), itemId)) {
+          return { ok: false as const, code: "target", error: "提交前作品或目标评论发生变化，未提交。" };
         }
-
+        const known = new Set(before.flatMap((entry) => entry.ids));
+        request.beginSubmit();
         const submitted = await submitComment(page, input);
-        if (!submitted) {
-          return {
-            ok: false as const,
-            code: "submit",
-            error: "回车与「发送」都没提交成功（输入框里还留着内容）。别当成发出去了。",
-          };
-        }
-
-        // 回读：滚到底找自己那条（提交成功 ≠ 页面上看得到）
-        await scrollCommentPanel(page, 3);
-        const probe = collapse(text).slice(0, 10);
-        const echo = parseCommentBlocks(await readCommentBlocks(page)).find((comment) =>
-          collapse(comment.text).includes(probe),
-        );
+        // 即便输入已清，导航或回读异常也必须交给请求边界报告 submit 未知。
+        if (request.remaining() > 2_500) await scrollCommentPanel(page, 3);
+        const after = await readCommentBlocks(page);
+        if (!commentRoute(page.url(), itemId)) throw request.uncertain();
+        const echoId = confirmedEcho(after, known, parentId, selfUid, text);
+        if (!submitted && !echoId) throw request.uncertain();
 
         return {
           ok: true as const,
           dryRun: false,
           matchedBy: hit.matchedBy,
-          readback: echo !== null,
-          echoId: echo?.id ?? null,
-          note: echo
+          readback: echoId !== null,
+          echoId,
+          note: echoId
             ? "已回读确认：这条回复出现在评论区"
-            : "已提交，但没在页面上回读到（可能还在加载）：别断言对方一定看到了",
+            : "已执行提交且输入框清空，未回读确认送达，请先核实，不要重发。",
         };
       }, deadlineAt);
 
       if (!outcome.ok) {
-        log.warn(`comment.reply 失败（code=${outcome.code}）：${outcome.error}`);
+        log.warn(`comment.reply 失败（code=${outcome.code}）`);
         reply(inFrame, { ok: false, error: outcome.error, code: outcome.code, itemId });
         return;
       }
 
       log.info(
-        `comment.reply 成功：id=${itemId} matchedBy=${outcome.matchedBy} dryRun=${outcome.dryRun} ` +
+        `comment.reply 成功：matchedBy=${outcome.matchedBy} dryRun=${outcome.dryRun} ` +
           `readback=${outcome.dryRun ? "-" : String(outcome.readback)}`,
       );
 
       reply(inFrame, { error: null, itemId, ...outcome });
     } catch (error) {
-      failComment(inFrame, `comment.reply(${itemId})`, error);
+      failComment(inFrame, "comment.reply", error);
     }
   };
 
