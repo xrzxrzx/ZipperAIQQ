@@ -161,6 +161,32 @@ public sealed class VideoReadServiceTests
         Assert.Empty(source.FrameCalls);
     }
 
+    [Fact]
+    public async Task FramesAsync_NoteWithoutImages_ReportsFailureWithoutCapturingVideo()
+    {
+        var source = new FakeSource { Images = [] };
+        var service = CreateService(source, new FakeMedia());
+
+        var outcome = await service.FramesAsync(ItemId, [0]);
+
+        Assert.Contains("没有可取到的图片地址", outcome.Error, StringComparison.Ordinal);
+        Assert.Empty(source.FrameCalls);
+    }
+
+    internal static VideoReadService CreateDisabledService() =>
+        CreateService(new FakeSource(), new FakeMedia(), new DouyinVideoOptions { Enabled = false });
+
+    internal static VideoReadService CreateNoteService(
+        HttpClient http, int count, int cap = 16, int width = 240, int timeoutSeconds = 60)
+    {
+        var source = new FakeSource
+        {
+            Images = Enumerable.Range(0, count).Select(i => $"https://example.invalid/{i}").ToList(),
+        };
+        var options = new DouyinVideoOptions { MaxFrames = cap, FrameMaxWidth = width, TimeoutSeconds = timeoutSeconds };
+        return new VideoReadService(source, new FakeMedia(), options, Logger, http);
+    }
+
     // ───────────── 辅助 ─────────────
 
     private static VideoReadService CreateService(
@@ -200,6 +226,8 @@ public sealed class VideoReadServiceTests
 
         public bool BrokenAudio { get; init; }
 
+        public IReadOnlyList<string>? Images { get; init; }
+
         public bool IsReady => Ready;
 
         public string NotReadyReason => Ready ? string.Empty : "抖音未连接：浏览器底座还没连上 /ws/channel。";
@@ -210,7 +238,8 @@ public sealed class VideoReadServiceTests
 
         public Task<DouyinVideoInfo> ResolveVideoAsync(
             string itemId, int timeoutMs, CancellationToken ct = default) =>
-            Task.FromResult(new DouyinVideoInfo(itemId, "测试视频", DurationMs, ["https://x/a.mp4"]));
+            Task.FromResult(new DouyinVideoInfo(
+                itemId, "测试视频", DurationMs, ["https://x/a.mp4"], Images, Images is not null));
 
         public Task<DouyinVideoFrames> CaptureFramesAsync(
             string itemId,

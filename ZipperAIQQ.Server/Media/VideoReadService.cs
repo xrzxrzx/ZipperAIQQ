@@ -52,6 +52,7 @@ public sealed class VideoReadService : IVideoReader
 
     private readonly IDouyinMediaSource _source;
     private readonly IDeepSeekMediaClient _media;
+    private readonly NoteImageReader _noteImages;
 
     /// <summary>图文取图用的 HttpClient（图片 CDN；带浏览器 UA/Referer，30 秒超时）。</summary>
     private static readonly HttpClient ImageHttp = CreateImageHttp();
@@ -68,11 +69,13 @@ public sealed class VideoReadService : IVideoReader
     private readonly DouyinVideoOptions _options;
     private readonly ILogger _logger;
 
+    /// <summary>图文下载默认复用带站点请求头的客户端；注入时由调用方管理其生命周期。</summary>
     public VideoReadService(
         IDouyinMediaSource source,
         IDeepSeekMediaClient media,
         DouyinVideoOptions options,
-        ILogger logger)
+        ILogger logger,
+        HttpClient? imageHttp = null)
     {
         ArgumentNullException.ThrowIfNull(source);
         ArgumentNullException.ThrowIfNull(media);
@@ -83,6 +86,7 @@ public sealed class VideoReadService : IVideoReader
         _media = media;
         _options = options;
         _logger = logger;
+        _noteImages = new NoteImageReader(imageHttp ?? ImageHttp, logger);
 
         if (options.AudioWindowSeconds > MaxAudioWindowSeconds)
         {
@@ -144,33 +148,13 @@ public sealed class VideoReadService : IVideoReader
         }
 
         var width = Math.Clamp(_options.FrameMaxWidth, 120, HardMaxFrameWidth);
-        // 图文作品（note）没有可抽帧的视频画面（video.play_addr 是配乐 mp3）—— 直接把图片字节下载回来当"帧"给模型看。
+        // 图文作品的播放地址是配乐；从原图生成有界的模型输入，不走视频抽帧。
         try
         {
             var info = await _source.ResolveVideoAsync(itemId, TimeoutMs, ct).ConfigureAwait(false);
             if (info.IsNote)
             {
-                var urls = (info.Images ?? []).Take(cap).ToList();
-                if (urls.Count == 0)
-                {
-                    return VideoFramesOutcome.Failed("这条图文作品没有可取到的图片地址。");
-                }
-
-                var images = new List<VideoFrameImage>();
-                for (var i = 0; i < urls.Count; i += 1)
-                {
-                    using var response = await ImageHttp.GetAsync(urls[i], HttpCompletionOption.ResponseContentRead, ct).ConfigureAwait(false);
-                    response.EnsureSuccessStatusCode();
-                    var bytes = await response.Content.ReadAsByteArrayAsync(ct).ConfigureAwait(false);
-                    var mime = response.Content.Headers.ContentType?.MediaType ?? "image/jpeg";
-                    images.Add(new VideoFrameImage(i, 0, bytes, mime));
-                }
-
-                var total = info.Images?.Count ?? urls.Count;
-                var countNote = urls.Count < total
-                    ? $"共 {total} 张，一次最多给 {cap} 张，先给前 {urls.Count} 张。"
-                    : $"共 {urls.Count} 张，全部给出。";
-                return new VideoFramesOutcome(images, $"这是图文作品（不是视频抽帧）的图片：{countNote}", null);
+                return await _noteImages.ReadAsync(info.Images ?? [], cap, width, TimeoutMs, ct).ConfigureAwait(false);
             }
         }
         catch (OperationCanceledException) when (ct.IsCancellationRequested)
@@ -179,8 +163,8 @@ public sealed class VideoReadService : IVideoReader
         }
         catch (Exception ex)
         {
-            _logger.Warning(ex, "图文取图失败：itemId={ItemId}", itemId);
-            return VideoFramesOutcome.Failed($"图文取图失败：{ex.Message}");
+            _logger.Warning("图文取图失败：{ErrorType}", ex.GetType().Name);
+            return VideoFramesOutcome.Failed("图文取图失败，请稍后重试。");
         }
 
         try
