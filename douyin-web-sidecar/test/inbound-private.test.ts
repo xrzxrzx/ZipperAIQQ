@@ -67,11 +67,11 @@ test("空正文 77：同帧 ext 精确补全，冲突不猜，不触发 DOM，�
   const lookup = async () => { lookups += 1; return "7000000000000000099"; };
   const publish = (serverMessageId: string, ext?: Record<string, string>, content = "", conversationId = "0:1:1000000000:1234567890") =>
     listener.publishPrivateMessage({ conversationId, conversationType: 1, sender: "1234567890", messageType: 77, serverMessageId, content, ext }, undefined, lookup);
-  publish("101", { "a:itemId": id, "s:title": "SENTINEL" });
-  publish("101", { "a:itemId": id });
-  publish("101", { "a:itemId": id }, "", "0:1:1000000000:9876543210");
-  publish("103", { "a:itemId": id, "a:noteId": "7000000000000000022" });
-  publish("104", { "a:itemId": id }, JSON.stringify({ title: "已有正文" }));
+  publish("101", { "a:share_item_id": id, "s:title": "SENTINEL" });
+  publish("101", { "a:share_item_id": id });
+  publish("101", { "a:share_item_id": id }, "", "0:1:1000000000:9876543210");
+  publish("103", { "a:share_item_id": id, "a:noteId": "7000000000000000022" });
+  publish("104", { "a:share_item_id": id }, JSON.stringify({ title: "已有正文" }));
   assert.equal(frames.length, 3);
   assert.equal(lookups, 0);
   assert.deepEqual(frames[0]?.data?.segments, [{ type: "text", text: `[分享卡片（id=${id}）]` }]);

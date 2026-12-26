@@ -592,7 +592,7 @@ test("77 空正文：同帧作品字段、可信直链与语义卡片可独立�
   const link = `https://www.douyin.com/note/${id}?secret=SENTINEL`;
   const card = JSON.stringify({ note_card: { aweme_id_str: id } });
   const samples: Record<string, string>[] = [
-    { "s:aweme_id": id }, { share_url: link }, { share_card: card },
+    { "a:share_item_id": id }, { "s:aweme_id": id }, { share_url: link }, { share_card: card },
     { itemId: id, "a:share_url": link, note_card: card },
   ];
   for (const ext of samples) {

@@ -1078,6 +1078,7 @@ function isImageAddress(value: string): boolean {
 
 const WORK_ID_KEYS = new Set([
   "itemId", "item_id", "awemeId", "aweme_id", "awemeIdStr", "aweme_id_str", "noteId", "note_id", "videoId", "video_id",
+  "share_item_id", "shareItemId",
 ]);
 const SKIP_SHARE_KEYS = new Set(["user", "author", "sender", "avatar", "avatar_url", "sec_uid", "uid"]);
 
