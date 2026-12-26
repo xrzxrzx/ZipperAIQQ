@@ -276,6 +276,8 @@ export const MESSAGE_TYPE = {
   text: 10001,
   sticker: 10002,
   image: 10003,
+  /** 2026-12-21 私信图片（#14）；资源标识不等于可下载地址。 */
+  imageAlt: 27,
   video: 10004,
   file: 10005,
   audio: 10006,
@@ -297,7 +299,7 @@ export const MESSAGE_TYPE = {
   /**
    * 图文（note）分享卡片：2026-12-22 真机主人在私信里分享图文，入站 messageType=77
    * （不是 105/8）→ 不认它只会显示 `[消息类型:77]`。字段名待抓包定形：按分享卡片解析，
-   * 并用 {@link findAwemeIdDeep} 深度找 19 位作品 id / 作品链接兜底；取不到会打键名形状 warn。
+   * 并用 {@link noteShareId} 校验作品字段 / 作品链接；取不到会打键名形状 warn。
    */
   noteShare: 77,
   /** 命令型事件（已读回执等）：**必须丢弃**，否则会被当成消息回给用户。 */
@@ -359,7 +361,7 @@ export interface NormalizedInbound {
  */
 export type ProtocolWarn = (message: string) => void;
 
-/** 默认出口：控制台（sidecar 的 stdout/stderr 由服务端一并收走，warn 不会丢）。 */
+/** 独立调用时退回控制台；生产旁听器显式传入业务日志。 */
 const warnToConsole: ProtocolWarn = (message) => {
   console.warn(message);
 };
@@ -396,7 +398,13 @@ export function normalizePrivateMessage(
 
   const peer = resolution.peer;
 
-  const content = parseContentJson(body.content);
+  const media = messageType === MESSAGE_TYPE.noteShare || messageType === MESSAGE_TYPE.imageAlt
+    ? parseMediaEnvelope(body.content)
+    : undefined;
+  const content = media?.content ?? parseContentJson(body.content);
+  const describe = (): string => media
+    ? `${describeContentShape(content)} envelope=${media.shape}`
+    : describeContentShape(content);
   const placeholders: string[] = [];
   const imageUrls: string[] = [];
   const audioUrls: string[] = [];
@@ -415,17 +423,19 @@ export function normalizePrivateMessage(
     }
 
     case MESSAGE_TYPE.image:
+    case MESSAGE_TYPE.imageAlt:
     case MESSAGE_TYPE.legacyImage: {
-      const urls = collectMediaUrls(content);
+      const candidates = collectMediaUrls(content);
+      const urls = messageType === MESSAGE_TYPE.imageAlt ? candidates.filter(isImageAddress) : candidates;
       if (urls.length > 0) {
         imageUrls.push(...urls);
       } else {
-        // BUG-02：抖音私信图片的真实 content 形状至今没有抓包样本，`collectImageUrls`
+        // BUG-02：抖音私信图片的真实 content 形状至今没有抓包样本，`collectMediaUrls`
         // 只认四种形状，认不出就退化成 `[图片]` 占位 —— 模型端只看到一个占位符，
         // 这就是「抖音通道读不到图片」的另一半（服务端侧的批段合并丢失已在 BatchSegments 修）。
         // 这条 warn 只打**键名 + 类型 + 数组长度**：真实 URL 带 `x-signature` 与 `from=<uid>`，
         // 打出来就是敏感信息泄漏（项目 CI 有真实账号守卫）。
-        warn(`图片消息无法提取 url：type=${messageType} ${describeContentShape(content)}`);
+        warn(`图片消息无法提取 url：type=${messageType} ${describe()}`);
         placeholders.push("[图片]");
       }
       break;
@@ -479,7 +489,9 @@ export function normalizePrivateMessage(
     case MESSAGE_TYPE.shareCard:
     case MESSAGE_TYPE.shareCardAlt:
     case MESSAGE_TYPE.noteShare: {
-      sharedItemId = firstNonEmpty(str(content.itemId), str(content.item_id), findAwemeIdDeep(content));
+      sharedItemId = messageType === MESSAGE_TYPE.noteShare
+        ? noteShareId(content)
+        : firstNonEmpty(str(content.itemId), str(content.item_id), findAwemeIdDeep(content));
       const title = firstNonEmpty(
         str(content.title),
         str(content.desc),
@@ -492,7 +504,7 @@ export function normalizePrivateMessage(
         placeholders.push(title ? `[分享:${title}（id=${sharedItemId}）]` : `[分享卡片（id=${sharedItemId}）]`);
       } else {
         // 2026-12-22：新卡片类型（如 77）字段名未知，取不到 id 时把 content 的键名形状写进日志（不含值）
-        warn(`分享卡片无法提取 itemId：type=${messageType} ${describeContentShape(content)}`);
+        warn(`分享卡片无法提取 itemId：type=${messageType} ${describe()}`);
         placeholders.push(title ? `[分享:${title}]` : "[分享卡片]");
       }
       break;
@@ -1022,20 +1034,82 @@ function collectMediaUrls(content: Record<string, unknown>): string[] {
   return dedupe(urls);
 }
 
-/**
- * `content` 的形状摘要：**只有键名与类型，绝不含值本体**。
- *
- * 例（这就是下次真机抓包时要看到的定形依据）：
- *   `keys=url_list:array(2) of string, width:number`
- *   `keys=url:object{uri,url_list}`
- *
- * 为什么不打值：图片 URL 里带 `x-signature` 与 `from=<uid>`，属敏感信息（CI 有真实账号守卫）。
- * 深度只走两层：再深对「定形」没帮助，反倒更容易把签名参数带出来。
- */
+/** #15：旧解析把缺字段、空对象和合法 JSON 标量全折成 {}。只限层解开 content 本身，不解析标题等自由文本。 */
+function parseMediaEnvelope(raw: string | undefined): { content: Record<string, unknown>; shape: string } {
+  if (raw === undefined || raw === "") {
+    return { content: {}, shape: raw === undefined ? "missing" : "empty-string" };
+  }
+  let text = raw;
+  for (let layer = 1; layer <= 3; layer += 1) {
+    if (text.length > 256 * 1024) {
+      return { content: {}, shape: `oversize@${layer}` };
+    }
+    let value: unknown;
+    try {
+      value = JSON.parse(text);
+    } catch {
+      return { content: {}, shape: layer === 1 ? "invalid-json" : `string@${layer - 1}` };
+    }
+    if (typeof value === "string") {
+      text = value;
+      continue;
+    }
+    const content = asRecord(value);
+    if (content) {
+      return { content, shape: `${Object.keys(content).length === 0 ? "empty-object" : "object"}@${layer}` };
+    }
+    const kind = Array.isArray(value) ? `array(${value.length})` : value === null ? "null" : typeof value;
+    return { content: {}, shape: `${kind}@${layer}` };
+  }
+  return { content: {}, shape: "string-depth-limit" };
+}
+
+function isImageAddress(value: string): boolean {
+  if (!/^https?:\/\/[^/\s]/.test(value) || !URL.canParse(value)) {
+    return false;
+  }
+  const url = new URL(value);
+  return !url.username && !url.password;
+}
+
+const WORK_ID_KEYS = new Set([
+  "itemId", "item_id", "awemeId", "aweme_id", "awemeIdStr", "aweme_id_str", "noteId", "note_id", "videoId", "video_id",
+]);
+const SKIP_SHARE_KEYS = new Set(["user", "author", "sender", "avatar", "avatar_url", "sec_uid", "uid"]);
+
+/** #15：只读卡片本身和 note_card 的直接字段；推荐作品、历史消息等子树既不参与取号也不参与冲突判定。 */
+function noteShareId(content: Record<string, unknown>): string | undefined {
+  const ids = new Set<string>();
+  for (const card of [content, asRecord(content.note_card)]) {
+    if (!card) {
+      continue;
+    }
+    for (const key of WORK_ID_KEYS) {
+      const value = card[key];
+      if (typeof value === "number" && !Number.isSafeInteger(value)) {
+        return undefined;
+      }
+      if (typeof value === "string" && /^\d{19}$/.test(value.trim())) {
+        ids.add(value.trim());
+      }
+    }
+    for (const value of [card.jump_url, card.url]) {
+      if (typeof value !== "string") {
+        continue;
+      }
+      const id = /^https?:\/\/(?:www\.)?douyin\.com\/(?:video|note)\/(\d{19})\/?(?:[?#]|$)/i.exec(value.trim())?.[1];
+      if (id) {
+        ids.add(id);
+      }
+    }
+  }
+  return ids.size === 1 ? ids.values().next().value : undefined;
+}
+
 /**
  * 在 content 里深度找一个作品 id（19 位纯数字，或形如 `https://www.douyin.com/video|note/<19位>` 的链接）。
  *
- * 2026-12-22：主人在私信里分享图文，入站 messageType=77 —— 不在文档的 105/8 里，字段名未知。
+ * 仅保留 105/8 的旧兼容逻辑，77 走 noteShareId 的限定路径。
  * 先按已知键名（itemId/item_id/...）找，找不到再递归（最多 4 层）兜底；只认 19 位纯数字 / 作品链接，
  * 不会把 10 位的用户 uid 或签名 URL 参数当成作品 id。
  */
@@ -1068,7 +1142,7 @@ function findAwemeIdDeep(value: unknown, depth = 0): string | undefined {
     return undefined;
   }
 
-  for (const key of ["itemId", "item_id", "awemeId", "aweme_id", "awemeIdStr", "aweme_id_str", "noteId", "note_id", "videoId", "video_id"]) {
+  for (const key of WORK_ID_KEYS) {
     const hit = str(rec[key])?.trim();
     if (hit && /^\d{19}$/.test(hit)) {
       return hit;
@@ -1076,9 +1150,8 @@ function findAwemeIdDeep(value: unknown, depth = 0): string | undefined {
   }
 
   // 用户/作者/头像这些子树里没有作品 id，跳过省得误取
-  const skip = new Set(["user", "author", "sender", "avatar", "avatar_url", "sec_uid", "uid"]);
   for (const [key, child] of Object.entries(rec)) {
-    if (skip.has(key)) {
+    if (SKIP_SHARE_KEYS.has(key)) {
       continue;
     }
     const hit = findAwemeIdDeep(child, depth + 1);
@@ -1088,28 +1161,52 @@ function findAwemeIdDeep(value: unknown, depth = 0): string | undefined {
   }
   return undefined;
 }
+// JSON 的键也可能是用户标识或完整 URL。只展示已知结构名，不输出任意动态键。
+const SHAPE_KEYS = new Set([
+  ...WORK_ID_KEYS, "url", "uri", "url_list", "preview", "image_url", "resource_url", "width", "height", "duration",
+  "oid", "skey", "data_size", "md5", "cover_width", "cover_height", "from_gallery", "aweType", "jump_url", "note_card",
+  "title", "desc", "text", "aweme_title", "aweme_desc",
+]);
+
+function shapeKeys(record: Record<string, unknown>): string[] {
+  const keys: string[] = [];
+  for (const key in record) {
+    if (Object.hasOwn(record, key)) {
+      keys.push(key);
+      if (keys.length === 16) {
+        break;
+      }
+    }
+  }
+  return keys.sort();
+}
+
+function shapeKey(key: string): string {
+  return SHAPE_KEYS.has(key) ? key : "?";
+}
+
 function describeContentShape(content: Record<string, unknown>): string {
-  const keys = Object.keys(content).sort();
+  const keys = shapeKeys(content);
   if (keys.length === 0) {
     return "keys=(empty)";
   }
 
-  const parts = keys.map((key) => `${key}:${describeValueType(content[key])}`);
-  return `keys=${parts.join(", ")}`;
+  const parts = keys.map((key) => `${shapeKey(key)}:${describeValueType(content[key])}`);
+  return `keys=${parts.join(", ")}`.slice(0, 512);
 }
 
 /** 单个值的类型描述（数组带上长度与元素类型；对象只列键名）。 */
-function describeValueType(value: unknown): string {
+function describeValueType(value: unknown, depth = 0): string {
   if (Array.isArray(value)) {
     const items: unknown[] = value;
-    return items.length === 0
-      ? "array(0)"
-      : `array(${items.length}) of ${describeValueType(items[0])}`;
+    return items.length === 0 || depth >= 2
+      ? `array(${items.length})`
+      : `array(${items.length}) of ${describeValueType(items[0], depth + 1)}`;
   }
 
   const inner = asRecord(value);
   if (inner) {
-    const keys = Object.keys(inner).sort();
+    const keys = shapeKeys(inner).map(shapeKey);
     return keys.length > 0 ? `object{${keys.join(",")}}` : "object";
   }
 

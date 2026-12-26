@@ -558,7 +558,7 @@ test("normalizePrivateMessage：type=77 图文分享卡片（顶层 itemId / tit
   assert.deepEqual(event?.placeholders, ["[分享:某条图文（id=7721422520934468915）]"]);
 });
 
-test("normalizePrivateMessage：type=77 字段名未知时深度找 19 位作品 id / 作品链接", () => {
+test("normalizePrivateMessage：type=77 识别 note_card 作品号 / 顶层作品链接", () => {
   const nested = normalizePrivateMessage(
     {
       conversationId: CONVERSATION,
@@ -583,4 +583,103 @@ test("normalizePrivateMessage：type=77 字段名未知时深度找 19 位作品
     SELF,
   );
   assert.equal(linked?.sharedItemId, "7721422520934468915");
+});
+
+// #14 / #15：2026-12-21、22 确认类型，77 现场仅有 keys=(empty)；以下均为合成边界，不冒充现场字段。
+function mediaMessage(messageType: number, content?: string) {
+  const warnings: string[] = [];
+  const event = normalizePrivateMessage(
+    { conversationId: CONVERSATION, conversationType: 1, sender: PEER, messageType, content },
+    SELF, Date.now, (message) => warnings.push(message),
+  );
+  assert.ok(event);
+  return { event, warnings };
+}
+
+test("27：现有图片路径去重保序，忽略资源标识和非地址，不改旧类型", () => {
+  assert.equal(MESSAGE_TYPE.imageAlt, 27);
+  const first = "https://example.invalid/one";
+  const second = "https://example.invalid/two";
+  for (const type of [27, 2, 10003]) {
+    const { event, warnings } = mediaMessage(type, JSON.stringify({
+      url_list: [first], url: { url_list: [first, second], uri: second }, avatar: { url: first },
+    }));
+    assert.deepEqual(event.imageUrls, [first, second]);
+    assert.deepEqual(warnings, []);
+    assert.deepEqual(toInboundFrame(event).data?.segments, [{ type: "image", url: first }, { type: "image", url: second }]);
+  }
+  const { event, warnings } = mediaMessage(27, JSON.stringify({
+    url: "http-not-a-url", resource_url: { oid: "SENTINEL", skey: "SENTINEL" }, avatar: { url: first },
+  }));
+  assert.deepEqual(event.imageUrls, []);
+  assert.deepEqual(event.placeholders, ["[图片]"]);
+  assert.match(warnings[0] ?? "", /resource_url:object\{oid,skey\}/);
+  assert.doesNotMatch(warnings.join(), /SENTINEL|example/);
+});
+
+test("77：区分空形状原因，有限解包顶层字符串，不输出内容", () => {
+  assert.equal(MESSAGE_TYPE.noteShare, 77);
+  const cases: [string | undefined, string][] = [
+    [undefined, "missing"], ["", "empty-string"], ["{}", "empty-object@1"], ["null", "null@1"],
+    ["[1]", "array(1)@1"], ["123", "number@1"], ["SENTINEL", "invalid-json"],
+    [JSON.stringify("SENTINEL"), "string@1"], [JSON.stringify("{}"), "empty-object@2"],
+    [JSON.stringify(JSON.stringify(JSON.stringify("{}"))), "string-depth-limit"], ["X".repeat(262145), "oversize@1"],
+  ];
+  for (const [raw, kind] of cases) {
+    const { event, warnings } = mediaMessage(77, raw);
+    assert.deepEqual(event.placeholders, ["[分享卡片]"]);
+    assert.ok(warnings[0]?.includes(`keys=(empty) envelope=${kind}`), kind);
+    assert.doesNotMatch(warnings.join(), /SENTINEL/);
+  }
+  const raw = JSON.stringify(JSON.stringify({ note_card: { aweme_id_str: "7000000000000000001" } }));
+  const { event, warnings } = mediaMessage(77, raw);
+  assert.equal(event.sharedItemId, "7000000000000000001");
+  assert.deepEqual(warnings, []);
+});
+
+test("77：作者号、消息号、冲突、精度丢失、错域、超长链接编号和过深结构均不取号", () => {
+  const id = "7000000000000000001";
+  for (const content of [
+    { author: { itemId: id }, message_id: id }, { itemId: Number(id) }, { itemId: "short" },
+    { itemId: id, note_card: { aweme_id_str: "7000000000000000002" } },
+    { jump_url: `https://example.invalid/note/${id}` }, { jump_url: `https://www.douyin.com/note/${id}0` },
+    { title: `https://www.douyin.com/note/${id}` }, { a: { b: { c: { d: { e: { itemId: id } } } } } },
+  ]) {
+    const { event, warnings } = mediaMessage(77, JSON.stringify(content));
+    assert.equal(event.sharedItemId, undefined);
+    assert.equal(warnings.length, 1);
+    assert.doesNotMatch(warnings.join(), /700000|https:/);
+  }
+});
+
+test("77：推荐、关联作品和长数组不提供作品号，也不干扰卡片本身", () => {
+  const other = "7000000000000000002";
+  const id = "7000000000000000001";
+  const unrelated = {
+    recommendations: [{ itemId: other }],
+    history: { note_card: { aweme_id_str: other }, jump_url: `https://www.douyin.com/note/${other}` },
+    note_card: { recommendations: [{ item_id: other }] },
+  };
+  const missing = mediaMessage(77, JSON.stringify(unrelated));
+  assert.equal(missing.event.sharedItemId, undefined);
+  assert.equal(missing.warnings.length, 1);
+  for (const card of [
+    { ...unrelated, itemId: id },
+    { ...unrelated, note_card: { ...unrelated.note_card, aweme_id_str: id } },
+    { images: Array.from({ length: 150 }, () => ({ itemId: other })), itemId: id },
+  ]) {
+    const { event, warnings } = mediaMessage(77, JSON.stringify(card));
+    assert.equal(event.sharedItemId, id);
+    assert.deepEqual(warnings, []);
+  }
+});
+
+test("诊断：动态键与值均脱敏，限制数组深度及输出长度", () => {
+  const fields = Object.fromEntries(Array.from({ length: 100 }, (_, index) => [
+    `SENTINEL${index}`, [[[{ SENTINEL: "SENTINEL" }]]],
+  ]));
+  const { warnings } = mediaMessage(77, JSON.stringify(fields));
+  assert.equal(warnings.length, 1);
+  assert.doesNotMatch(warnings.join(), /SENTINEL/);
+  assert.ok(warnings.join().length < 600);
 });

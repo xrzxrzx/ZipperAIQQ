@@ -75,6 +75,8 @@ export class InboundListener {
 
   /** 幂等窗口（平台消息 id）。 */
   private readonly seen = new IdLru(800);
+  /** 同一类型和结构每分钟只报一次，避免未知消息洪峰占满日志。 */
+  private readonly shapeWarnings = new Map<string, number>();
 
   /**
    * 互动通知（评论 / @）的幂等窗口。
@@ -360,8 +362,24 @@ export class InboundListener {
       return;
     }
 
+    this.publishPrivateMessage(message, headers);
+  }
+
+  /** 已解码私信的统一入口；与 protobuf 解码分开，便于离线回放。 */
+  publishPrivateMessage(message: ProtoMessageBody, headers?: { key: string; value: string }[]): void {
     const selfUid = this.selfUid();
-    const normalized = normalizePrivateMessage(message, selfUid);
+    const normalized = normalizePrivateMessage(message, selfUid, Date.now, (warning) => {
+      const now = Date.now();
+      for (const [key, expiresAt] of this.shapeWarnings) {
+        if (expiresAt <= now) {
+          this.shapeWarnings.delete(key);
+        }
+      }
+      if (!this.shapeWarnings.has(warning) && this.shapeWarnings.size < 64) {
+        this.shapeWarnings.set(warning, now + 60_000);
+        this.log.warn(warning);
+      }
+    });
     if (!normalized) {
       this.stats.dropped += 1;
 
