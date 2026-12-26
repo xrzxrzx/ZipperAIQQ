@@ -95,6 +95,13 @@ public sealed class PermissionGateTests
     }
 
     [Fact]
+    public void MediaVideo_default_and_hard_floor_require_admin()
+    {
+        Assert.Equal(Role.Admin, PermissionGate.DefaultRoleOf(ToolCapability.MediaVideo));
+        Assert.Equal(Role.Admin, PermissionGate.HardFloorOf(ToolCapability.MediaVideo));
+    }
+
+    [Fact]
     public void HardFloor_allows_equal_or_stricter()
     {
         // ValidateHardFloor 要求**所有**硬底线能力都在字典里（缺一个就抛），
