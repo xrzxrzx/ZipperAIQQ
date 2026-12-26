@@ -1128,7 +1128,6 @@ export function shareFromExt(ext: Record<string, string> | undefined): {
   const ids = new Set<string>();
   const fields: string[] = [];
   const keys: string[] = [];
-  let otherKeys = 0;
   let count = 0;
   let remaining = 256 * 1024;
   for (const rawKey in ext) {
@@ -1136,17 +1135,16 @@ export function shareFromExt(ext: Record<string, string> | undefined): {
     // 扫描无法完成时不返回先遇到的候选，避免漏掉后面的冲突。
     if (++count > 128 || rawKey.length > 256) return { shape: "limit", conflict: true };
     const key = rawKey.replace(/^[as]:/, "");
-    if (WORK_ID_KEYS.has(key) || EXT_CARD_KEYS.has(key) || EXT_LINK_KEYS.has(key) ||
-      ["title", "desc", "text", "aweme_title", "aweme_desc", "uri", "oid", "skey", "md5", "data_size"].includes(key)) {
-      if (keys.length < 12) keys.push(key);
-    } else {
-      otherKeys += 1;
+    const raw = ext[rawKey];
+    // 只记录字段名和值长度，便于确认真实协议；绝不记录字段值。
+    if (keys.length < 32) {
+      const name = /^[a-zA-Z0-9_:.<>-]{1,48}$/.test(rawKey) ? rawKey : "?";
+      keys.push(`${name}=${typeof raw === "string" ? raw.length : -1}`);
     }
     const isCard = EXT_CARD_KEYS.has(key);
     const isLink = EXT_LINK_KEYS.has(key);
     if (!isCard && !isLink && !WORK_ID_KEYS.has(key)) continue;
 
-    const raw = ext[rawKey];
     if (typeof raw !== "string" || (remaining -= raw.length) < 0) return { shape: "limit", conflict: true };
     const card = isCard ? parseMediaEnvelope(raw) : undefined;
     if (fields.length < 8) fields.push(`${key}:${card?.shape ?? "string"}`);
@@ -1154,7 +1152,7 @@ export function shareFromExt(ext: Record<string, string> | undefined): {
       return { shape: `count=${count} [${fields.join(",")}]`, conflict: true };
     }
   }
-  const shape = `count=${count} keys=[${keys.join(",")}] other=${otherKeys} [${fields.join(",")}]`;
+  const shape = `count=${count} keys=[${keys.join(",")}] [${fields.join(",")}]`;
   const itemId = ids.values().next().value;
   return itemId ? { itemId, shape, conflict: false } : { shape, conflict: false };
 }

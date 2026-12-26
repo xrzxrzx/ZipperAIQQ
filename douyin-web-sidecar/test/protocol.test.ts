@@ -611,14 +611,16 @@ test("77 空正文：同帧作品字段、可信直链与语义卡片可独立�
 test("77 ext：不猜无关编号，不读推荐子树，拒绝伪域名、无语义 JSON 和任意键名泄漏", () => {
   const id = "7000000000000000001";
   const hit = shareFromExt({
-    "s:client_message_id": id, user_id: id, SENTINEL: JSON.stringify({ itemId: id }),
+    "s:client_message_id": id, user_id: id, arbitrary: JSON.stringify({ itemId: id }),
     url: `https://www.douyin.com.example.invalid/note/${id}`,
     share_card: JSON.stringify({ recommendations: [{ itemId: id }], author: { item_id: id } }),
     share_info: "SENTINEL", item_id: "123",
   });
   assert.equal(hit.itemId, undefined);
   assert.equal(hit.conflict, false);
-  assert.doesNotMatch(hit.shape, /SENTINEL|client_message_id|user_id|700000|https:/);
+  assert.doesNotMatch(hit.shape, /700000|https:|SENTINEL/);
+  assert.match(hit.shape, /s:client_message_id=19/);
+  assert.match(hit.shape, /share_info=8/);
   assert.equal(shareFromExt(undefined).itemId, undefined);
 });
 
