@@ -297,6 +297,63 @@ export async function readTail(page: Page, limit = 6): Promise<ChatBubble[]> {
   return bubbles.slice(-limit);
 }
 
+/**
+ * 空正文图文分享的只读兜底。/chat 虚拟列表可能根本没挂载这条消息；
+ * 下列属性是保守的候选标记，并非已确认的线上结构。缺少任一关联就不补，
+ * 不靠当前会话名、气泡顺序或正文猜测。调用方负责整个补全任务的截止时间。
+ */
+export async function resolveShareCard(page: Page, conversationId: string, messageId: string): Promise<string | undefined> {
+  if (!conversationId.trim() || !/^[1-9]\d*$/.test(messageId)) return undefined;
+  const messageSelector = "[data-message-id],[data-msg-id],[data-server-message-id]";
+  for (let attempt = 0; attempt < 3; attempt++) {
+    try {
+      // 在同一个同步 DOM 快照内核实会话、气泡、直链，避免两次读取间发生会话切换。
+      const result: unknown = await page.locator(messageSelector).evaluateAll((nodes, target) => {
+        const chat = new URL(target.chatUrl);
+        const here = nodes[0]?.ownerDocument.location;
+        if (!here) return null;
+        if (here.origin !== chat.origin || here.pathname.replace(/\/$/, "") !== chat.pathname) return false;
+        const excluded = [
+          "blockquote", "q", "aside", "[data-quote]", "[data-reference]", "[data-recommend]", "[data-reply-id]",
+          ...["quote", "reference", "recommend", "reply", "preview-list"].flatMap((word) => [
+            `[class*="${word}" i]`, `[data-e2e*="${word}" i]`, `[data-type*="${word}" i]`,
+          ]),
+        ].join(",");
+        const idKeys = ["data-message-id", "data-msg-id", "data-server-message-id"];
+        let message: Element | undefined;
+        for (const node of nodes) {
+          const ids = idKeys.map((key) => node.getAttribute(key)).filter((id) => id !== null);
+          if (!ids.includes(target.messageId)) continue;
+          if (message || ids.some((id) => id !== target.messageId) || node.closest(excluded) ||
+            node.parentElement?.closest(target.messageSelector)) return false;
+          const conversation = node.closest("[data-conversation-id]");
+          if (conversation?.getAttribute("data-conversation-id") !== target.conversationId ||
+            conversation.parentElement?.closest("[data-conversation-id]") || !node.getClientRects().length) return false;
+          message = node;
+        }
+        if (!message) return null;
+        const ids = new Set<string>();
+        for (const anchor of message.querySelectorAll("a[href]")) {
+          if (anchor.closest(target.messageSelector) !== message || anchor.closest(excluded) ||
+            anchor.closest("[data-conversation-id]") !== message.closest("[data-conversation-id]") ||
+            !anchor.getClientRects().length) continue;
+          const href = anchor.getAttribute("href") ?? "";
+          const match = /^(?:https:\/\/(?:www\.)?douyin\.com)?\/(?:note|video)\/([1-9]\d{18})\/?(?:[?#]|$)/i.exec(href);
+          if (match?.[1]) ids.add(match[1]);
+          if (ids.size > 1) return false;
+        }
+        return ids.values().next().value ?? null;
+      }, { conversationId, messageId, messageSelector, chatUrl: SITE.chatUrl });
+      if (result !== null) return typeof result === "string" && /^[1-9]\d{18}$/.test(result) ? result : undefined;
+      if (attempt < 2) await page.waitForTimeout(200);
+    } catch {
+      // 切页或关闭时放弃本次补全，保留原始占位及入站诊断。
+      return undefined;
+    }
+  }
+  return undefined;
+}
+
 /** 在登录页找「扫码登录」弹窗里的二维码（最大方形 canvas / img）。 */
 export async function findQrBox(page: Page): Promise<QrBox | null> {
   return page.evaluate(() => {

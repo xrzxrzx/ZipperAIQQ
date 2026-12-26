@@ -26,6 +26,7 @@ import {
   parseSessionId,
   resolveThreadId,
   sessionIdFor,
+  shareFromExt,
   toInboundFrame,
 } from "../src/protocol.ts";
 
@@ -583,6 +584,63 @@ test("normalizePrivateMessage：type=77 识别 note_card 作品号 / 顶层作�
     SELF,
   );
   assert.equal(linked?.sharedItemId, "7721422520934468915");
+});
+
+// 2026-12-26 现场确认为 77 + 空串；ext 的字段名用合成数据验证，不代表已取得真实卡片。
+test("77 空正文：同帧作品字段、可信直链与语义卡片可独立补全；重复相同编号不算冲突", () => {
+  const id = "7000000000000000001";
+  const link = `https://www.douyin.com/note/${id}?secret=SENTINEL`;
+  const card = JSON.stringify({ note_card: { aweme_id_str: id } });
+  const samples: Record<string, string>[] = [
+    { "s:aweme_id": id }, { share_url: link }, { share_card: card },
+    { itemId: id, "a:share_url": link, note_card: card },
+  ];
+  for (const ext of samples) {
+    const hit = shareFromExt(ext);
+    assert.equal(hit.itemId, id);
+    assert.equal(hit.conflict, false);
+    assert.doesNotMatch(hit.shape, /700000|SENTINEL|https:/);
+    const event = normalizePrivateMessage({
+      conversationId: CONVERSATION, conversationType: 1, sender: PEER, messageType: 77, content: "", ext,
+    }, SELF, Date.now, () => assert.fail("不应出现空卡片告警"));
+    assert.equal(event?.sharedItemId, id);
+    assert.deepEqual(event?.placeholders, [`[分享卡片（id=${id}）]`]);
+  }
+});
+
+test("77 ext：不猜无关编号，不读推荐子树，拒绝伪域名、无语义 JSON 和任意键名泄漏", () => {
+  const id = "7000000000000000001";
+  const hit = shareFromExt({
+    "s:client_message_id": id, user_id: id, SENTINEL: JSON.stringify({ itemId: id }),
+    url: `https://www.douyin.com.example.invalid/note/${id}`,
+    share_card: JSON.stringify({ recommendations: [{ itemId: id }], author: { item_id: id } }),
+    share_info: "SENTINEL", item_id: "123",
+  });
+  assert.equal(hit.itemId, undefined);
+  assert.equal(hit.conflict, false);
+  assert.doesNotMatch(hit.shape, /SENTINEL|client_message_id|user_id|700000|https:/);
+  assert.equal(shareFromExt(undefined).itemId, undefined);
+});
+
+test("77 ext：多来源冲突、数值精度丢失、超限均不采用先到候选，告警不含值", () => {
+  const id = "7000000000000000001";
+  const variants: Record<string, string>[] = [
+    { item_id: id, share_card: JSON.stringify({ item_id: "7000000000000000002" }) },
+    { item_id: id, share_url: "https://www.douyin.com/video/7000000000000000002" },
+    { item_id: id, note_card: JSON.stringify({ aweme_id: Number(id) }) },
+    { item_id: id, share_card: "x".repeat(262145) },
+  ];
+  for (const ext of variants) {
+    const warnings: string[] = [];
+    assert.equal(shareFromExt(ext).conflict, true);
+    const event = normalizePrivateMessage({
+      conversationId: CONVERSATION, conversationType: 1, sender: PEER, messageType: 77, content: "", ext,
+    }, SELF, Date.now, (message) => warnings.push(message));
+    assert.equal(event?.sharedItemId, undefined);
+    assert.deepEqual(event?.placeholders, ["[分享卡片]"]);
+    assert.match(warnings.join(), /ext=.*conflict=true/);
+    assert.doesNotMatch(warnings.join(), /700000|https:/);
+  }
 });
 
 // #14 / #15：2026-12-21、22 确认类型，77 现场仅有 keys=(empty)；以下均为合成边界，不冒充现场字段。

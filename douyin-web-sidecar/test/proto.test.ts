@@ -13,6 +13,9 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { test } from "node:test";
 import protobuf from "protobufjs";
+import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import os from "node:os";
+import { ensureMessageBodyExt } from "../dist/inbound.js";
 
 import { normalizePrivateMessage } from "../src/protocol.ts";
 
@@ -52,6 +55,7 @@ test("关键字段号与上游一致（改了这里就是改了线上契约）",
       messageType: 6,
       sender: 7,
       content: 8,
+      ext: 9,
       createTime: 10,
       referenceInfo: 18,
     },
@@ -158,4 +162,28 @@ test("帧编解码闭环：service=5 的私信帧 → 归一化出文本", () =>
   assert.equal(normalized.text, "舅舅家");
   assert.equal(normalized.threadId, peer);
   assert.equal(normalized.messageId, "7709523357389440570");
+});
+
+test("旧部署的裁剪协议补上字段 9 后可按线上字节解出 ext", async () => {
+  const body = root.lookupType("im_proto.MessageBody");
+  const wire = body.encode(body.create({
+    conversationId: "0:1:1000000000:1234567890", messageType: 77, serverMessageId: "77",
+    content: "", ext: { "a:itemId": "7000000000000000011" },
+  })).finish();
+  const dir = await mkdtemp(path.join(os.tmpdir(), "zipper-inbound-ext-"));
+  try {
+    const legacy = (await readFile(protoPath, "utf8")).replace(/map<string, string> ext = 9;\s*/, "");
+    const temp = path.join(dir, "legacy.proto");
+    await writeFile(temp, legacy, "utf8");
+    const oldRoot = await protobuf.load(temp);
+    assert.equal(oldRoot.lookupType("im_proto.MessageBody").fields.ext, undefined);
+    ensureMessageBodyExt(oldRoot);
+    const decoded = oldRoot.lookupType("im_proto.MessageBody").toObject(
+      oldRoot.lookupType("im_proto.MessageBody").decode(wire), { defaults: false, longs: String },
+    ) as { ext?: Record<string, string>; content?: string };
+    assert.deepEqual(decoded.ext, { "a:itemId": "7000000000000000011" });
+    assert.equal(decoded.content, "");
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
 });

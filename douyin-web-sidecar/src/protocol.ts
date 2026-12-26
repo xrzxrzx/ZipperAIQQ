@@ -315,6 +315,8 @@ export interface ProtoMessageBody {
   messageType?: number;
   sender?: string;
   content?: string;
+  /** MessageBody 字段 9，仅用于本条消息，不能用会话里上一条卡片兜底。 */
+  ext?: Record<string, string>;
   createTime?: string;
   secSender?: string;
   referenceInfo?: { referencedMessageId?: string };
@@ -489,8 +491,9 @@ export function normalizePrivateMessage(
     case MESSAGE_TYPE.shareCard:
     case MESSAGE_TYPE.shareCardAlt:
     case MESSAGE_TYPE.noteShare: {
+      const extra = messageType === MESSAGE_TYPE.noteShare && !body.content ? shareFromExt(body.ext) : undefined;
       sharedItemId = messageType === MESSAGE_TYPE.noteShare
-        ? noteShareId(content)
+        ? extra ? extra.itemId : noteShareId(content)
         : firstNonEmpty(str(content.itemId), str(content.item_id), findAwemeIdDeep(content));
       const title = firstNonEmpty(
         str(content.title),
@@ -504,7 +507,8 @@ export function normalizePrivateMessage(
         placeholders.push(title ? `[分享:${title}（id=${sharedItemId}）]` : `[分享卡片（id=${sharedItemId}）]`);
       } else {
         // 2026-12-22：新卡片类型（如 77）字段名未知，取不到 id 时把 content 的键名形状写进日志（不含值）
-        warn(`分享卡片无法提取 itemId：type=${messageType} ${describe()}`);
+        const extInfo = extra ? ` ext=${extra.shape} conflict=${extra.conflict}` : "";
+        warn(`分享卡片无法提取 itemId：type=${messageType} ${describe()}${extInfo}`);
         placeholders.push(title ? `[分享:${title}]` : "[分享卡片]");
       }
       break;
@@ -1078,8 +1082,7 @@ const WORK_ID_KEYS = new Set([
 const SKIP_SHARE_KEYS = new Set(["user", "author", "sender", "avatar", "avatar_url", "sec_uid", "uid"]);
 
 /** #15：只读卡片本身和 note_card 的直接字段；推荐作品、历史消息等子树既不参与取号也不参与冲突判定。 */
-function noteShareId(content: Record<string, unknown>): string | undefined {
-  const ids = new Set<string>();
+function collectNoteIds(content: Record<string, unknown>, ids: Set<string>): boolean {
   for (const card of [content, asRecord(content.note_card)]) {
     if (!card) {
       continue;
@@ -1087,13 +1090,13 @@ function noteShareId(content: Record<string, unknown>): string | undefined {
     for (const key of WORK_ID_KEYS) {
       const value = card[key];
       if (typeof value === "number" && !Number.isSafeInteger(value)) {
-        return undefined;
+        return false;
       }
       if (typeof value === "string" && /^\d{19}$/.test(value.trim())) {
         ids.add(value.trim());
       }
     }
-    for (const value of [card.jump_url, card.url]) {
+    for (const value of [card.jump_url, card.url, card.share_url, card.shareUrl]) {
       if (typeof value !== "string") {
         continue;
       }
@@ -1103,7 +1106,57 @@ function noteShareId(content: Record<string, unknown>): string | undefined {
       }
     }
   }
-  return ids.size === 1 ? ids.values().next().value : undefined;
+  return ids.size <= 1;
+}
+
+function noteShareId(content: Record<string, unknown>): string | undefined {
+  const ids = new Set<string>();
+  return collectNoteIds(content, ids) ? ids.values().next().value : undefined;
+}
+
+const EXT_CARD_KEYS = new Set(["note_card", "share_card", "share_info", "aweme_info", "item_info", "card_info", "share_content"]);
+const EXT_LINK_KEYS = new Set(["url", "jump_url", "share_url", "shareUrl", "aweme_url", "item_url"]);
+
+/** 空正文图文分享：只信同帧明确作品字段，拒绝消息号、作者号及相互矛盾的卡片。 */
+export function shareFromExt(ext: Record<string, string> | undefined): {
+  itemId?: string;
+  shape: string;
+  conflict: boolean;
+} {
+  if (!ext) return { shape: "missing", conflict: false };
+
+  const ids = new Set<string>();
+  const fields: string[] = [];
+  const keys: string[] = [];
+  let otherKeys = 0;
+  let count = 0;
+  let remaining = 256 * 1024;
+  for (const rawKey in ext) {
+    if (!Object.hasOwn(ext, rawKey)) continue;
+    // 扫描无法完成时不返回先遇到的候选，避免漏掉后面的冲突。
+    if (++count > 128 || rawKey.length > 256) return { shape: "limit", conflict: true };
+    const key = rawKey.replace(/^[as]:/, "");
+    if (WORK_ID_KEYS.has(key) || EXT_CARD_KEYS.has(key) || EXT_LINK_KEYS.has(key) ||
+      ["title", "desc", "text", "aweme_title", "aweme_desc", "uri", "oid", "skey", "md5", "data_size"].includes(key)) {
+      if (keys.length < 12) keys.push(key);
+    } else {
+      otherKeys += 1;
+    }
+    const isCard = EXT_CARD_KEYS.has(key);
+    const isLink = EXT_LINK_KEYS.has(key);
+    if (!isCard && !isLink && !WORK_ID_KEYS.has(key)) continue;
+
+    const raw = ext[rawKey];
+    if (typeof raw !== "string" || (remaining -= raw.length) < 0) return { shape: "limit", conflict: true };
+    const card = isCard ? parseMediaEnvelope(raw) : undefined;
+    if (fields.length < 8) fields.push(`${key}:${card?.shape ?? "string"}`);
+    if (!collectNoteIds(card?.content ?? { [isLink ? "url" : key]: raw }, ids)) {
+      return { shape: `count=${count} [${fields.join(",")}]`, conflict: true };
+    }
+  }
+  const shape = `count=${count} keys=[${keys.join(",")}] other=${otherKeys} [${fields.join(",")}]`;
+  const itemId = ids.values().next().value;
+  return itemId ? { itemId, shape, conflict: false } : { shape, conflict: false };
 }
 
 /**
