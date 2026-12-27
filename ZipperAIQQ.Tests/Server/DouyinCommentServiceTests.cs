@@ -234,7 +234,7 @@ public sealed class DouyinCommentServiceTests
 
         var record = Assert.Single(gate.Records);
         Assert.True(record.Ok);
-        Assert.Equal("readback", record.Note);
+        Assert.Equal("reserved-submit", record.Note);
     }
 
     [Fact]
@@ -304,9 +304,9 @@ public sealed class DouyinCommentServiceTests
         Assert.False(outcome.Denied);
         Assert.Contains("找不到「回复」按钮", outcome.Error!, StringComparison.Ordinal);
 
-        var record = Assert.Single(gate.Records);
-        Assert.False(record.Ok);
-        Assert.StartsWith("failed:", record.Note, StringComparison.Ordinal);
+        Assert.Equal(2, gate.Records.Count);
+        Assert.Contains(gate.Records, record => record.Ok && record.Note == "reserved-submit");
+        Assert.Contains(gate.Records, record => !record.Ok && record.Note!.StartsWith("failed:", StringComparison.Ordinal));
     }
 
     [Fact]
@@ -326,7 +326,7 @@ public sealed class DouyinCommentServiceTests
         Assert.False(outcome.Readback);
         var record = Assert.Single(gate.Records);
         Assert.True(record.Ok);
-        Assert.Equal("uncertain-submit", record.Note);
+        Assert.Equal("reserved-submit", record.Note);
     }
 
     [Fact]
@@ -367,9 +367,29 @@ public sealed class DouyinCommentServiceTests
         Assert.True(outcomes[1].Denied);
         Assert.Equal(1, source.ReplyCalls);
         var written = Assert.Single(gate.Records, record => record.Ok);
-        Assert.Equal("readback", written.Note);
+        Assert.Equal("reserved-submit", written.Note);
         var refused = Assert.Single(gate.Records, record => !record.Ok);
         Assert.StartsWith("denied:", refused.Note, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public async Task Reply_transport_timeout_after_dispatch_keeps_target_reserved()
+    {
+        var gate = new FakeGate { EnforceOnce = true };
+        var source = new FakeSource { ReplyFailure = new TimeoutException("result frame lost") };
+        var service = CreateService(source, ownerName: "拉链", gate: gate);
+        var request = new CommentReplyRequest(ItemId, "在的", CommentId: "7412345678901234567");
+
+        var first = await service.ReplyAsync(request);
+        var retry = await service.ReplyAsync(request);
+
+        Assert.False(first.Ok);
+        Assert.Contains("result frame lost", first.Error!, StringComparison.Ordinal);
+        Assert.True(retry.Denied);
+        Assert.Equal(1, source.ReplyCalls);
+        Assert.Contains(gate.Records, record => record.Ok && record.Note == "reserved-submit");
+        Assert.Contains(gate.Records, record => !record.Ok && record.Note!.StartsWith("failed:", StringComparison.Ordinal));
+        Assert.Contains(gate.Records, record => !record.Ok && record.Note!.StartsWith("denied:", StringComparison.Ordinal));
     }
 
     // ───────────── 辅助 ─────────────

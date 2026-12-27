@@ -139,11 +139,14 @@ test("回车后断页或读框抛错，不重放 action 也不补点发送", asy
 });
 
 test("精确核对 video、note、modal，拒绝相同前缀和错误背景作品", () => {
-  assert.equal(commentRoute("https://example.invalid/video/12", "12"), "video");
-  assert.equal(commentRoute("https://example.invalid/note/12/", "12"), "note");
-  assert.equal(commentRoute("https://example.invalid/?modal_id=12", "12"), "modal");
-  assert.equal(commentRoute("https://example.invalid/video/123", "12"), null);
-  assert.equal(commentRoute("https://example.invalid/video/12?modal_id=13", "12"), null);
+  assert.equal(commentRoute("https://www.douyin.com/video/12", "12"), "video");
+  assert.equal(commentRoute("https://www.douyin.com/note/12/", "12"), "note");
+  assert.equal(commentRoute("https://www.douyin.com/?modal_id=12", "12"), "modal");
+  assert.equal(commentRoute("https://www.douyin.com/video/123", "12"), null);
+  assert.equal(commentRoute("https://www.douyin.com/video/12?modal_id=13", "12"), null);
+  for (const url of ["https://example.invalid/video/12", "https://www.douyin.com.example.invalid/note/12", "http://www.douyin.com/video/12"]) {
+    assert.equal(commentRoute(url, "12"), null);
+  }
 });
 
 test("video 跳转 note 时短暂销毁执行环境；加载中不算真空态", async () => {
@@ -151,11 +154,11 @@ test("video 跳转 note 时短暂销毁执行环境；加载中不算真空态",
   let reads = 0;
   const page = {
     url: () => route,
-    goto: async () => { route = "https://example.invalid/video/12"; },
+    goto: async () => { route = "https://www.douyin.com/video/12"; },
     evaluate: async () => {
       reads++;
       if (reads === 1) {
-        route = "https://example.invalid/note/12";
+        route = "https://www.douyin.com/note/12";
         throw new Error("Execution context was destroyed");
       }
       if (reads === 2) return [];

@@ -101,9 +101,13 @@ export async function runCommentRequest<T>(
   }
 }
 
-/** modal 的作品号优先于背景页；禁止 URL 子串误命中别的作品。 */
+/** 评论 DOM 动作只允许在抖音官方站点执行，路径相同不算同源。 */
+export const COMMENT_ORIGIN = "https://www.douyin.com";
+
+/** modal 的作品号优先于背景页；禁止 URL 子串误命中别的作品，也拒绝其它源的同路径页面。 */
 export function commentRoute(url: string, itemId: string): "video" | "note" | "modal" | null {
   const route = new URL(url);
+  if (route.origin !== COMMENT_ORIGIN) return null;
   if (route.searchParams.has("modal_id")) return route.searchParams.get("modal_id") === itemId ? "modal" : null;
   const path = route.pathname.replace(/\/$/, "");
   if (path === `/video/${itemId}`) return "video";

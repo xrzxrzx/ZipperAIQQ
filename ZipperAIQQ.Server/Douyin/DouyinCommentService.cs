@@ -274,6 +274,13 @@ public sealed class DouyinCommentService : ICommentReader, ICommentReplier
 
                 return CommentReplyOutcome.Refused(decision.Reason ?? "写闸门拒绝了这次回复。");
             }
+
+            // 已在同一实例的写信号量内通过检查；在把请求交给进程外 sidecar 之前先占用目标与配额。
+            // 之后即使结果帧丢失 / 超时，也无法确认是否已按回车，保守地禁止后续自动重审为可写。
+            await _gate.RecordAsync(
+                    quota, targetKey, request.ItemId, request.CommentId,
+                    ok: true, note: "reserved-submit", now, ct)
+                .ConfigureAwait(false);
         }
 
         var timeoutMs = Math.Clamp(options.TimeoutSeconds, 5, 600) * 1000;
@@ -311,16 +318,6 @@ public sealed class DouyinCommentService : ICommentReader, ICommentReplier
             }
 
             return CommentReplyOutcome.Failed(ex.Message);
-        }
-
-        if (!request.DryRun)
-        {
-            var note = result.Uncertain ? "uncertain-submit" : result.Readback ? "readback" : "submitted";
-            // 已越过提交边界（哪怕只确认不了结果）都按已消耗处理：防止同一目标再次触发重复评论。
-            await _gate.RecordAsync(
-                    quota, targetKey, request.ItemId, request.CommentId,
-                    ok: true, note: note, DateTimeOffset.UtcNow, ct)
-                .ConfigureAwait(false);
         }
 
         _logger.Information(
