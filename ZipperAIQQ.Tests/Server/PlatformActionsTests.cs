@@ -505,6 +505,11 @@ public sealed class PlatformActionsTests : IAsyncLifetime
             WriteQuota quota, string targetKey, string? itemId, string? commentId,
             DateTimeOffset now, CancellationToken ct = default) =>
             Task.FromResult(true);
+
+        public Task<bool> TryReleaseAsync(
+            WriteQuota quota, string targetKey, string? itemId, string? commentId,
+            string note, DateTimeOffset now, CancellationToken ct = default) =>
+            Task.FromResult(true);
     }
 
     /// <summary>假通道：两个平台，各自有自己的 selfId。</summary>

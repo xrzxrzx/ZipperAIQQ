@@ -17,7 +17,10 @@ public sealed class HttpImageFetcherTests
             new IPAddress(new byte[] { 127, 0, 0, 1 }), new IPAddress(new byte[] { 10, 0, 0, 1 }),
             new IPAddress(new byte[] { 100, 64, 0, 1 }), new IPAddress(new byte[] { 169, 254, 169, 254 }),
             new IPAddress(new byte[] { 172, 16, 0, 1 }), new IPAddress(new byte[] { 192, 168, 1, 1 }),
-            new IPAddress(new byte[] { 224, 0, 0, 1 }), IPAddress.IPv6Loopback, IPAddress.Parse("fe80::1"),
+            new IPAddress(new byte[] { 192, 0, 2, 1 }), new IPAddress(new byte[] { 198, 18, 0, 1 }),
+            new IPAddress(new byte[] { 198, 19, 255, 1 }), new IPAddress(new byte[] { 198, 51, 100, 1 }),
+            new IPAddress(new byte[] { 203, 0, 113, 1 }), new IPAddress(new byte[] { 224, 0, 0, 1 }),
+            IPAddress.IPv6Loopback, IPAddress.Parse("fe80::1"),
             IPAddress.Parse("fc00::1"), IPAddress.Parse("::ffff:127.0.0.1"),
         ];
         Assert.All(blocked, address => Assert.False(HttpImageFetcher.IsPublicAddress(address)));

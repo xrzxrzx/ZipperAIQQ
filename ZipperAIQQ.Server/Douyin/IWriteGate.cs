@@ -49,7 +49,7 @@ public interface IWriteGate
         CancellationToken ct = default);
 
     /// <summary>
-    /// 派发对外写动作前持久化预留（Ok=true, note=reserved-submit）。
+    /// 派发对外写动作前持久化待确认预留（Ok=false, note=reserved-submit，不扣配额，仅阻止同目标重入）。
     /// 返回 false 表示未落库，调用方必须中止派发；不能按普通审计那样忽略失败。
     /// </summary>
     Task<bool> TryReserveAsync(
@@ -57,6 +57,19 @@ public interface IWriteGate
         string targetKey,
         string? itemId,
         string? commentId,
+        DateTimeOffset now,
+        CancellationToken ct = default);
+
+    /// <summary>
+    /// sidecar 明确未提交时写入释放行（Ok=false, note=released-submit:...），解除待确认预留。
+    /// 返回 false 表示释放未落库；调用方必须如实告知仍未解锁，不能伪装成功或让后续重试穿透。
+    /// </summary>
+    Task<bool> TryReleaseAsync(
+        WriteQuota quota,
+        string targetKey,
+        string? itemId,
+        string? commentId,
+        string note,
         DateTimeOffset now,
         CancellationToken ct = default);
 }

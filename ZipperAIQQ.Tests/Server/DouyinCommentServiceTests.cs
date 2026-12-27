@@ -333,6 +333,25 @@ public sealed class DouyinCommentServiceTests
     }
 
     [Fact]
+    public async Task Reply_keeps_lock_and_reports_release_failure_when_definite_rejection_cannot_be_recorded()
+    {
+        var gate = new FakeGate { EnforceOnce = true, ReleaseSucceeds = false };
+        var source = new FakeSource { ReplyFailure = new DouyinCommentReplyRejectedException("未找到目标评论，未提交") };
+        var service = CreateService(source, ownerName: "拉链", gate: gate);
+        var request = new CommentReplyRequest(ItemId, "在的", CommentId: "7412345678901234567");
+
+        var first = await service.ReplyAsync(request);
+        var retry = await service.ReplyAsync(request);
+
+        Assert.False(first.Ok);
+        Assert.Contains("仍被锁定", first.Error!, StringComparison.Ordinal);
+        Assert.True(retry.Denied);
+        Assert.Equal(1, source.ReplyCalls);
+        Assert.Contains(gate.Records, record => !record.Ok && record.Note == "reserved-submit");
+        Assert.DoesNotContain(gate.Records, record => record.Note?.StartsWith("released-submit:", StringComparison.Ordinal) == true);
+    }
+
+    [Fact]
     public async Task Reply_rejects_author_only_locator_before_calling_the_gate()
     {
         var source = new FakeSource();
@@ -506,6 +525,8 @@ public sealed class DouyinCommentServiceTests
 
         public bool ReserveSucceeds { get; init; } = true;
 
+        public bool ReleaseSucceeds { get; init; } = true;
+
         public List<(string Action, string Target, bool Ok, string? Note)> Records { get; } = [];
 
         public int Checks { get; private set; }
@@ -548,6 +569,22 @@ public sealed class DouyinCommentServiceTests
                 Records.Add((quota.Action, targetKey, false, "reserved-submit"));
             }
             return Task.FromResult(ReserveSucceeds);
+        }
+
+        public Task<bool> TryReleaseAsync(
+            WriteQuota quota,
+            string targetKey,
+            string? itemId,
+            string? commentId,
+            string note,
+            DateTimeOffset now,
+            CancellationToken ct = default)
+        {
+            if (ReleaseSucceeds)
+            {
+                Records.Add((quota.Action, targetKey, false, $"released-submit:{note}"));
+            }
+            return Task.FromResult(ReleaseSucceeds);
         }
 
         private bool IsBlocked(string action, string target)

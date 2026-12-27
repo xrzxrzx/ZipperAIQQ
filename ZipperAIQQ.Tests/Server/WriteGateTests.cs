@@ -184,9 +184,13 @@ public sealed class WriteGateTests
         Assert.False(row.Ok);
         Assert.Equal("reserved-submit", row.Note);
         Assert.False((await gate.CheckAsync(Quota(), "c:7412", Now)).Allowed);
+        Assert.True(await gate.TryReleaseAsync(Quota(), "c:7412", "7706", "7412", "目标未找到", Now));
+        Assert.StartsWith("released-submit:", store.Rows[1].Note, StringComparison.Ordinal);
+        Assert.True((await gate.CheckAsync(Quota(), "c:7412", Now)).Allowed);
 
         var broken = new WriteGate(new FakeStore { ThrowOnAppend = true }, Logger);
         Assert.False(await broken.TryReserveAsync(Quota(), "c:7412", "7706", "7412", Now));
+        Assert.False(await broken.TryReleaseAsync(Quota(), "c:7412", "7706", "7412", "未提交", Now));
     }
 
     [Fact]

@@ -86,7 +86,7 @@ export interface DouyinBrowserOptions {
    * 自愈成功之后的通知（调用方据此把"私信会话"重新点开：
    * 停在列表页时抖音不往 WS 推消息，重建 context 会让订阅一起丢）。
    */
-  onRebuilt?: () => void;
+  onRebuilt?: (page: Page) => void | Promise<void>;
   /**
    * 自愈彻底失败（连续 `MAX_REBUILD_FAILURES` 次重建都没成）时的通知。
    *
@@ -101,7 +101,7 @@ export class DouyinBrowser {
   private readonly options: BrowserOptions;
   private readonly log: BrowserLogger;
   private readonly onState: (state: BrowserStateSnapshot) => void;
-  private readonly onRebuilt: (() => void) | undefined;
+  private readonly onRebuilt: ((page: Page) => void | Promise<void>) | undefined;
   private readonly onFatal: ((message: string) => void) | undefined;
 
   private context: BrowserContext | null = null;
@@ -186,6 +186,10 @@ export class DouyinBrowser {
     if (this.stopping) {
       throw new Error("浏览器已停止，取消启动或重建");
     }
+  }
+
+  private isPageUsable(page: Page): boolean {
+    return this.page === page && this.current.page !== "crashed" && !page.isClosed();
   }
 
   /**
@@ -398,8 +402,14 @@ export class DouyinBrowser {
       this.assertRunning();
       const page = await this.openPage(url, true);
       this.assertRunning();
-      if (this.page !== page || this.current.page === "crashed") {
+      if (!this.isPageUsable(page)) {
         throw new Error("重建期间浏览器页面失效");
+      }
+      // 恢复私信订阅是重建的一部分：要等它完成（失败则整轮回调失败），调用方才能继续。
+      await this.onRebuilt?.(page);
+      this.assertRunning();
+      if (!this.isPageUsable(page)) {
+        throw new Error("恢复入站订阅期间浏览器页面失效");
       }
       this.readyGeneration += 1;
       this.log.info("浏览器已重建");
@@ -416,11 +426,6 @@ export class DouyinBrowser {
       this.log.error(`浏览器重建失败：${message}`);
       this.update({ page: "crashed", lastAction: "重建失败", note: message });
       throw error;
-    }
-    try {
-      this.onRebuilt?.();
-    } catch (error) {
-      this.log.warn(`自愈通知处理失败（忽略）：${error instanceof Error ? error.message : String(error)}`);
     }
   }
 

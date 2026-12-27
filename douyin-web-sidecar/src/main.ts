@@ -559,21 +559,23 @@ async function main(): Promise<void> {
 
   // ── 浏览器 ──
   /** 打开私信页 + 点开最近会话（入站订阅就绪）。启动后与每次自愈重建后都要走一遍。 */
-  const prepareInboundSubscription = async (label: string): Promise<void> => {
+  const prepareInboundSubscription = async (label: string, existingPage?: Page): Promise<void> => {
     try {
       let opened: string | null = null;
       // 列表渲染有延迟：重试几次，别一次没看到就放弃（真机上首屏常要 5–15 秒）
       for (let attempt = 1; attempt <= 6 && !opened; attempt += 1) {
-        const page = await browser.ensureChatPage(SITE.chatUrl);
+        const page = existingPage ?? await browser.ensureChatPage(SITE.chatUrl);
         opened = await openMostRecentConversation(page).catch(() => null);
         if (!opened) {
           await page.waitForTimeout(3_000);
         }
       }
 
-      log.info(opened ? `${label}：已打开最近会话（${opened}），入站订阅就绪` : `${label}：连续 6 次都没打开最近会话（列表一直为空）`);
+      if (!opened) throw new Error("连续 6 次都没打开最近会话（列表为空），入站订阅未就绪");
+      log.info(`${label}：已打开最近会话（${opened}），入站订阅就绪`);
     } catch (error) {
       log.warn(`${label}：打开最近会话失败：${error instanceof Error ? error.message : String(error)}`);
+      throw error;
     }
   };
 
@@ -594,8 +596,8 @@ async function main(): Promise<void> {
     },
     // 自愈重建成功之后：重建 context 会把入站订阅一起丢（页面回到列表页，
     // 抖音就不再推帧）。不重新点开会话，通道就是"活着但收不到消息"。
-    onRebuilt: () => {
-      void prepareInboundSubscription("崩溃自愈后");
+    onRebuilt: async (page) => {
+      await prepareInboundSubscription("崩溃自愈后", page);
     },
     // 连续多次重建都失败：放弃自愈，退出让外部兜底（计划任务看护 / 服务端重启命令）重新拉起。
     // 退出前先断开 WS，让服务端的"断开"判据立刻成立，别等它 5 分钟静默阈值。

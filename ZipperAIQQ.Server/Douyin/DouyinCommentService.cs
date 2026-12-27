@@ -320,11 +320,15 @@ public sealed class DouyinCommentService : ICommentReader, ICommentReplier
             _logger.Warning("回评论明确未提交：itemId={ItemId} 目标={Target} 原因={Message}", request.ItemId, targetKey, ex.Message);
             if (!request.DryRun)
             {
-                // 只有 sidecar 明确 ok:false 才能释放预留；该行不占配额 / 间隔，并解除同目标一次。
-                await _gate.RecordAsync(
-                        quota, targetKey, request.ItemId, request.CommentId,
-                        ok: false, note: $"released-submit:{ex.Message}", DateTimeOffset.UtcNow, CancellationToken.None)
+                // 只有 sidecar 明确 ok:false 才能释放预留；释放失败时如实告知仍被锁定，不能宣称可重试。
+                var released = await _gate.TryReleaseAsync(
+                        quota, targetKey, request.ItemId, request.CommentId, ex.Message, DateTimeOffset.UtcNow, CancellationToken.None)
                     .ConfigureAwait(false);
+                if (!released)
+                {
+                    return CommentReplyOutcome.Failed(
+                        $"{ex.Message}；但释放预留落库失败，同目标仍被锁定以防重复，请先人工核实。");
+                }
             }
             return CommentReplyOutcome.Failed(ex.Message);
         }

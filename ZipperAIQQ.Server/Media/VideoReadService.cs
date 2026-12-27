@@ -54,12 +54,12 @@ public sealed class VideoReadService : IVideoReader
     private readonly IDeepSeekMediaClient _media;
     private readonly NoteImageReader _noteImages;
 
-    /// <summary>图文取图用的 HttpClient（图片 CDN；带浏览器 UA/Referer，30 秒超时）。</summary>
+    /// <summary>图文取图用的安全 HttpClient（公网直连、无代理、不自动跟随重定向；带浏览器 UA/Referer，30 秒超时）。</summary>
     private static readonly HttpClient ImageHttp = CreateImageHttp();
 
     private static HttpClient CreateImageHttp()
     {
-        var client = new HttpClient { Timeout = TimeSpan.FromSeconds(30) };
+        var client = new HttpClient(HttpImageFetcher.CreateSafeHandler()) { Timeout = TimeSpan.FromSeconds(30) };
         client.DefaultRequestHeaders.TryAddWithoutValidation(
             "User-Agent",
             "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/159.0.0.0 Safari/537.36");
