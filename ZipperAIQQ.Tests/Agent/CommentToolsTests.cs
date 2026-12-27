@@ -281,6 +281,36 @@ public sealed class CommentToolsTests
     }
 
     [Fact]
+    public async Task Reply_tool_reports_uncertain_submission_without_claiming_success()
+    {
+        var replier = new FakeReplier
+        {
+            Outcome = new CommentReplyOutcome(
+                Ok: true, Error: null, Denied: false, DryRun: false,
+                MatchedBy: null, Readback: false, Note: "提交后断页，结果未知", Uncertain: true),
+        };
+
+        var result = await CreateTools(Role.Owner, replier: replier).Reply!.InvokeAsync(Arguments(
+            ("reference", "7706296015465071715"), ("text", "在的"), ("commentId", "7412345678901234567")));
+
+        var text = result?.ToString() ?? string.Empty;
+        Assert.Contains("结果不确定", text, StringComparison.Ordinal);
+        Assert.Contains("不要再次提交", text, StringComparison.Ordinal);
+        Assert.DoesNotContain("可以认为发出去了", text, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public async Task Reply_tool_requires_comment_id_instead_of_author_fallback()
+    {
+        var replier = new FakeReplier();
+        var result = await CreateTools(Role.Owner, replier: replier).Reply!.InvokeAsync(Arguments(
+            ("reference", "7706296015465071715"), ("text", "在的"), ("author", "甲"), ("textMatch", "第一条")));
+
+        Assert.Contains("评论 id", result?.ToString(), StringComparison.Ordinal);
+        Assert.Empty(replier.Requests);
+    }
+
+    [Fact]
     public async Task Reply_tool_audits_every_call_including_denials()
     {
         var configs = new FakeConfigStore();
@@ -437,4 +467,3 @@ public sealed class CommentToolsTests
             Task.FromResult<IReadOnlyList<AuditEntry>>(Audits);
     }
 }
-

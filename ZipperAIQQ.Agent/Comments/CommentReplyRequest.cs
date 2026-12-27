@@ -4,7 +4,7 @@ namespace ZipperAIQQ.Agent.Comments;
 /// 回一条抖音评论（B5）。
 /// </summary>
 /// <remarks>
-/// 与读共用「定位三条件」：评论 id 最稳；没有 id 时用 作者 + 内容片段。
+/// 写回复必须提供评论 id；作者 + 内容片段只用于阅读时辨认，不能用于无 id 写定位。
 /// <see cref="DryRun"/> 是给模型与验收用的「只填入不发」：它会真的点开回复、输入并校验
 /// <c>@</c> 前缀，但**不提交**，所以对外零副作用。
 /// </remarks>
@@ -22,9 +22,7 @@ public sealed record CommentReplyRequest(
     string? TextMatch = null,
     bool DryRun = false)
 {
-    /// <summary>三个定位条件是不是至少给了一个（给不出就该**在动手前**拒绝，而不是让底座猜）。</summary>
+    /// <summary>是否给了评论 id（没有 id 就在动手前拒绝，不再宣称可写定位）。</summary>
     public bool HasLocator =>
-        !string.IsNullOrWhiteSpace(CommentId)
-        || !string.IsNullOrWhiteSpace(Author)
-        || !string.IsNullOrWhiteSpace(TextMatch);
+        !string.IsNullOrWhiteSpace(CommentId);
 }

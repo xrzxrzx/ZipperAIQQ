@@ -1193,6 +1193,12 @@ async function main(): Promise<void> {
       reply(inFrame, { ok: false, error: "comment.reply 缺少 itemId 或 text", code: "args" });
       return;
     }
+    if (!target.commentId) {
+      reply(inFrame, {
+        ok: false, error: "回复评论需要评论 id；作者 + 内容片段只用于辨认，不能用于无 id 定位。", code: "args",
+      });
+      return;
+    }
 
     // 服务端等 result 的时限（commentTimeoutSeconds）随帧下发；留 5 秒余量，超时前必须停手（别在服务端记失败后又真发出去）
     const deadlineAt = commentDeadline(num(inFrame.data?.timeoutMs));
@@ -1318,6 +1324,13 @@ async function main(): Promise<void> {
 
       reply(inFrame, { error: null, itemId, ...outcome });
     } catch (error) {
+      if (error instanceof CommentFailure && error.code === "submit") {
+        log.warn("comment.reply 已越过提交边界，结果不确定；交由服务端消费目标防止重发");
+        reply(inFrame, {
+          ok: true, uncertain: true, dryRun: false, matchedBy: null, readback: false, note: error.message, itemId,
+        });
+        return;
+      }
       failComment(inFrame, "comment.reply", error);
     }
   };

@@ -309,6 +309,43 @@ public sealed class DouyinCommentServiceTests
         Assert.StartsWith("failed:", record.Note, StringComparison.Ordinal);
     }
 
+    [Fact]
+    public async Task Reply_uncertain_submission_consumes_target_and_is_not_reported_as_success()
+    {
+        var source = new FakeSource
+        {
+            Reply = new DouyinCommentReplyResult(ItemId, false, "id", false, "已提交但结果未知", Uncertain: true),
+        };
+        var gate = new FakeGate();
+        var service = CreateService(source, ownerName: "拉链", gate: gate);
+
+        var outcome = await service.ReplyAsync(new CommentReplyRequest(
+            ItemId, "在的", CommentId: "7412345678901234567"));
+
+        Assert.True(outcome.Uncertain);
+        Assert.False(outcome.Readback);
+        var record = Assert.Single(gate.Records);
+        Assert.True(record.Ok);
+        Assert.Equal("uncertain-submit", record.Note);
+    }
+
+    [Fact]
+    public async Task Reply_rejects_author_only_locator_before_calling_the_gate()
+    {
+        var source = new FakeSource();
+        var gate = new FakeGate();
+        var service = CreateService(source, ownerName: "拉链", gate: gate);
+
+        var outcome = await service.ReplyAsync(new CommentReplyRequest(
+            ItemId, "在的", Author: "拉链", TextMatch: "第一条"));
+
+        Assert.False(outcome.Ok);
+        Assert.Contains("评论 id", outcome.Error!, StringComparison.Ordinal);
+        Assert.Equal(0, gate.Checks);
+        Assert.Empty(gate.Records);
+        Assert.Null(source.LastReply);
+    }
+
     // ───────────── 辅助 ─────────────
 
     private static DouyinCommentItem Comment(

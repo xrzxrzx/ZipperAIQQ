@@ -182,4 +182,16 @@ public sealed class DouyinCommentProtocolTests
     {
         Assert.Null(DouyinProtocol.ParseCommentReply(Data("""{ "ok": true }""")));
     }
+
+    [Fact]
+    public void ParseCommentReply_reads_uncertain_submission()
+    {
+        var reply = DouyinProtocol.ParseCommentReply(Data("""
+            { "itemId": "7706296015465071715", "ok": true, "uncertain": true, "readback": false }
+            """));
+
+        Assert.NotNull(reply);
+        Assert.True(reply.Uncertain);
+        Assert.False(reply.Readback);
+    }
 }

@@ -112,7 +112,7 @@ export function commentRoute(url: string, itemId: string): "video" | "note" | "m
 export function strictCommentTarget(blocks: readonly (CommentBlockSnapshot & { parentId?: string | null })[], target: CommentTarget) {
   if (!target.commentId) {
     const result = pickCommentTarget(blocks, target);
-    return { ...result, canSearch: result.index < 0 && Boolean(result.problem?.startsWith("当前页面里找不到")) };
+    return { ...result, canSearch: result.index < 0 && result.notFound === true };
   }
   const id = target.commentId;
   const matches = blocks.filter((block) => block.ids.length === 1 && block.ids[0] === id && block.authorId !== id && block.parentId !== id);

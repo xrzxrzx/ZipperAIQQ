@@ -362,6 +362,21 @@ test("normalizePrivateMessage：视频 / 分享卡片降级成占位（B4：带 
   assert.deepEqual(shareByType8?.placeholders, ["[分享卡片（id=7709503373430574362）]"]);
   assert.equal(shareByType8?.sharedItemId, "7709503373430574362");
   assert.equal(share?.sharedItemId, "7706296015465071715");
+
+  // 8/105 只接受原有顶层明确字段；嵌套标题、推荐或任意链接中的 19 位数字不能当作品号。
+  for (const content of [
+    { title: "7706296015465071715" },
+    { recommendations: [{ itemId: "7706296015465071715" }] },
+    { url: "https://example.invalid/note/7706296015465071715" },
+  ]) {
+    for (const type of [MESSAGE_TYPE.shareCard, MESSAGE_TYPE.shareCardAlt]) {
+      const event = normalizePrivateMessage({
+        conversationId: CONVERSATION, conversationType: 1, messageType: type, sender: PEER,
+        content: JSON.stringify(content),
+      }, SELF);
+      assert.equal(event?.sharedItemId, undefined);
+    }
+  }
 });
 
 // ─────────────────── BUG-03：语音只发占位、取不到内容 ───────────────────

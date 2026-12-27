@@ -494,7 +494,7 @@ export function normalizePrivateMessage(
       const extra = messageType === MESSAGE_TYPE.noteShare && !body.content ? shareFromExt(body.ext) : undefined;
       sharedItemId = messageType === MESSAGE_TYPE.noteShare
         ? extra ? extra.itemId : noteShareId(content)
-        : firstNonEmpty(str(content.itemId), str(content.item_id), findAwemeIdDeep(content));
+        : firstNonEmpty(str(content.itemId), str(content.item_id));
       const title = firstNonEmpty(
         str(content.title),
         str(content.desc),
@@ -1158,61 +1158,6 @@ export function shareFromExt(ext: Record<string, string> | undefined): {
   return itemId ? { itemId, shape, conflict: false } : { shape, conflict: false };
 }
 
-/**
- * 在 content 里深度找一个作品 id（19 位纯数字，或形如 `https://www.douyin.com/video|note/<19位>` 的链接）。
- *
- * 仅保留 105/8 的旧兼容逻辑，77 走 noteShareId 的限定路径。
- * 先按已知键名（itemId/item_id/...）找，找不到再递归（最多 4 层）兜底；只认 19 位纯数字 / 作品链接，
- * 不会把 10 位的用户 uid 或签名 URL 参数当成作品 id。
- */
-function findAwemeIdDeep(value: unknown, depth = 0): string | undefined {
-  if (depth > 4 || value === null || value === undefined) {
-    return undefined;
-  }
-
-  if (typeof value === "string") {
-    const trimmed = value.trim();
-    if (/^\d{19}$/.test(trimmed)) {
-      return trimmed;
-    }
-    const fromUrl = trimmed.match(/\/(?:video|note)\/(\d{19})/);
-    return fromUrl?.[1];
-  }
-
-  if (Array.isArray(value)) {
-    for (const item of value.slice(0, 8)) {
-      const hit = findAwemeIdDeep(item, depth + 1);
-      if (hit) {
-        return hit;
-      }
-    }
-    return undefined;
-  }
-
-  const rec = asRecord(value);
-  if (!rec) {
-    return undefined;
-  }
-
-  for (const key of WORK_ID_KEYS) {
-    const hit = str(rec[key])?.trim();
-    if (hit && /^\d{19}$/.test(hit)) {
-      return hit;
-    }
-  }
-
-  // 用户/作者/头像这些子树里没有作品 id，跳过省得误取
-  for (const [key, child] of Object.entries(rec)) {
-    if (SKIP_SHARE_KEYS.has(key)) {
-      continue;
-    }
-    const hit = findAwemeIdDeep(child, depth + 1);
-    if (hit) {
-      return hit;
-    }
-  }
-  return undefined;
-}
 // JSON 的键也可能是用户标识或完整 URL。只展示已知结构名，不输出任意动态键。
 const SHAPE_KEYS = new Set([
   ...WORK_ID_KEYS, "url", "uri", "url_list", "preview", "image_url", "resource_url", "width", "height", "duration",

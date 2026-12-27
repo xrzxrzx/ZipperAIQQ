@@ -213,7 +213,7 @@ public sealed class DouyinCommentService : ICommentReader, ICommentReplier
         if (!request.HasLocator)
         {
             return CommentReplyOutcome.Failed(
-                "要指定回复哪一条：给评论 id，或者给 作者 + 内容片段（读评论时那些信息都有）。");
+                "要指定回复哪一条评论：必须给读评论返回的评论 id；作者 + 内容片段只用于辨认，不能替代 id。");
         }
 
         if (!CanReply)
@@ -299,7 +299,8 @@ public sealed class DouyinCommentService : ICommentReader, ICommentReplier
 
         if (!request.DryRun)
         {
-            var note = result.Readback ? "readback" : "submitted";
+            var note = result.Uncertain ? "uncertain-submit" : result.Readback ? "readback" : "submitted";
+            // 已越过提交边界（哪怕只确认不了结果）都按已消耗处理：防止同一目标再次触发重复评论。
             await _gate.RecordAsync(
                     quota, targetKey, request.ItemId, request.CommentId,
                     ok: true, note: note, DateTimeOffset.UtcNow, ct)
@@ -307,8 +308,8 @@ public sealed class DouyinCommentService : ICommentReader, ICommentReplier
         }
 
         _logger.Information(
-            "回评论完成：itemId={ItemId} 目标={Target} 干跑={DryRun} 回读={Readback}",
-            request.ItemId, targetKey, result.DryRun, result.Readback);
+            "回评论完成：itemId={ItemId} 目标={Target} 干跑={DryRun} 回读={Readback} 不确定={Uncertain}",
+            request.ItemId, targetKey, result.DryRun, result.Readback, result.Uncertain);
 
         return new CommentReplyOutcome(
             Ok: true,
@@ -317,7 +318,8 @@ public sealed class DouyinCommentService : ICommentReader, ICommentReplier
             DryRun: result.DryRun,
             MatchedBy: result.MatchedBy,
             Readback: result.Readback,
-            Note: result.Note);
+            Note: result.Note,
+            Uncertain: result.Uncertain);
     }
 
     /// <summary>

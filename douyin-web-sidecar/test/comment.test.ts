@@ -31,6 +31,8 @@ test("指定 id 时拒绝同文案替代、重复 id 和作者号误命中", () 
   assert.equal(strictCommentTarget([entry], target).index, 0);
   assert.equal(strictCommentTarget([entry, entry], target).index, -1);
   assert.equal(strictCommentTarget([entry, entry], { text: "相同正文" }).canSearch, false);
+  assert.equal(strictCommentTarget([], { author: "甲", text: "不存在" }).canSearch, true);
+  assert.equal(strictCommentTarget([], { author: "甲" }).canSearch, true);
   assert.equal(strictCommentTarget([], target).canSearch, true);
   assert.equal(strictCommentTarget([{ ...entry, ids: [] }], target).index, -1);
   assert.equal(strictCommentTarget([{ ...entry, authorId: COMMENT_ID }], target).index, -1);

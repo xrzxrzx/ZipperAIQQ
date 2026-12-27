@@ -68,7 +68,8 @@ public static partial class DouyinProtocol
             DryRun: GetBool(data, "dryRun") ?? false,
             MatchedBy: GetNonEmpty(data, "matchedBy"),
             Readback: GetBool(data, "readback") ?? false,
-            Note: GetNonEmpty(data, "note"));
+            Note: GetNonEmpty(data, "note"),
+            Uncertain: GetBool(data, "uncertain") ?? false);
     }
 
     /// <summary>

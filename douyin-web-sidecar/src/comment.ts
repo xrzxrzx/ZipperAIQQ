@@ -81,6 +81,8 @@ export interface CommentTargetLookup {
   matchedBy: "id" | "text" | "author+text" | null;
   /** 未命中的原因（命中为 `null`）。 */
   problem: string | null;
+  /** 只因当前视口没渲染到而未命中，可继续滚动搜索；歧义 / 参数错误不可搜。 */
+  notFound?: boolean;
 }
 
 /** 相对时间的形态（抖音是「2小时前」「3天前」「刚刚」「2024-05-06」这几种）。 */
@@ -253,6 +255,7 @@ export function pickCommentTarget(
   if (!author && !textProbe) {
     return miss(
       `当前页面里找不到这条评论（id=${commentId}）：可能被折叠 / 还没加载，先用 douyin_comments 再读一次。`,
+      true,
     );
   }
 
@@ -284,7 +287,7 @@ export function pickCommentTarget(
   }
 
   const hint = commentId ? `（id=${commentId}）` : "";
-  return miss(`当前页面里找不到这条评论${hint}：可能被折叠 / 还没加载，先用 douyin_comments 再读一次。`);
+  return miss(`当前页面里找不到这条评论${hint}：可能被折叠 / 还没加载，先用 douyin_comments 再读一次。`, true);
 }
 
 /** 输入框里是不是还留着「@某人」前缀（丢了就说明会变成顶层评论 —— 实测踩过的坑）。 */
@@ -333,6 +336,6 @@ function normalizeOptional(value: string | null | undefined): string | null {
   return trimmed.length > 0 ? trimmed : null;
 }
 
-function miss(problem: string): CommentTargetLookup {
-  return { index: -1, matchedBy: null, problem };
+function miss(problem: string, notFound = false): CommentTargetLookup {
+  return { index: -1, matchedBy: null, problem, notFound };
 }
