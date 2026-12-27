@@ -392,6 +392,22 @@ public sealed class DouyinCommentServiceTests
         Assert.Contains(gate.Records, record => !record.Ok && record.Note!.StartsWith("denied:", StringComparison.Ordinal));
     }
 
+    [Fact]
+    public async Task Reply_aborts_dispatch_when_reservation_cannot_be_persisted()
+    {
+        var gate = new FakeGate { ReserveSucceeds = false };
+        var source = new FakeSource();
+        var service = CreateService(source, ownerName: "拉链", gate: gate);
+
+        var outcome = await service.ReplyAsync(
+            new CommentReplyRequest(ItemId, "在的", CommentId: "7412345678901234567"));
+
+        Assert.False(outcome.Ok);
+        Assert.Contains("预留", outcome.Error!, StringComparison.Ordinal);
+        Assert.Equal(0, source.ReplyCalls);
+        Assert.Empty(gate.Records);
+    }
+
     // ───────────── 辅助 ─────────────
 
     private static DouyinCommentItem Comment(
@@ -485,6 +501,8 @@ public sealed class DouyinCommentServiceTests
 
         public bool EnforceOnce { get; init; }
 
+        public bool ReserveSucceeds { get; init; } = true;
+
         public List<(string Action, string Target, bool Ok, string? Note)> Records { get; } = [];
 
         public int Checks { get; private set; }
@@ -512,6 +530,21 @@ public sealed class DouyinCommentServiceTests
         {
             Records.Add((quota.Action, targetKey, ok, note));
             return Task.CompletedTask;
+        }
+
+        public Task<bool> TryReserveAsync(
+            WriteQuota quota,
+            string targetKey,
+            string? itemId,
+            string? commentId,
+            DateTimeOffset now,
+            CancellationToken ct = default)
+        {
+            if (ReserveSucceeds)
+            {
+                Records.Add((quota.Action, targetKey, true, "reserved-submit"));
+            }
+            return Task.FromResult(ReserveSucceeds);
         }
     }
 

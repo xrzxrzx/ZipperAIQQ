@@ -142,6 +142,45 @@ public sealed class WriteGate : IWriteGate
         }
     }
 
+    /// <inheritdoc />
+    public async Task<bool> TryReserveAsync(
+        WriteQuota quota,
+        string targetKey,
+        string? itemId,
+        string? commentId,
+        DateTimeOffset now,
+        CancellationToken ct = default)
+    {
+        ArgumentNullException.ThrowIfNull(quota);
+        ArgumentException.ThrowIfNullOrWhiteSpace(targetKey);
+
+        try
+        {
+            await _store.AppendAsync(
+                    new DouyinWriteAction(
+                        Action: quota.Action,
+                        TargetKey: targetKey,
+                        Ok: true,
+                        At: now,
+                        ItemId: itemId,
+                        CommentId: commentId,
+                        Note: "reserved-submit"),
+                    ct)
+                .ConfigureAwait(false);
+            return true;
+        }
+        catch (OperationCanceledException) when (ct.IsCancellationRequested)
+        {
+            throw;
+        }
+        catch (Exception ex)
+        {
+            _logger.Error(
+                ex, "写闸门预留持久化失败，拒绝派发：action={Action} target={Target}", quota.Action, targetKey);
+            return false;
+        }
+    }
+
     /// <summary>备注压成一行、限长（模型给的文案不可信，别把日志写成小作文）。</summary>
     private static string? Shorten(string? note)
     {

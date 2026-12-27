@@ -277,10 +277,13 @@ public sealed class DouyinCommentService : ICommentReader, ICommentReplier
 
             // 已在同一实例的写信号量内通过检查；在把请求交给进程外 sidecar 之前先占用目标与配额。
             // 之后即使结果帧丢失 / 超时，也无法确认是否已按回车，保守地禁止后续自动重审为可写。
-            await _gate.RecordAsync(
-                    quota, targetKey, request.ItemId, request.CommentId,
-                    ok: true, note: "reserved-submit", now, ct)
-                .ConfigureAwait(false);
+            if (!await _gate.TryReserveAsync(
+                    quota, targetKey, request.ItemId, request.CommentId, now, ct)
+                .ConfigureAwait(false))
+            {
+                _logger.Error("回评论预留未落库，已中止派发：itemId={ItemId} 目标={Target}", request.ItemId, targetKey);
+                return CommentReplyOutcome.Failed("写闸门预留未持久化，已取消派发，未提交评论。");
+            }
         }
 
         var timeoutMs = Math.Clamp(options.TimeoutSeconds, 5, 600) * 1000;

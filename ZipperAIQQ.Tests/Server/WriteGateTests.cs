@@ -174,6 +174,22 @@ public sealed class WriteGateTests
     }
 
     [Fact]
+    public async Task Reservation_is_persisted_before_allow_and_fails_closed()
+    {
+        var store = new FakeStore();
+        var gate = new WriteGate(store, Logger);
+
+        Assert.True(await gate.TryReserveAsync(Quota(), "c:7412", "7706", "7412", Now));
+        var row = Assert.Single(store.Rows);
+        Assert.True(row.Ok);
+        Assert.Equal("reserved-submit", row.Note);
+        Assert.False((await gate.CheckAsync(Quota(), "c:7412", Now)).Allowed);
+
+        var broken = new WriteGate(new FakeStore { ThrowOnAppend = true }, Logger);
+        Assert.False(await broken.TryReserveAsync(Quota(), "c:7412", "7706", "7412", Now));
+    }
+
+    [Fact]
     public async Task Record_trims_the_note_to_one_short_line()
     {
         var store = new FakeStore();

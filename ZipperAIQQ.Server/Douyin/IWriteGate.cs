@@ -47,4 +47,16 @@ public interface IWriteGate
         string? note,
         DateTimeOffset now,
         CancellationToken ct = default);
+
+    /// <summary>
+    /// 派发对外写动作前持久化预留（Ok=true, note=reserved-submit）。
+    /// 返回 false 表示未落库，调用方必须中止派发；不能按普通审计那样忽略失败。
+    /// </summary>
+    Task<bool> TryReserveAsync(
+        WriteQuota quota,
+        string targetKey,
+        string? itemId,
+        string? commentId,
+        DateTimeOffset now,
+        CancellationToken ct = default);
 }
