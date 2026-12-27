@@ -3,7 +3,9 @@ import { collapse, parseCommentBlock, pickCommentTarget, type CommentBlockSnapsh
 
 /** 帧到达时计算一次，给服务端回执留余量。 */
 export function commentDeadline(timeoutMs?: number): number {
-  return Date.now() + (timeoutMs ?? 180_000) - 5_000;
+  const budget = timeoutMs !== undefined && Number.isFinite(timeoutMs) && timeoutMs > 0 ? timeoutMs : 180_000;
+  // 正常预算给回执留 5 秒；配置允许的最小 5 秒预算只留 10%，避免起始即过期。
+  return Date.now() + budget - Math.min(5_000, Math.floor(budget * 0.1));
 }
 
 /** 已经过提交边界时，超时也不能误报为未提交。 */

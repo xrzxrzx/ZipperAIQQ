@@ -56,6 +56,8 @@ public sealed class DouyinCommentService : ICommentReader, ICommentReplier
     private readonly IWriteGate _gate;
     private readonly IOwnerLookup? _owner;
     private readonly ILogger _logger;
+    /// <summary>同一服务实例内串行化「查闸门 → 提交 → 记账」，防止并发请求同时穿过同目标一次检查。</summary>
+    private readonly SemaphoreSlim _replyLease = new(1, 1);
 
     public DouyinCommentService(
         IDouyinCommentSource source,
@@ -209,6 +211,20 @@ public sealed class DouyinCommentService : ICommentReader, ICommentReplier
         CommentReplyRequest request, CancellationToken ct = default)
     {
         ArgumentNullException.ThrowIfNull(request);
+        await _replyLease.WaitAsync(ct).ConfigureAwait(false);
+        try
+        {
+            return await ReplySerializedAsync(request, ct).ConfigureAwait(false);
+        }
+        finally
+        {
+            _replyLease.Release();
+        }
+    }
+
+    private async Task<CommentReplyOutcome> ReplySerializedAsync(
+        CommentReplyRequest request, CancellationToken ct)
+    {
 
         if (!request.HasLocator)
         {

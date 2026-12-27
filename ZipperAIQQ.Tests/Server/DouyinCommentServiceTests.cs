@@ -346,6 +346,32 @@ public sealed class DouyinCommentServiceTests
         Assert.Null(source.LastReply);
     }
 
+    [Fact]
+    public async Task Reply_concurrent_same_target_is_serialized_and_recorded_once()
+    {
+        var gate = new FakeGate { EnforceOnce = true };
+        var release = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var source = new FakeSource { ReplyGate = release.Task };
+        var service = CreateService(source, ownerName: "拉链", gate: gate);
+        var request = new CommentReplyRequest(ItemId, "在的", CommentId: "7412345678901234567");
+
+        var first = service.ReplyAsync(request);
+        await source.ReplyStarted.Task.WaitAsync(TimeSpan.FromSeconds(2));
+        var second = service.ReplyAsync(request);
+        await Task.Delay(100);
+        Assert.Equal(1, source.ReplyCalls);
+
+        release.SetResult();
+        var outcomes = await Task.WhenAll(first, second);
+        Assert.True(outcomes[0].Ok);
+        Assert.True(outcomes[1].Denied);
+        Assert.Equal(1, source.ReplyCalls);
+        var written = Assert.Single(gate.Records, record => record.Ok);
+        Assert.Equal("readback", written.Note);
+        var refused = Assert.Single(gate.Records, record => !record.Ok);
+        Assert.StartsWith("denied:", refused.Note, StringComparison.Ordinal);
+    }
+
     // ───────────── 辅助 ─────────────
 
     private static DouyinCommentItem Comment(
@@ -387,6 +413,12 @@ public sealed class DouyinCommentServiceTests
 
         public Exception? ReplyFailure { get; init; }
 
+        public Task? ReplyGate { get; init; }
+
+        public TaskCompletionSource ReplyStarted { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
+
+        public int ReplyCalls { get; private set; }
+
         public int Calls { get; private set; }
 
         public int LastPages { get; private set; }
@@ -408,14 +440,21 @@ public sealed class DouyinCommentServiceTests
             return Task.FromResult(List with { ItemId = itemId });
         }
 
-        public Task<DouyinCommentReplyResult> ReplyAsync(
+        public async Task<DouyinCommentReplyResult> ReplyAsync(
             DouyinCommentReplyRequest request, int timeoutMs, CancellationToken ct = default)
         {
             LastReply = request;
-
-            return ReplyFailure is null
-                ? Task.FromResult(Reply with { ItemId = request.ItemId, DryRun = !request.Commit })
-                : Task.FromException<DouyinCommentReplyResult>(ReplyFailure);
+            ReplyCalls += 1;
+            ReplyStarted.TrySetResult();
+            if (ReplyGate is not null)
+            {
+                await ReplyGate.ConfigureAwait(false);
+            }
+            if (ReplyFailure is not null)
+            {
+                throw ReplyFailure;
+            }
+            return Reply with { ItemId = request.ItemId, DryRun = !request.Commit };
         }
     }
 
@@ -423,6 +462,8 @@ public sealed class DouyinCommentServiceTests
     private sealed class FakeGate : IWriteGate
     {
         public WriteDecision Decision { get; init; } = WriteDecision.Allow();
+
+        public bool EnforceOnce { get; init; }
 
         public List<(string Action, string Target, bool Ok, string? Note)> Records { get; } = [];
 
@@ -432,6 +473,10 @@ public sealed class DouyinCommentServiceTests
             WriteQuota quota, string targetKey, DateTimeOffset now, CancellationToken ct = default)
         {
             Checks += 1;
+            if (EnforceOnce && Records.Any(record => record.Action == quota.Action && record.Target == targetKey && record.Ok))
+            {
+                return Task.FromResult(WriteDecision.Deny("同一目标已写过"));
+            }
             return Task.FromResult(Decision);
         }
 

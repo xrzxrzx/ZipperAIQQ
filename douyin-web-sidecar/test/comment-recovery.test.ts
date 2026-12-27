@@ -29,6 +29,15 @@ test("按钮只接受唯一当前评论标识，拒绝子串、重复和嵌套�
   assert.equal(clicks, 1);
 });
 
+test("最小 5 秒评论预算不会被固定回执预留吃光", () => {
+  const before = Date.now();
+  const short = commentDeadline(5_000);
+  const normal = commentDeadline();
+  assert.ok(short - before >= 4_400 && short - before <= 4_600);
+  assert.ok(new CommentRequest(short).remaining() > 0);
+  assert.ok(normal - before >= 174_000 && normal - before <= 175_100);
+});
+
 test("顶层空框、错误绑定、失焦或冲突绑定一律不通过", async () => {
   function input(id: string | null, focus = true, other: string | null = null) {
     const node: object = {
@@ -105,7 +114,7 @@ test("短调用超时退出；同请求只刷新一次，过期不得开始提�
   const request = new CommentRequest(commentDeadline());
   assert.equal(request.takeReload(), true);
   assert.equal(request.takeReload(), false);
-  const expired = new CommentRequest(commentDeadline(5_000));
+  const expired = new CommentRequest(Date.now() - 1);
   assert.throws(() => expired.beginSubmit(), /时限/);
   const waiting = new CommentRequest(Date.now() + 15);
   await assert.rejects(waiting.within(() => new Promise<void>(() => {})), /时限/);
