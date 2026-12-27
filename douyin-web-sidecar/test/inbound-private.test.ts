@@ -31,7 +31,7 @@ test("私信：同形状告警限频，不吞不同消息，正常图片与分�
   send(77, {}, "3");
   send(77, {}, "3");
   send(77, [], "4");
-  const url = "https://example.invalid/test.jpg";
+  const url = "https://p3-sign.douyinpic.com/test.jpg";
   send(27, { url }, "5");
   send(77, { itemId: "7000000000000000001" }, "6");
   assert.equal(warnings.length, 3);

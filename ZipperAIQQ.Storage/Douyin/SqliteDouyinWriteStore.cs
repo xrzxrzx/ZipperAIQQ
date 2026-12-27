@@ -110,9 +110,16 @@ public sealed class SqliteDouyinWriteStore : IDouyinWriteStore
             await using var cmd = conn.CreateCommand();
             cmd.CommandText = """
                 SELECT EXISTS(
-                    SELECT 1 FROM DouyinWrites
-                    WHERE Action = @action AND TargetKey = @targetKey AND AtMs >= @sinceMs
-                      AND Ok = 1);
+                    SELECT 1 FROM DouyinWrites w
+                    WHERE w.Action = @action AND w.TargetKey = @targetKey AND w.AtMs >= @sinceMs
+                      AND (w.Ok = 1 OR w.Note LIKE 'reserved-submit%')
+                      AND NOT (
+                          w.Note LIKE 'reserved-submit%' AND EXISTS (
+                              SELECT 1 FROM DouyinWrites r
+                              WHERE r.Action = w.Action AND r.TargetKey = w.TargetKey
+                                AND r.Id > w.Id AND r.Ok = 0 AND r.Note LIKE 'released-submit%'
+                          )
+                      ));
                 """;
             cmd.Parameters.AddWithValue("@action", action);
             cmd.Parameters.AddWithValue("@targetKey", targetKey);

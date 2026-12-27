@@ -306,21 +306,54 @@ public sealed class DouyinCommentService : ICommentReader, ICommentReplier
         }
         catch (OperationCanceledException) when (ct.IsCancellationRequested)
         {
-            throw;
-        }
-        catch (Exception ex)
-        {
-            _logger.Warning(ex, "回评论失败：itemId={ItemId} 目标={Target}", request.ItemId, targetKey);
-
             if (!request.DryRun)
             {
                 await _gate.RecordAsync(
                         quota, targetKey, request.ItemId, request.CommentId,
-                        ok: false, note: $"failed:{ex.Message}", DateTimeOffset.UtcNow, ct)
+                        ok: true, note: "uncertain-transport:cancelled", DateTimeOffset.UtcNow, CancellationToken.None)
+                    .ConfigureAwait(false);
+            }
+            throw;
+        }
+        catch (DouyinCommentReplyRejectedException ex)
+        {
+            _logger.Warning("回评论明确未提交：itemId={ItemId} 目标={Target} 原因={Message}", request.ItemId, targetKey, ex.Message);
+            if (!request.DryRun)
+            {
+                // 只有 sidecar 明确 ok:false 才能释放预留；该行不占配额 / 间隔，并解除同目标一次。
+                await _gate.RecordAsync(
+                        quota, targetKey, request.ItemId, request.CommentId,
+                        ok: false, note: $"released-submit:{ex.Message}", DateTimeOffset.UtcNow, CancellationToken.None)
+                    .ConfigureAwait(false);
+            }
+            return CommentReplyOutcome.Failed(ex.Message);
+        }
+        catch (Exception ex)
+        {
+            _logger.Warning(ex, "回评论传输结果不确定：itemId={ItemId} 目标={Target}", request.ItemId, targetKey);
+
+            if (!request.DryRun)
+            {
+                // 请求已派发但没拿到可解析的结果：可能已回车，按已提交消耗配额并继续锁定目标。
+                await _gate.RecordAsync(
+                        quota, targetKey, request.ItemId, request.CommentId,
+                        ok: true, note: "uncertain-transport", DateTimeOffset.UtcNow, CancellationToken.None)
                     .ConfigureAwait(false);
             }
 
-            return CommentReplyOutcome.Failed(ex.Message);
+            return new CommentReplyOutcome(
+                Ok: true, Error: null, Denied: false, DryRun: false, MatchedBy: null, Readback: false,
+                Note: "提交响应丢失或超时，无法确认是否发出；已占用配额并锁定同一目标，请先人工核实、不要重发。",
+                Uncertain: true);
+        }
+
+        if (!request.DryRun)
+        {
+            var note = result.Uncertain ? "uncertain-submit" : result.Readback ? "readback" : "submitted";
+            await _gate.RecordAsync(
+                    quota, targetKey, request.ItemId, request.CommentId,
+                    ok: true, note: note, DateTimeOffset.UtcNow, CancellationToken.None)
+                .ConfigureAwait(false);
         }
 
         _logger.Information(

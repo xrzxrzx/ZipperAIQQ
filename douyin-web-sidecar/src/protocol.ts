@@ -1069,11 +1069,14 @@ function parseMediaEnvelope(raw: string | undefined): { content: Record<string, 
 }
 
 function isImageAddress(value: string): boolean {
-  if (!/^https?:\/\/[^/\s]/.test(value) || !URL.canParse(value)) {
+  if (!value.startsWith("https://") || !URL.canParse(value)) {
     return false;
   }
   const url = new URL(value);
-  return !url.username && !url.password;
+  if (url.username || url.password) return false;
+  const host = url.hostname.toLowerCase();
+  return ["douyinpic.com", "douyincdn.com", "douyinvod.com", "douyin.com", "byteimg.com", "bytedance.com", "pstatp.com", "snssdk.com", "amemv.com"]
+    .some((domain) => host === domain || host.endsWith(`.${domain}`));
 }
 
 const WORK_ID_KEYS = new Set([

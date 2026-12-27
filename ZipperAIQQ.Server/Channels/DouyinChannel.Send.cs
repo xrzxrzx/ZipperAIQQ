@@ -105,7 +105,8 @@ public sealed partial class DouyinChannel
         string label,
         System.Text.Json.Nodes.JsonObject? payload,
         int timeoutMs,
-        CancellationToken ct)
+        CancellationToken ct,
+        bool allowFailure = false)
     {
         ObjectDisposedException.ThrowIf(_disposed, this);
 
@@ -136,7 +137,7 @@ public sealed partial class DouyinChannel
                     $"抖音{label}查询超时：{effectiveTimeout}ms 内没收到 result。");
             }
 
-            if (!result.Ok)
+            if (!result.Ok && !allowFailure)
             {
                 throw new InvalidOperationException(
                     $"抖音{label}查询失败：{result.Error ?? "sidecar 未给出原因"}");

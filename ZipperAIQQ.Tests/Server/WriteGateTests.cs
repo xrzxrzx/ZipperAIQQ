@@ -181,7 +181,7 @@ public sealed class WriteGateTests
 
         Assert.True(await gate.TryReserveAsync(Quota(), "c:7412", "7706", "7412", Now));
         var row = Assert.Single(store.Rows);
-        Assert.True(row.Ok);
+        Assert.False(row.Ok);
         Assert.Equal("reserved-submit", row.Note);
         Assert.False((await gate.CheckAsync(Quota(), "c:7412", Now)).Allowed);
 
@@ -250,9 +250,17 @@ public sealed class WriteGateTests
         }
 
         public Task<bool> ExistsForTargetAsync(
-            string action, string targetKey, DateTimeOffset since, CancellationToken ct = default) =>
-            Task.FromResult(Rows.Any(row =>
-                row.Action == action && row.TargetKey == targetKey && row.At >= since && row.Ok));
+            string action, string targetKey, DateTimeOffset since, CancellationToken ct = default)
+        {
+            var pending = false;
+            foreach (var row in Rows.Where(row => row.Action == action && row.TargetKey == targetKey && row.At >= since))
+            {
+                if (row.Ok) return Task.FromResult(true);
+                if (row.Note?.StartsWith("reserved-submit", StringComparison.Ordinal) == true) pending = true;
+                if (row.Ok == false && row.Note?.StartsWith("released-submit", StringComparison.Ordinal) == true) pending = false;
+            }
+            return Task.FromResult(pending);
+        }
 
         public Task<IReadOnlyList<DouyinWriteAction>> ListRecentAsync(
             int limit, CancellationToken ct = default) =>

@@ -160,7 +160,7 @@ public sealed class WriteGate : IWriteGate
                     new DouyinWriteAction(
                         Action: quota.Action,
                         TargetKey: targetKey,
-                        Ok: true,
+                        Ok: false,
                         At: now,
                         ItemId: itemId,
                         CommentId: commentId,

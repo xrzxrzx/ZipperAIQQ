@@ -1,5 +1,6 @@
 using Serilog;
 using ZipperAIQQ.Channel.Models;
+using ZipperAIQQ.Server.Douyin;
 
 namespace ZipperAIQQ.Server.Channels;
 
@@ -76,8 +77,14 @@ public sealed partial class DouyinChannel
         payload["timeoutMs"] = Math.Max(1_000, timeoutMs);
 
         var result = await QueryAsync(
-                DouyinFrameTypes.CommentReply, "回评论", payload, timeoutMs + MediaGraceMs, ct)
+                DouyinFrameTypes.CommentReply, "回评论", payload, timeoutMs + MediaGraceMs, ct, allowFailure: true)
             .ConfigureAwait(false);
+
+        if (!result.Ok)
+        {
+            // sidecar 的 ok:false 必定发生在提交边界之前（提交后未知会返回 ok:true, uncertain:true）。
+            throw new DouyinCommentReplyRejectedException(result.Error ?? "sidecar 明确拒绝，未提交评论。");
+        }
 
         var reply = DouyinProtocol.ParseCommentReply(result.Data)
                     ?? throw new InvalidOperationException(

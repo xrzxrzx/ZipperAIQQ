@@ -673,8 +673,8 @@ function mediaMessage(messageType: number, content?: string) {
 
 test("27：现有图片路径去重保序，忽略资源标识和非地址，不改旧类型", () => {
   assert.equal(MESSAGE_TYPE.imageAlt, 27);
-  const first = "https://example.invalid/one";
-  const second = "https://example.invalid/two";
+  const first = "https://p3-sign.douyinpic.com/one";
+  const second = "https://p3-sign.douyinpic.com/two";
   for (const type of [27, 2, 10003]) {
     const { event, warnings } = mediaMessage(type, JSON.stringify({
       url_list: [first], url: { url_list: [first, second], uri: second }, avatar: { url: first },
@@ -690,6 +690,12 @@ test("27：现有图片路径去重保序，忽略资源标识和非地址，不
   assert.deepEqual(event.placeholders, ["[图片]"]);
   assert.match(warnings[0] ?? "", /resource_url:object\{oid,skey\}/);
   assert.doesNotMatch(warnings.join(), /SENTINEL|example/);
+
+  for (const hostile of ["http://p3-sign.douyinpic.com/one", "https://127.0.0.1/a.jpg", "https://p3-sign.douyinpic.com.example.invalid/a.jpg"]) {
+    const rejected = mediaMessage(27, JSON.stringify({ url_list: [hostile] }));
+    assert.deepEqual(rejected.event.imageUrls, []);
+    assert.deepEqual(rejected.event.placeholders, ["[图片]"]);
+  }
 });
 
 test("77：区分空形状原因，有限解包顶层字符串，不输出内容", () => {

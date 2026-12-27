@@ -97,6 +97,23 @@ public sealed class DouyinWriteStoreTests : IAsyncLifetime
     }
 
     [Fact]
+    public async Task Pending_reservation_blocks_target_without_charging_until_released_or_confirmed()
+    {
+        var at = Now.AddMinutes(-1);
+        await Add("commentReply", "c:预留", at, ok: false, note: "reserved-submit");
+        Assert.True(await _store.ExistsForTargetAsync("commentReply", "c:预留", Now.AddHours(-24)));
+        Assert.Equal(0, await _store.CountSinceAsync("commentReply", Now.AddHours(-24)));
+
+        await Add("commentReply", "c:预留", at.AddSeconds(1), ok: false, note: "released-submit:未找到目标");
+        Assert.False(await _store.ExistsForTargetAsync("commentReply", "c:预留", Now.AddHours(-24)));
+
+        await Add("commentReply", "c:确认", at, ok: false, note: "reserved-submit");
+        await Add("commentReply", "c:确认", at.AddSeconds(1), ok: true, note: "readback");
+        Assert.True(await _store.ExistsForTargetAsync("commentReply", "c:确认", Now.AddHours(-24)));
+        Assert.Equal(1, await _store.CountSinceAsync("commentReply", Now.AddHours(-24)));
+    }
+
+    [Fact]
     public async Task Quota_and_interval_only_count_successful_rows()
     {
         // 2026-12-19 真机事故：被拒的尝试也会留痕（Ok=0）。之前 COUNT / MAX / MIN 没过滤 Ok=1，
@@ -141,7 +158,7 @@ public sealed class DouyinWriteStoreTests : IAsyncLifetime
     }
 
     private Task<long> Add(
-        string action, string targetKey, DateTimeOffset at, bool ok = true) =>
+        string action, string targetKey, DateTimeOffset at, bool ok = true, string? note = null) =>
         _store.AppendAsync(new DouyinWriteAction(
             Action: action,
             TargetKey: targetKey,
@@ -149,5 +166,5 @@ public sealed class DouyinWriteStoreTests : IAsyncLifetime
             At: at,
             ItemId: "7706296015465071715",
             CommentId: "7412345678901234567",
-            Note: ok ? "readback" : "denied:配额"));
+            Note: note ?? (ok ? "readback" : "denied:配额")));
 }

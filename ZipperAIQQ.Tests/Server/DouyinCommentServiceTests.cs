@@ -232,9 +232,10 @@ public sealed class DouyinCommentServiceTests
         Assert.True(source.LastReply.Commit);
         Assert.Equal("7412345678901234567", source.LastReply.CommentId);
 
-        var record = Assert.Single(gate.Records);
+        Assert.Contains(gate.Records, record => !record.Ok && record.Note == "reserved-submit");
+        var record = Assert.Single(gate.Records, record => record.Ok);
         Assert.True(record.Ok);
-        Assert.Equal("reserved-submit", record.Note);
+        Assert.Equal("readback", record.Note);
     }
 
     [Fact]
@@ -246,7 +247,8 @@ public sealed class DouyinCommentServiceTests
         await service.ReplyAsync(new CommentReplyRequest(
             ItemId, "在的", CommentId: "7412345678901234567", Author: " 拉链 "));
 
-        Assert.Equal("c:7412345678901234567", Assert.Single(gate.Records).Target);
+        Assert.NotEmpty(gate.Records);
+        Assert.All(gate.Records, record => Assert.Equal("c:7412345678901234567", record.Target));
     }
 
     [Fact]
@@ -292,7 +294,7 @@ public sealed class DouyinCommentServiceTests
     {
         var source = new FakeSource
         {
-            ReplyFailure = new InvalidOperationException("这一条评论上找不到「回复」按钮（可能被折叠）"),
+            ReplyFailure = new DouyinCommentReplyRejectedException("这一条评论上找不到「回复」按钮（可能被折叠）"),
         };
         var gate = new FakeGate();
 
@@ -305,8 +307,9 @@ public sealed class DouyinCommentServiceTests
         Assert.Contains("找不到「回复」按钮", outcome.Error!, StringComparison.Ordinal);
 
         Assert.Equal(2, gate.Records.Count);
-        Assert.Contains(gate.Records, record => record.Ok && record.Note == "reserved-submit");
-        Assert.Contains(gate.Records, record => !record.Ok && record.Note!.StartsWith("failed:", StringComparison.Ordinal));
+        Assert.Contains(gate.Records, record => !record.Ok && record.Note == "reserved-submit");
+        Assert.Contains(gate.Records, record => !record.Ok && record.Note!.StartsWith("released-submit:", StringComparison.Ordinal));
+        Assert.DoesNotContain(gate.Records, record => record.Ok);
     }
 
     [Fact]
@@ -324,9 +327,9 @@ public sealed class DouyinCommentServiceTests
 
         Assert.True(outcome.Uncertain);
         Assert.False(outcome.Readback);
-        var record = Assert.Single(gate.Records);
+        var record = Assert.Single(gate.Records, record => record.Ok);
         Assert.True(record.Ok);
-        Assert.Equal("reserved-submit", record.Note);
+        Assert.Equal("uncertain-submit", record.Note);
     }
 
     [Fact]
@@ -367,8 +370,8 @@ public sealed class DouyinCommentServiceTests
         Assert.True(outcomes[1].Denied);
         Assert.Equal(1, source.ReplyCalls);
         var written = Assert.Single(gate.Records, record => record.Ok);
-        Assert.Equal("reserved-submit", written.Note);
-        var refused = Assert.Single(gate.Records, record => !record.Ok);
+        Assert.Equal("readback", written.Note);
+        var refused = Assert.Single(gate.Records, record => !record.Ok && record.Note!.StartsWith("denied:", StringComparison.Ordinal));
         Assert.StartsWith("denied:", refused.Note, StringComparison.Ordinal);
     }
 
@@ -383,12 +386,12 @@ public sealed class DouyinCommentServiceTests
         var first = await service.ReplyAsync(request);
         var retry = await service.ReplyAsync(request);
 
-        Assert.False(first.Ok);
-        Assert.Contains("result frame lost", first.Error!, StringComparison.Ordinal);
+        Assert.True(first.Uncertain);
+        Assert.Contains("无法确认", first.Note!, StringComparison.Ordinal);
         Assert.True(retry.Denied);
         Assert.Equal(1, source.ReplyCalls);
-        Assert.Contains(gate.Records, record => record.Ok && record.Note == "reserved-submit");
-        Assert.Contains(gate.Records, record => !record.Ok && record.Note!.StartsWith("failed:", StringComparison.Ordinal));
+        Assert.Contains(gate.Records, record => !record.Ok && record.Note == "reserved-submit");
+        Assert.Contains(gate.Records, record => record.Ok && record.Note == "uncertain-transport");
         Assert.Contains(gate.Records, record => !record.Ok && record.Note!.StartsWith("denied:", StringComparison.Ordinal));
     }
 
@@ -511,7 +514,7 @@ public sealed class DouyinCommentServiceTests
             WriteQuota quota, string targetKey, DateTimeOffset now, CancellationToken ct = default)
         {
             Checks += 1;
-            if (EnforceOnce && Records.Any(record => record.Action == quota.Action && record.Target == targetKey && record.Ok))
+            if (EnforceOnce && IsBlocked(quota.Action, targetKey))
             {
                 return Task.FromResult(WriteDecision.Deny("同一目标已写过"));
             }
@@ -542,9 +545,21 @@ public sealed class DouyinCommentServiceTests
         {
             if (ReserveSucceeds)
             {
-                Records.Add((quota.Action, targetKey, true, "reserved-submit"));
+                Records.Add((quota.Action, targetKey, false, "reserved-submit"));
             }
             return Task.FromResult(ReserveSucceeds);
+        }
+
+        private bool IsBlocked(string action, string target)
+        {
+            var pending = false;
+            foreach (var record in Records.Where(record => record.Action == action && record.Target == target))
+            {
+                if (record.Ok) return true;
+                if (record.Note == "reserved-submit") pending = true;
+                else if (record.Note?.StartsWith("released-submit:", StringComparison.Ordinal) == true) pending = false;
+            }
+            return pending;
         }
     }
 

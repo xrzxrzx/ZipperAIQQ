@@ -273,6 +273,8 @@ public static partial class ServiceRegistration
         services.AddSingleton<IApiAction, RevertSessionMigrationAction>();
 
         // 图片（问题记录 03 #2）：下载字节 + 真实 MIME + GIF/WebP 首帧转 PNG
+        services.AddHttpClient(nameof(HttpImageFetcher))
+            .ConfigurePrimaryHttpMessageHandler(HttpImageFetcher.CreateSafeHandler);
         services.AddSingleton<IImageFetcher>(sp =>
         {
             var client = sp.GetRequiredService<IHttpClientFactory>()
