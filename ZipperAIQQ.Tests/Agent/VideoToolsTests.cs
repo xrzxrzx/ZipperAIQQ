@@ -4,6 +4,7 @@ using ZipperAIQQ.Agent.Media;
 using ZipperAIQQ.Agent.Security;
 using ZipperAIQQ.Agent.Tools;
 using ZipperAIQQ.Channel.Models;
+using ZipperAIQQ.Tests.Media;
 
 namespace ZipperAIQQ.Tests.Agent;
 
@@ -19,10 +20,12 @@ public sealed class VideoToolsTests
 {
     // ───────────── 可见性 / 门禁 ─────────────
 
-    [Fact]
-    public void Ordinary_member_sees_no_video_tools()
+    [Theory]
+    [InlineData(Role.Normal)]
+    [InlineData(Role.Whitelist)]
+    public void Members_below_admin_see_no_video_tools(Role role)
     {
-        Assert.Empty(CreateTools(Role.Normal).All);
+        Assert.Empty(CreateTools(role).All);
     }
 
     [Fact]
@@ -42,6 +45,14 @@ public sealed class VideoToolsTests
         var tools = CreateTools(Role.Owner, reader: new FakeReader { CanRead = false });
 
         Assert.Empty(tools.All);
+    }
+
+    [Fact]
+    public void Disabled_video_option_hides_both_tools_even_for_admin()
+    {
+        var reader = VideoReadServiceTests.CreateDisabledService();
+        Assert.Contains("videoEnabled=false", reader.UnavailableReason, StringComparison.Ordinal);
+        Assert.Empty(CreateTools(Role.Admin, reader).All);
     }
 
     [Fact]
@@ -70,19 +81,61 @@ public sealed class VideoToolsTests
     {
         // 可见性与执行是两道闸：工具对象比当前角色旧时，执行必须被拒
         var reader = new FakeReader();
-        var tool = VideoTools.Create(
+        var tools = VideoTools.Create(
                 reader,
                 new ToolCallContext { Chat = DouyinChat, Sender = Sender, Role = Role.Admin },
                 new VisibleButDenyGate(),
                 Logger)
             .OfType<AIFunction>()
-            .Single(t => t.Name == VideoTools.VideoToolName);
+            .ToDictionary(t => t.Name);
 
-        var result = await tool.InvokeAsync(Arguments(("reference", "7706296015465071715")));
+        var args = Arguments(("reference", "[分享卡片（id=1234567890123456789）]"));
+        var result = await tools[VideoTools.VideoToolName].InvokeAsync(args);
+        var transcript = await tools[VideoTools.TranscriptToolName].InvokeAsync(args);
 
         var contents = Assert.IsAssignableFrom<IEnumerable<AIContent>>(result);
         Assert.Contains(contents, c => c is TextContent text && text.Text.Contains("权限", StringComparison.Ordinal));
+        Assert.Contains("权限", transcript?.ToString(), StringComparison.Ordinal);
+        Assert.Null(reader.LastLocated);
+        Assert.Null(reader.LastRange);
         Assert.Empty(reader.FrameCalls);
+    }
+
+    [Theory]
+    [InlineData("[分享:测试（id=1234567890123456789）]")]
+    [InlineData("[分享卡片（id=1234567890123456789）]")]
+    public async Task Admin_receives_only_available_note_images_and_partial_summary(string reference)
+    {
+        var reader = new FakeReader
+        {
+            Brief = new VideoBrief("1234567890123456789", "测试", 0, IsNote: true, Images: ["a", "b"]),
+            Frames = new VideoFramesOutcome([new VideoFrameImage(1, 0, [1, 2], "image/jpeg")], "跳过第 1 张", null),
+        };
+        var tools = CreateTools(Role.Admin, reader);
+        var contents = await InvokeVideoAsync(tools.Video!, ("reference", reference));
+
+        Assert.Equal(reader.Brief.ItemId, reader.LastLocated);
+        Assert.Collection(contents,
+            c => Assert.Contains("跳过第 1 张", Assert.IsType<TextContent>(c).Text, StringComparison.Ordinal),
+            c => Assert.Equal("image/jpeg", Assert.IsType<DataContent>(c).MediaType));
+        var result = await tools.Transcript!.InvokeAsync(Arguments(("reference", reference)));
+        Assert.Contains("图文作品", result?.ToString(), StringComparison.Ordinal);
+        Assert.Null(reader.LastRange);
+    }
+
+    [Fact]
+    public async Task Missing_share_id_does_not_start_media_requests()
+    {
+        var reader = new FakeReader();
+        var tools = CreateTools(Role.Admin, reader);
+        var contents = await InvokeVideoAsync(tools.Video!, ("reference", "[分享卡片]"));
+        var transcript = await tools.Transcript!.InvokeAsync(Arguments(("reference", "[分享卡片]")));
+
+        Assert.Contains("作品 id", Assert.IsType<TextContent>(Assert.Single(contents)).Text, StringComparison.Ordinal);
+        Assert.Contains("作品 id", transcript?.ToString(), StringComparison.Ordinal);
+        Assert.Null(reader.LastLocated);
+        Assert.Empty(reader.FrameCalls);
+        Assert.Null(reader.LastRange);
     }
 
     // ───────────── 取点规划（纯逻辑） ─────────────
@@ -271,6 +324,18 @@ public sealed class VideoToolsTests
     }
 
     [Fact]
+    public async Task Unavailable_work_stops_before_frame_download()
+    {
+        var reader = new FakeReader { LocateError = "作品已删除或私密" };
+        var contents = await InvokeVideoAsync(CreateTools(Role.Admin, reader).Video!,
+            ("reference", "[分享卡片（id=1234567890123456789）]"));
+
+        Assert.Equal("1234567890123456789", reader.LastLocated);
+        Assert.Contains("作品已删除或私密", Assert.IsType<TextContent>(Assert.Single(contents)).Text, StringComparison.Ordinal);
+        Assert.Empty(reader.FrameCalls);
+    }
+
+    [Fact]
     public async Task Video_reports_frame_failure_verbatim()
     {
         var reader = new FakeReader
@@ -428,6 +493,8 @@ public sealed class VideoToolsTests
 
         public string? LastLocated { get; private set; }
 
+        public string? LocateError { get; init; }
+
         public List<List<long>> FrameCalls { get; } = [];
 
         public (long From, long To)? LastRange { get; private set; }
@@ -435,7 +502,9 @@ public sealed class VideoToolsTests
         public Task<VideoBrief> LocateAsync(string itemId, CancellationToken ct = default)
         {
             LastLocated = itemId;
-            return Task.FromResult(Brief);
+            return LocateError is null
+                ? Task.FromResult(Brief)
+                : Task.FromException<VideoBrief>(new InvalidOperationException(LocateError));
         }
 
         public Task<VideoFramesOutcome> FramesAsync(

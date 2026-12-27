@@ -56,6 +56,8 @@ public sealed class DouyinCommentService : ICommentReader, ICommentReplier
     private readonly IWriteGate _gate;
     private readonly IOwnerLookup? _owner;
     private readonly ILogger _logger;
+    /// <summary>同一服务实例内串行化「查闸门 → 提交 → 记账」，防止并发请求同时穿过同目标一次检查。</summary>
+    private readonly SemaphoreSlim _replyLease = new(1, 1);
 
     public DouyinCommentService(
         IDouyinCommentSource source,
@@ -209,11 +211,25 @@ public sealed class DouyinCommentService : ICommentReader, ICommentReplier
         CommentReplyRequest request, CancellationToken ct = default)
     {
         ArgumentNullException.ThrowIfNull(request);
+        await _replyLease.WaitAsync(ct).ConfigureAwait(false);
+        try
+        {
+            return await ReplySerializedAsync(request, ct).ConfigureAwait(false);
+        }
+        finally
+        {
+            _replyLease.Release();
+        }
+    }
+
+    private async Task<CommentReplyOutcome> ReplySerializedAsync(
+        CommentReplyRequest request, CancellationToken ct)
+    {
 
         if (!request.HasLocator)
         {
             return CommentReplyOutcome.Failed(
-                "要指定回复哪一条：给评论 id，或者给 作者 + 内容片段（读评论时那些信息都有）。");
+                "要指定回复哪一条评论：必须给读评论返回的评论 id；作者 + 内容片段只用于辨认，不能替代 id。");
         }
 
         if (!CanReply)
@@ -258,6 +274,16 @@ public sealed class DouyinCommentService : ICommentReader, ICommentReplier
 
                 return CommentReplyOutcome.Refused(decision.Reason ?? "写闸门拒绝了这次回复。");
             }
+
+            // 已在同一实例的写信号量内通过检查；在把请求交给进程外 sidecar 之前先占用目标与配额。
+            // 之后即使结果帧丢失 / 超时，也无法确认是否已按回车，保守地禁止后续自动重审为可写。
+            if (!await _gate.TryReserveAsync(
+                    quota, targetKey, request.ItemId, request.CommentId, now, ct)
+                .ConfigureAwait(false))
+            {
+                _logger.Error("回评论预留未落库，已中止派发：itemId={ItemId} 目标={Target}", request.ItemId, targetKey);
+                return CommentReplyOutcome.Failed("写闸门预留未持久化，已取消派发，未提交评论。");
+            }
         }
 
         var timeoutMs = Math.Clamp(options.TimeoutSeconds, 5, 600) * 1000;
@@ -280,35 +306,63 @@ public sealed class DouyinCommentService : ICommentReader, ICommentReplier
         }
         catch (OperationCanceledException) when (ct.IsCancellationRequested)
         {
-            throw;
-        }
-        catch (Exception ex)
-        {
-            _logger.Warning(ex, "回评论失败：itemId={ItemId} 目标={Target}", request.ItemId, targetKey);
-
             if (!request.DryRun)
             {
                 await _gate.RecordAsync(
                         quota, targetKey, request.ItemId, request.CommentId,
-                        ok: false, note: $"failed:{ex.Message}", DateTimeOffset.UtcNow, ct)
+                        ok: true, note: "uncertain-transport:cancelled", DateTimeOffset.UtcNow, CancellationToken.None)
+                    .ConfigureAwait(false);
+            }
+            throw;
+        }
+        catch (DouyinCommentReplyRejectedException ex)
+        {
+            _logger.Warning("回评论明确未提交：itemId={ItemId} 目标={Target} 原因={Message}", request.ItemId, targetKey, ex.Message);
+            if (!request.DryRun)
+            {
+                // 只有 sidecar 明确 ok:false 才能释放预留；释放失败时如实告知仍被锁定，不能宣称可重试。
+                var released = await _gate.TryReleaseAsync(
+                        quota, targetKey, request.ItemId, request.CommentId, ex.Message, DateTimeOffset.UtcNow, CancellationToken.None)
+                    .ConfigureAwait(false);
+                if (!released)
+                {
+                    return CommentReplyOutcome.Failed(
+                        $"{ex.Message}；但释放预留落库失败，同目标仍被锁定以防重复，请先人工核实。");
+                }
+            }
+            return CommentReplyOutcome.Failed(ex.Message);
+        }
+        catch (Exception ex)
+        {
+            _logger.Warning(ex, "回评论传输结果不确定：itemId={ItemId} 目标={Target}", request.ItemId, targetKey);
+
+            if (!request.DryRun)
+            {
+                // 请求已派发但没拿到可解析的结果：可能已回车，按已提交消耗配额并继续锁定目标。
+                await _gate.RecordAsync(
+                        quota, targetKey, request.ItemId, request.CommentId,
+                        ok: true, note: "uncertain-transport", DateTimeOffset.UtcNow, CancellationToken.None)
                     .ConfigureAwait(false);
             }
 
-            return CommentReplyOutcome.Failed(ex.Message);
+            return new CommentReplyOutcome(
+                Ok: true, Error: null, Denied: false, DryRun: false, MatchedBy: null, Readback: false,
+                Note: "提交响应丢失或超时，无法确认是否发出；已占用配额并锁定同一目标，请先人工核实、不要重发。",
+                Uncertain: true);
         }
 
         if (!request.DryRun)
         {
-            var note = result.Readback ? "readback" : "submitted";
+            var note = result.Uncertain ? "uncertain-submit" : result.Readback ? "readback" : "submitted";
             await _gate.RecordAsync(
                     quota, targetKey, request.ItemId, request.CommentId,
-                    ok: true, note: note, DateTimeOffset.UtcNow, ct)
+                    ok: true, note: note, DateTimeOffset.UtcNow, CancellationToken.None)
                 .ConfigureAwait(false);
         }
 
         _logger.Information(
-            "回评论完成：itemId={ItemId} 目标={Target} 干跑={DryRun} 回读={Readback}",
-            request.ItemId, targetKey, result.DryRun, result.Readback);
+            "回评论完成：itemId={ItemId} 目标={Target} 干跑={DryRun} 回读={Readback} 不确定={Uncertain}",
+            request.ItemId, targetKey, result.DryRun, result.Readback, result.Uncertain);
 
         return new CommentReplyOutcome(
             Ok: true,
@@ -317,7 +371,8 @@ public sealed class DouyinCommentService : ICommentReader, ICommentReplier
             DryRun: result.DryRun,
             MatchedBy: result.MatchedBy,
             Readback: result.Readback,
-            Note: result.Note);
+            Note: result.Note,
+            Uncertain: result.Uncertain);
     }
 
     /// <summary>

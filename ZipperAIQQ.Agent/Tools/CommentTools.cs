@@ -145,12 +145,10 @@ public static class CommentTools
                            + "或直接抄我上一条消息里 `[视频 id=…]` 那一段。";
                 }
 
-                if (string.IsNullOrWhiteSpace(commentId)
-                    && string.IsNullOrWhiteSpace(author)
-                    && string.IsNullOrWhiteSpace(textMatch))
+                if (string.IsNullOrWhiteSpace(commentId))
                 {
-                    return "要指定回哪一条：给评论 id（读评论时那一行 `id=…`），"
-                           + "或者给 作者 + 内容开头几个字。";
+                    return "要指定回哪一条评论：请传读评论时那一行 `id=…` 的评论 id；"
+                           + "作者 + 内容片段只用于辨认，不能替代 id。";
                 }
 
                 try
@@ -169,8 +167,8 @@ public static class CommentTools
 
                     await AuditAsync(
                             configs, logger,
-                            $"id={itemId} 目标={Summarize(commentId ?? author ?? textMatch)} "
-                            + $"干跑={outcome.DryRun} 成={outcome.Ok} 被拒={outcome.Denied} 回读={outcome.Readback}",
+                            $"id={itemId} 目标={Summarize(commentId)} "
+                            + $"干跑={outcome.DryRun} 成={outcome.Ok} 被拒={outcome.Denied} 回读={outcome.Readback} 不确定={outcome.Uncertain}",
                             ct)
                         .ConfigureAwait(false);
 
@@ -193,7 +191,8 @@ public static class CommentTools
             description:
                 "回一条抖音评论（**会以主人的账号公开发出去**，别人看到的是主人说的话）。\n" +
                 "参数：reference（作品 id / 视频链接 / `[视频 id=…]`）、text（要发的内容，≤300 字）、\n" +
-                "commentId（评论 id，**事件里带了就一定要传**：同一条只回一次按它判）、author + textMatch（仅没有 id 时用）、\n" +
+                "commentId（评论 id，**必填**：同一条只回一次按它判；读评论没给 id 时只能读、不能回）、\n" +
+                "author + textMatch（旧参数保留兼容，不再用于写定位）、\n" +
                 "dryRun（默认 false；true = 只点开回复、写入并校验 `@` 前缀，**不提交**，用来自检文案）。\n" +
                 "抖音会自动在输入框里加 `@某人` 前缀，那就是「回复」与「再发一条评论」的区别；实现会保留它。\n" +
                 "写动作默认是关的，且受日配额 / 间隔 / 同人一次限制：被拦下来是正常的，把原因照实说给人听。");
@@ -205,6 +204,12 @@ public static class CommentTools
         {
             return $"这次没发：{outcome.Error}（这是配额或开关拦下来的，不是工具坏了；"
                    + "别绕过它，把情况照实告诉对方。）";
+        }
+
+        if (outcome.Uncertain)
+        {
+            return $"回评论结果不确定：已触发提交，但无法确认是否发出（{outcome.Note ?? outcome.Error}）。"
+                   + "已按可能发出占用配额并锁定同一目标，请先人工核实，不要再次提交。";
         }
 
         if (!outcome.Ok)

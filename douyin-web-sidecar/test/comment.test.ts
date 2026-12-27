@@ -20,9 +20,37 @@ import {
   pickCommentTarget,
   type CommentBlockSnapshot,
 } from "../dist/comment.js";
+import { confirmedEcho, strictCommentTarget } from "../dist/comment-recovery.js";
 
 const COMMENT_ID = "7412345678901234567";
 const AUTHOR_ID = "88892527967";
+
+test("指定 id 时拒绝同文案替代、重复 id 和作者号误命中", () => {
+  const target = { commentId: COMMENT_ID, text: "相同正文" };
+  const entry = block({ ids: [COMMENT_ID], text: "甲\n相同正文\n回复" });
+  assert.equal(strictCommentTarget([entry], target).index, 0);
+  assert.equal(strictCommentTarget([entry, entry], target).index, -1);
+  assert.equal(strictCommentTarget([entry, entry], { text: "相同正文" }).canSearch, false);
+  assert.equal(strictCommentTarget([], { author: "甲", text: "不存在" }).canSearch, true);
+  assert.equal(strictCommentTarget([], { author: "甲" }).canSearch, true);
+  assert.equal(strictCommentTarget([], target).canSearch, true);
+  assert.equal(strictCommentTarget([{ ...entry, ids: [] }], target).index, -1);
+  assert.equal(strictCommentTarget([{ ...entry, authorId: COMMENT_ID }], target).index, -1);
+  const child = { ...entry, ids: ["22222222", "11111111"], parentId: "11111111", authorId: "33333333" };
+  assert.equal(strictCommentTarget([child], { commentId: "11111111" }).index, -1);
+  assert.equal(strictCommentTarget([{ ...child, ids: ["11111111"] }], { commentId: "11111111" }).index, -1);
+});
+
+test("回读只认同父评论、自身、新增、正文完全相符；相同前缀不是证据", () => {
+  const text = "这是一条前十个字相同的完整回复";
+  const entry = { ...block({ ids: [COMMENT_ID], authorId: AUTHOR_ID, text: `甲\n${text}\n刚刚\n回复` }), parentId: "parent" };
+  assert.equal(confirmedEcho([entry], new Set(), "parent", AUTHOR_ID, text), COMMENT_ID);
+  assert.equal(confirmedEcho([entry], new Set([COMMENT_ID]), "parent", AUTHOR_ID, text), null);
+  assert.equal(confirmedEcho([entry], new Set(), "parent", AUTHOR_ID, `${text}续写`), null);
+  assert.equal(confirmedEcho([entry], new Set(), "other", AUTHOR_ID, text), null);
+  assert.equal(confirmedEcho([entry], new Set(), "parent", null, text), null);
+  assert.equal(confirmedEcho([], new Set(), "parent", AUTHOR_ID, text), null);
+});
 
 function block(overrides: Partial<CommentBlockSnapshot> = {}): CommentBlockSnapshot {
   return {

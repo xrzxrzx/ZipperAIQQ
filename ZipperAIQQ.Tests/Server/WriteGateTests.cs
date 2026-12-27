@@ -174,6 +174,26 @@ public sealed class WriteGateTests
     }
 
     [Fact]
+    public async Task Reservation_is_persisted_before_allow_and_fails_closed()
+    {
+        var store = new FakeStore();
+        var gate = new WriteGate(store, Logger);
+
+        Assert.True(await gate.TryReserveAsync(Quota(), "c:7412", "7706", "7412", Now));
+        var row = Assert.Single(store.Rows);
+        Assert.False(row.Ok);
+        Assert.Equal("reserved-submit", row.Note);
+        Assert.False((await gate.CheckAsync(Quota(), "c:7412", Now)).Allowed);
+        Assert.True(await gate.TryReleaseAsync(Quota(), "c:7412", "7706", "7412", "目标未找到", Now));
+        Assert.StartsWith("released-submit:", store.Rows[1].Note, StringComparison.Ordinal);
+        Assert.True((await gate.CheckAsync(Quota(), "c:7412", Now)).Allowed);
+
+        var broken = new WriteGate(new FakeStore { ThrowOnAppend = true }, Logger);
+        Assert.False(await broken.TryReserveAsync(Quota(), "c:7412", "7706", "7412", Now));
+        Assert.False(await broken.TryReleaseAsync(Quota(), "c:7412", "7706", "7412", "未提交", Now));
+    }
+
+    [Fact]
     public async Task Record_trims_the_note_to_one_short_line()
     {
         var store = new FakeStore();
@@ -234,9 +254,17 @@ public sealed class WriteGateTests
         }
 
         public Task<bool> ExistsForTargetAsync(
-            string action, string targetKey, DateTimeOffset since, CancellationToken ct = default) =>
-            Task.FromResult(Rows.Any(row =>
-                row.Action == action && row.TargetKey == targetKey && row.At >= since && row.Ok));
+            string action, string targetKey, DateTimeOffset since, CancellationToken ct = default)
+        {
+            var pending = false;
+            foreach (var row in Rows.Where(row => row.Action == action && row.TargetKey == targetKey && row.At >= since))
+            {
+                if (row.Ok) return Task.FromResult(true);
+                if (row.Note?.StartsWith("reserved-submit", StringComparison.Ordinal) == true) pending = true;
+                if (row.Ok == false && row.Note?.StartsWith("released-submit", StringComparison.Ordinal) == true) pending = false;
+            }
+            return Task.FromResult(pending);
+        }
 
         public Task<IReadOnlyList<DouyinWriteAction>> ListRecentAsync(
             int limit, CancellationToken ct = default) =>

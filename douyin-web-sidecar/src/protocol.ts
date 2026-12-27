@@ -276,6 +276,8 @@ export const MESSAGE_TYPE = {
   text: 10001,
   sticker: 10002,
   image: 10003,
+  /** 2026-12-21 私信图片（#14）；资源标识不等于可下载地址。 */
+  imageAlt: 27,
   video: 10004,
   file: 10005,
   audio: 10006,
@@ -294,6 +296,12 @@ export const MESSAGE_TYPE = {
    * 模型既看不到标题也拿不到 id —— B4 的工具就彻底没抓手了。
    */
   shareCardAlt: 8,
+  /**
+   * 图文（note）分享卡片：2026-12-22 真机主人在私信里分享图文，入站 messageType=77
+   * （不是 105/8）→ 不认它只会显示 `[消息类型:77]`。字段名待抓包定形：按分享卡片解析，
+   * 并用 {@link noteShareId} 校验作品字段 / 作品链接；取不到会打键名形状 warn。
+   */
+  noteShare: 77,
   /** 命令型事件（已读回执等）：**必须丢弃**，否则会被当成消息回给用户。 */
   command: 50001,
 } as const;
@@ -307,6 +315,8 @@ export interface ProtoMessageBody {
   messageType?: number;
   sender?: string;
   content?: string;
+  /** MessageBody 字段 9，仅用于本条消息，不能用会话里上一条卡片兜底。 */
+  ext?: Record<string, string>;
   createTime?: string;
   secSender?: string;
   referenceInfo?: { referencedMessageId?: string };
@@ -353,7 +363,7 @@ export interface NormalizedInbound {
  */
 export type ProtocolWarn = (message: string) => void;
 
-/** 默认出口：控制台（sidecar 的 stdout/stderr 由服务端一并收走，warn 不会丢）。 */
+/** 独立调用时退回控制台；生产旁听器显式传入业务日志。 */
 const warnToConsole: ProtocolWarn = (message) => {
   console.warn(message);
 };
@@ -390,7 +400,13 @@ export function normalizePrivateMessage(
 
   const peer = resolution.peer;
 
-  const content = parseContentJson(body.content);
+  const media = messageType === MESSAGE_TYPE.noteShare || messageType === MESSAGE_TYPE.imageAlt
+    ? parseMediaEnvelope(body.content)
+    : undefined;
+  const content = media?.content ?? parseContentJson(body.content);
+  const describe = (): string => media
+    ? `${describeContentShape(content)} envelope=${media.shape}`
+    : describeContentShape(content);
   const placeholders: string[] = [];
   const imageUrls: string[] = [];
   const audioUrls: string[] = [];
@@ -409,17 +425,19 @@ export function normalizePrivateMessage(
     }
 
     case MESSAGE_TYPE.image:
+    case MESSAGE_TYPE.imageAlt:
     case MESSAGE_TYPE.legacyImage: {
-      const urls = collectMediaUrls(content);
+      const candidates = collectMediaUrls(content);
+      const urls = messageType === MESSAGE_TYPE.imageAlt ? candidates.filter(isImageAddress) : candidates;
       if (urls.length > 0) {
         imageUrls.push(...urls);
       } else {
-        // BUG-02：抖音私信图片的真实 content 形状至今没有抓包样本，`collectImageUrls`
+        // BUG-02：抖音私信图片的真实 content 形状至今没有抓包样本，`collectMediaUrls`
         // 只认四种形状，认不出就退化成 `[图片]` 占位 —— 模型端只看到一个占位符，
         // 这就是「抖音通道读不到图片」的另一半（服务端侧的批段合并丢失已在 BatchSegments 修）。
         // 这条 warn 只打**键名 + 类型 + 数组长度**：真实 URL 带 `x-signature` 与 `from=<uid>`，
         // 打出来就是敏感信息泄漏（项目 CI 有真实账号守卫）。
-        warn(`图片消息无法提取 url：type=${messageType} ${describeContentShape(content)}`);
+        warn(`图片消息无法提取 url：type=${messageType} ${describe()}`);
         placeholders.push("[图片]");
       }
       break;
@@ -471,13 +489,26 @@ export function normalizePrivateMessage(
     }
 
     case MESSAGE_TYPE.shareCard:
-    case MESSAGE_TYPE.shareCardAlt: {
-      sharedItemId = firstNonEmpty(str(content.itemId), str(content.item_id));
-      const title = firstNonEmpty(str(content.title), str(content.desc), str(content.text));
+    case MESSAGE_TYPE.shareCardAlt:
+    case MESSAGE_TYPE.noteShare: {
+      const extra = messageType === MESSAGE_TYPE.noteShare && !body.content ? shareFromExt(body.ext) : undefined;
+      sharedItemId = messageType === MESSAGE_TYPE.noteShare
+        ? extra ? extra.itemId : noteShareId(content)
+        : firstNonEmpty(str(content.itemId), str(content.item_id));
+      const title = firstNonEmpty(
+        str(content.title),
+        str(content.desc),
+        str(content.text),
+        str(content.aweme_title),
+        str(content.aweme_desc),
+      );
       // 同 `[视频 id=…]`：id 是 B4 取媒体/转写的唯一抓手，跟着占位符一起给模型
       if (sharedItemId) {
         placeholders.push(title ? `[分享:${title}（id=${sharedItemId}）]` : `[分享卡片（id=${sharedItemId}）]`);
       } else {
+        // 2026-12-22：新卡片类型（如 77）字段名未知，取不到 id 时把 content 的键名形状写进日志（不含值）
+        const extInfo = extra ? ` ext=${extra.shape} conflict=${extra.conflict}` : "";
+        warn(`分享卡片无法提取 itemId：type=${messageType} ${describe()}${extInfo}`);
         placeholders.push(title ? `[分享:${title}]` : "[分享卡片]");
       }
       break;
@@ -1007,38 +1038,175 @@ function collectMediaUrls(content: Record<string, unknown>): string[] {
   return dedupe(urls);
 }
 
-/**
- * `content` 的形状摘要：**只有键名与类型，绝不含值本体**。
- *
- * 例（这就是下次真机抓包时要看到的定形依据）：
- *   `keys=url_list:array(2) of string, width:number`
- *   `keys=url:object{uri,url_list}`
- *
- * 为什么不打值：图片 URL 里带 `x-signature` 与 `from=<uid>`，属敏感信息（CI 有真实账号守卫）。
- * 深度只走两层：再深对「定形」没帮助，反倒更容易把签名参数带出来。
- */
+/** #15：旧解析把缺字段、空对象和合法 JSON 标量全折成 {}。只限层解开 content 本身，不解析标题等自由文本。 */
+function parseMediaEnvelope(raw: string | undefined): { content: Record<string, unknown>; shape: string } {
+  if (raw === undefined || raw === "") {
+    return { content: {}, shape: raw === undefined ? "missing" : "empty-string" };
+  }
+  let text = raw;
+  for (let layer = 1; layer <= 3; layer += 1) {
+    if (text.length > 256 * 1024) {
+      return { content: {}, shape: `oversize@${layer}` };
+    }
+    let value: unknown;
+    try {
+      value = JSON.parse(text);
+    } catch {
+      return { content: {}, shape: layer === 1 ? "invalid-json" : `string@${layer - 1}` };
+    }
+    if (typeof value === "string") {
+      text = value;
+      continue;
+    }
+    const content = asRecord(value);
+    if (content) {
+      return { content, shape: `${Object.keys(content).length === 0 ? "empty-object" : "object"}@${layer}` };
+    }
+    const kind = Array.isArray(value) ? `array(${value.length})` : value === null ? "null" : typeof value;
+    return { content: {}, shape: `${kind}@${layer}` };
+  }
+  return { content: {}, shape: "string-depth-limit" };
+}
+
+function isImageAddress(value: string): boolean {
+  if (!value.startsWith("https://") || !URL.canParse(value)) {
+    return false;
+  }
+  const url = new URL(value);
+  if (url.username || url.password) return false;
+  const host = url.hostname.toLowerCase();
+  return ["douyinpic.com", "douyincdn.com", "douyinvod.com", "douyin.com", "byteimg.com", "bytedance.com", "pstatp.com", "snssdk.com", "amemv.com"]
+    .some((domain) => host === domain || host.endsWith(`.${domain}`));
+}
+
+const WORK_ID_KEYS = new Set([
+  "itemId", "item_id", "awemeId", "aweme_id", "awemeIdStr", "aweme_id_str", "noteId", "note_id", "videoId", "video_id",
+  "share_item_id", "shareItemId",
+]);
+const SKIP_SHARE_KEYS = new Set(["user", "author", "sender", "avatar", "avatar_url", "sec_uid", "uid"]);
+
+/** #15：只读卡片本身和 note_card 的直接字段；推荐作品、历史消息等子树既不参与取号也不参与冲突判定。 */
+function collectNoteIds(content: Record<string, unknown>, ids: Set<string>): boolean {
+  for (const card of [content, asRecord(content.note_card)]) {
+    if (!card) {
+      continue;
+    }
+    for (const key of WORK_ID_KEYS) {
+      const value = card[key];
+      if (typeof value === "number" && !Number.isSafeInteger(value)) {
+        return false;
+      }
+      if (typeof value === "string" && /^\d{19}$/.test(value.trim())) {
+        ids.add(value.trim());
+      }
+    }
+    for (const value of [card.jump_url, card.url, card.share_url, card.shareUrl]) {
+      if (typeof value !== "string") {
+        continue;
+      }
+      const id = /^https?:\/\/(?:www\.)?douyin\.com\/(?:video|note)\/(\d{19})\/?(?:[?#]|$)/i.exec(value.trim())?.[1];
+      if (id) {
+        ids.add(id);
+      }
+    }
+  }
+  return ids.size <= 1;
+}
+
+function noteShareId(content: Record<string, unknown>): string | undefined {
+  const ids = new Set<string>();
+  return collectNoteIds(content, ids) ? ids.values().next().value : undefined;
+}
+
+const EXT_CARD_KEYS = new Set(["note_card", "share_card", "share_info", "aweme_info", "item_info", "card_info", "share_content"]);
+const EXT_LINK_KEYS = new Set(["url", "jump_url", "share_url", "shareUrl", "aweme_url", "item_url"]);
+
+/** 空正文图文分享：只信同帧明确作品字段，拒绝消息号、作者号及相互矛盾的卡片。 */
+export function shareFromExt(ext: Record<string, string> | undefined): {
+  itemId?: string;
+  shape: string;
+  conflict: boolean;
+} {
+  if (!ext) return { shape: "missing", conflict: false };
+
+  const ids = new Set<string>();
+  const fields: string[] = [];
+  const keys: string[] = [];
+  let count = 0;
+  let remaining = 256 * 1024;
+  for (const rawKey in ext) {
+    if (!Object.hasOwn(ext, rawKey)) continue;
+    // 扫描无法完成时不返回先遇到的候选，避免漏掉后面的冲突。
+    if (++count > 128 || rawKey.length > 256) return { shape: "limit", conflict: true };
+    const key = rawKey.replace(/^[as]:/, "");
+    const raw = ext[rawKey];
+    // 只记录字段名和值长度，便于确认真实协议；绝不记录字段值。
+    if (keys.length < 32) {
+      const name = /^[a-zA-Z0-9_:.<>-]{1,48}$/.test(rawKey) ? rawKey : "?";
+      keys.push(`${name}=${typeof raw === "string" ? raw.length : -1}`);
+    }
+    const isCard = EXT_CARD_KEYS.has(key);
+    const isLink = EXT_LINK_KEYS.has(key);
+    if (!isCard && !isLink && !WORK_ID_KEYS.has(key)) continue;
+
+    if (typeof raw !== "string" || (remaining -= raw.length) < 0) return { shape: "limit", conflict: true };
+    const card = isCard ? parseMediaEnvelope(raw) : undefined;
+    if (fields.length < 8) fields.push(`${key}:${card?.shape ?? "string"}`);
+    if (!collectNoteIds(card?.content ?? { [isLink ? "url" : key]: raw }, ids)) {
+      return { shape: `count=${count} [${fields.join(",")}]`, conflict: true };
+    }
+  }
+  const shape = `count=${count} keys=[${keys.join(",")}] [${fields.join(",")}]`;
+  const itemId = ids.values().next().value;
+  return itemId ? { itemId, shape, conflict: false } : { shape, conflict: false };
+}
+
+// JSON 的键也可能是用户标识或完整 URL。只展示已知结构名，不输出任意动态键。
+const SHAPE_KEYS = new Set([
+  ...WORK_ID_KEYS, "url", "uri", "url_list", "preview", "image_url", "resource_url", "width", "height", "duration",
+  "oid", "skey", "data_size", "md5", "cover_width", "cover_height", "from_gallery", "aweType", "jump_url", "note_card",
+  "title", "desc", "text", "aweme_title", "aweme_desc",
+]);
+
+function shapeKeys(record: Record<string, unknown>): string[] {
+  const keys: string[] = [];
+  for (const key in record) {
+    if (Object.hasOwn(record, key)) {
+      keys.push(key);
+      if (keys.length === 16) {
+        break;
+      }
+    }
+  }
+  return keys.sort();
+}
+
+function shapeKey(key: string): string {
+  return SHAPE_KEYS.has(key) ? key : "?";
+}
+
 function describeContentShape(content: Record<string, unknown>): string {
-  const keys = Object.keys(content).sort();
+  const keys = shapeKeys(content);
   if (keys.length === 0) {
     return "keys=(empty)";
   }
 
-  const parts = keys.map((key) => `${key}:${describeValueType(content[key])}`);
-  return `keys=${parts.join(", ")}`;
+  const parts = keys.map((key) => `${shapeKey(key)}:${describeValueType(content[key])}`);
+  return `keys=${parts.join(", ")}`.slice(0, 512);
 }
 
 /** 单个值的类型描述（数组带上长度与元素类型；对象只列键名）。 */
-function describeValueType(value: unknown): string {
+function describeValueType(value: unknown, depth = 0): string {
   if (Array.isArray(value)) {
     const items: unknown[] = value;
-    return items.length === 0
-      ? "array(0)"
-      : `array(${items.length}) of ${describeValueType(items[0])}`;
+    return items.length === 0 || depth >= 2
+      ? `array(${items.length})`
+      : `array(${items.length}) of ${describeValueType(items[0], depth + 1)}`;
   }
 
   const inner = asRecord(value);
   if (inner) {
-    const keys = Object.keys(inner).sort();
+    const keys = shapeKeys(inner).map(shapeKey);
     return keys.length > 0 ? `object{${keys.join(",")}}` : "object";
   }
 

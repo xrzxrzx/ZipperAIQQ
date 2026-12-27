@@ -14,6 +14,7 @@
 import type { ElementHandle, Page } from "playwright";
 
 import type { CommentBlockSnapshot } from "./comment.js";
+import { CommentFailure, CommentRequest, commentRoute, isCommentNavigation } from "./comment-recovery.js";
 
 /** 站点常量：URL 与等待时间。 */
 export const SITE = {
@@ -294,6 +295,63 @@ export async function readTail(page: Page, limit = 6): Promise<ChatBubble[]> {
   });
 
   return bubbles.slice(-limit);
+}
+
+/**
+ * 空正文图文分享的只读兜底。/chat 虚拟列表可能根本没挂载这条消息；
+ * 下列属性是保守的候选标记，并非已确认的线上结构。缺少任一关联就不补，
+ * 不靠当前会话名、气泡顺序或正文猜测。调用方负责整个补全任务的截止时间。
+ */
+export async function resolveShareCard(page: Page, conversationId: string, messageId: string): Promise<string | undefined> {
+  if (!conversationId.trim() || !/^[1-9]\d*$/.test(messageId)) return undefined;
+  const messageSelector = "[data-message-id],[data-msg-id],[data-server-message-id]";
+  for (let attempt = 0; attempt < 3; attempt++) {
+    try {
+      // 在同一个同步 DOM 快照内核实会话、气泡、直链，避免两次读取间发生会话切换。
+      const result: unknown = await page.locator(messageSelector).evaluateAll((nodes, target) => {
+        const chat = new URL(target.chatUrl);
+        const here = nodes[0]?.ownerDocument.location;
+        if (!here) return null;
+        if (here.origin !== chat.origin || here.pathname.replace(/\/$/, "") !== chat.pathname) return false;
+        const excluded = [
+          "blockquote", "q", "aside", "[data-quote]", "[data-reference]", "[data-recommend]", "[data-reply-id]",
+          ...["quote", "reference", "recommend", "reply", "preview-list"].flatMap((word) => [
+            `[class*="${word}" i]`, `[data-e2e*="${word}" i]`, `[data-type*="${word}" i]`,
+          ]),
+        ].join(",");
+        const idKeys = ["data-message-id", "data-msg-id", "data-server-message-id"];
+        let message: Element | undefined;
+        for (const node of nodes) {
+          const ids = idKeys.map((key) => node.getAttribute(key)).filter((id) => id !== null);
+          if (!ids.includes(target.messageId)) continue;
+          if (message || ids.some((id) => id !== target.messageId) || node.closest(excluded) ||
+            node.parentElement?.closest(target.messageSelector)) return false;
+          const conversation = node.closest("[data-conversation-id]");
+          if (conversation?.getAttribute("data-conversation-id") !== target.conversationId ||
+            conversation.parentElement?.closest("[data-conversation-id]") || !node.getClientRects().length) return false;
+          message = node;
+        }
+        if (!message) return null;
+        const ids = new Set<string>();
+        for (const anchor of message.querySelectorAll("a[href]")) {
+          if (anchor.closest(target.messageSelector) !== message || anchor.closest(excluded) ||
+            anchor.closest("[data-conversation-id]") !== message.closest("[data-conversation-id]") ||
+            !anchor.getClientRects().length) continue;
+          const href = anchor.getAttribute("href") ?? "";
+          const match = /^(?:https:\/\/(?:www\.)?douyin\.com)?\/(?:note|video)\/([1-9]\d{18})\/?(?:[?#]|$)/i.exec(href);
+          if (match?.[1]) ids.add(match[1]);
+          if (ids.size > 1) return false;
+        }
+        return ids.values().next().value ?? null;
+      }, { conversationId, messageId, messageSelector, chatUrl: SITE.chatUrl });
+      if (result !== null) return typeof result === "string" && /^[1-9]\d{18}$/.test(result) ? result : undefined;
+      if (attempt < 2) await page.waitForTimeout(200);
+    } catch {
+      // 切页或关闭时放弃本次补全，保留原始占位及入站诊断。
+      return undefined;
+    }
+  }
+  return undefined;
 }
 
 /** 在登录页找「扫码登录」弹窗里的二维码（最大方形 canvas / img）。 */
@@ -740,81 +798,56 @@ export async function openMostRecentConversation(page: Page): Promise<string | n
 const NO_COMMENT_TEXTS = ["暂无评论", "还没有评论", "快来评论", "评论 0"];
 
 /** 打开作品页并等评论区渲染出可见的评论块。 */
-export async function openCommentPanel(page: Page, itemId: string, deadlineAt?: number): Promise<void> {
-  // 截止时间（Copilot 评审 2026-12-19）：服务端只等 timeoutMs + 宽限；超时前没提交就必须放弃，
-  // 否则服务端已记失败、sidecar 事后却真发出回复 → 再来一次就重复。给了 deadlineAt 时所有等待都按剩余时间裁剪。
-  const left = (): number => (deadlineAt === undefined ? Number.MAX_SAFE_INTEGER : deadlineAt - Date.now());
-  const budget = (cap: number): number => Math.max(0, Math.min(cap, left()));
-  const deadlineError = (): Error =>
-    new Error("回评论操作超过服务端等待时限（deadline），已中止（避免服务端已判超时后又提交造成重复回复）");
-
-  const wanted = `${SITE.videoUrlPrefix}${itemId}`;
-  const alreadyThere =
-    page.url().includes(`/video/${itemId}`) || page.url().includes(`/note/${itemId}`) || page.url().includes(`modal_id=${itemId}`);
-
-  if (!alreadyThere) {
-    // 2026-12-19 真机：视频页 domcontentloaded 慢到 ~57 秒，60 秒的 goto 上限太紧 —— 放到 120 秒。
-    if (left() < 5_000) {
-      throw deadlineError();
+export async function openCommentPanel(page: Page, itemId: string, request: CommentRequest): Promise<number> {
+  const navigate = async (reload: boolean): Promise<void> => {
+    const options = { waitUntil: "domcontentloaded" as const, timeout: request.remaining(120_000) };
+    try {
+      if (reload) await page.reload(options);
+      else await page.goto(`${SITE.videoUrlPrefix}${itemId}`, options);
+    } catch (error) {
+      // video → note 的二次导航可能中断 goto；下方轮询必须重新确认作品号。
+      if (!isCommentNavigation(error)) throw error;
     }
-    await page.goto(wanted, { waitUntil: "domcontentloaded", timeout: Math.max(5_000, budget(120_000)) });
-    await page.waitForTimeout(2_000);
-  }
+  };
+  if (!commentRoute(page.url(), itemId)) await navigate(false);
 
   // 评论懒加载慢：等 60 秒（原 25 秒，视频页加载完往往已花掉几十秒）；服务端默认给 180+15 秒。
   // 2026-12-19 真机：图文/视频页偶发一个评论块都不渲染（同一条图文 4 次探针里 2 次 0 块；reload 后 8 秒就出 40 块）。
-  // 所以等满一轮还空 → 重新加载再等一轮。返回 "blocks"（有评论块）/ "empty"（真没有评论）/ "timeout"（还是没渲染）。
-  const waitForBlocks = async (ms: number): Promise<"blocks" | "empty" | "timeout"> => {
+  // 所以等满一轮还空 → 重新加载再等一轮。返回评论块数；0 为明确空态，null 为未渲染。
+  const waitForBlocks = async (ms: number): Promise<number | null> => {
     const deadline = Date.now() + ms;
     let scrolled = 0;
     while (Date.now() < deadline) {
-      if ((await readCommentBlocks(page)).length > 0) {
-        return "blocks";
+      try {
+        if (commentRoute(page.url(), itemId)) {
+          const count = (await readCommentBlocks(page)).length;
+          if (count && commentRoute(page.url(), itemId)) return count;
+          const body = await page.evaluate(() => document.body?.innerText ?? "");
+          if (commentRoute(page.url(), itemId) && !/加载中|正在加载/.test(body) &&
+            body.split(/\r?\n/).some((line) => NO_COMMENT_TEXTS.includes(line.trim()))) return 0;
+          await clickCommentsTab(page);
+          if (scrolled < 6) {
+            await scrollCommentPanel(page, 1);
+            scrolled += 1;
+          }
+        }
+      } catch (error) {
+        if (!isCommentNavigation(error)) throw error;
       }
-
-      // 空评论区不是故障：把「真的没有」与「没渲染出来」分开（模型据此别乱猜）
-      const body = (await page.locator("body").innerText().catch(() => "")).replace(/\s+/g, " ");
-      if (NO_COMMENT_TEXTS.some((text) => body.includes(text))) {
-        return "empty";
-      }
-
-      await clickCommentsTab(page);
-
-      // 评论懒加载：往下滚两下再看（scrolled 只用于避免无限滚）
-      if (scrolled < 6) {
-        await scrollCommentPanel(page, 1);
-        scrolled += 1;
-      }
-
-      await page.waitForTimeout(800);
+      await page.waitForTimeout(request.remaining(800));
     }
 
-    return "timeout";
+    return null;
   };
 
-  if ((await waitForBlocks(budget(60_000))) !== "timeout") {
-    return;
+  const first = await waitForBlocks(request.remaining(60_000));
+  if (first !== null) return first;
+  if (commentRoute(page.url(), itemId) && request.takeReload()) {
+    await navigate(true);
+    const second = await waitForBlocks(request.remaining(45_000));
+    if (second !== null) return second;
   }
-
-  // 第一轮超时：重新加载页面（等价于重开作品页）再等一轮 —— 但剩余时间不够（reload + 第二轮等不起）就直接放弃
-  if (left() < 30_000) {
-    throw deadlineError();
-  }
-  await page.reload({ waitUntil: "domcontentloaded", timeout: Math.max(5_000, budget(120_000)) }).catch(() => undefined);
-  await page.waitForTimeout(2_000);
-  if (left() <= 3_000) {
-    throw deadlineError();
-  }
-  if ((await waitForBlocks(budget(45_000))) !== "timeout") {
-    return;
-  }
-  if (left() <= 0) {
-    throw deadlineError();
-  }
-
-  throw new Error(
-    "评论区没能打开：视频页里读不到任何评论块（可能未登录 / 触发了安全验证 / 这条视频限评）",
-  );
+  throw new CommentFailure("page", "作品位置不符或评论区尚未加载，未确认空评论。");
 }
 
 /** 点「全部评论」/「评论 N」这类入口（有就点，没有就算了）。 */
@@ -846,7 +879,7 @@ async function clickCommentsTab(page: Page): Promise<void> {
  *   ① `[data-e2e="comment-item"]`（抖音常用约定，命中就用它）
  *   ② 几何启发式：右侧面板 / 宽度 200–660 / 高度 40–520 / 块内含「回复」
  */
-export async function readCommentBlocks(page: Page): Promise<CommentBlockSnapshot[]> {
+export async function readCommentBlocks(page: Page): Promise<(CommentBlockSnapshot & { parentId: string | null })[]> {
   return page.evaluate(() => {
     const isVisible = (el: Element): boolean => {
       const rect = el.getBoundingClientRect();
@@ -857,23 +890,6 @@ export async function readCommentBlocks(page: Page): Promise<CommentBlockSnapsho
         style.visibility !== "hidden" &&
         style.display !== "none"
       );
-    };
-
-    const collectIds = (node: Element, ids: Set<string>): void => {
-      for (const attr of Array.from(node.attributes)) {
-        if (!attr.name.startsWith("data-") && attr.name !== "id") {
-          continue;
-        }
-
-        for (const hit of (attr.value ?? "").match(/\d{8,}/g) ?? []) {
-          ids.add(hit);
-        }
-      }
-
-      const href = node.getAttribute("href");
-      for (const hit of (href ?? "").match(/\d{8,}/g) ?? []) {
-        ids.add(hit);
-      }
     };
 
     const blocks: HTMLElement[] = [];
@@ -913,8 +929,10 @@ export async function readCommentBlocks(page: Page): Promise<CommentBlockSnapsho
     const snapshots = [...byY.values()]
       .sort((a, b) => a.rect.y - b.rect.y)
       .map(({ el, rect }) => {
-        const ids = new Set<string>();
-        collectIds(el, ids);
+        // 只接受当前评论块自身的明确标识。作者、父评论、任意链接或子评论均不参与。
+        const ids = [el.getAttribute("data-comment-id"), el.getAttribute("data-cid")].filter((id) => id !== null);
+        const ownId = ids[0];
+        const parentId = el.getAttribute("data-parent-id") ?? el.getAttribute("data-reply-to-comment-id");
 
         let authorId: string | null = null;
         const authorLink = el.querySelector('a[href*="/user/"]');
@@ -923,12 +941,6 @@ export async function readCommentBlocks(page: Page): Promise<CommentBlockSnapsho
           if (hit && hit[1]) {
             authorId = hit[1];
           }
-          collectIds(authorLink, ids);
-        }
-
-        // 子元素只扫前 40 个：整棵子树扫下来在长评论区里会明显卡页面
-        for (const child of Array.from(el.querySelectorAll("*")).slice(0, 40)) {
-          collectIds(child, ids);
         }
 
         let replyBox: { x: number; y: number; width: number; height: number } | null = null;
@@ -956,7 +968,9 @@ export async function readCommentBlocks(page: Page): Promise<CommentBlockSnapsho
         const text = el.innerText || "";
 
         return {
-          ids: Array.from(ids),
+          ids: ownId && /^\d{8,}$/.test(ownId) && ids.every((id) => id === ownId) &&
+            ownId !== parentId && ownId !== authorId ? [ownId] : [],
+          parentId,
           authorId,
           text,
           x: Math.round(rect.x),
@@ -984,71 +998,43 @@ export async function scrollCommentPanel(page: Page, steps: number): Promise<voi
   }
 }
 
-/**
- * 点某条评论块上的「回复」，让输入框进入回复态（会自带 `@某人` 前缀）。
- *
- * @throws 块上没有「回复」按钮（楼中楼 / 折叠 / DOM 改版）
- */
-export async function clickCommentReply(page: Page, block: CommentBlockSnapshot): Promise<void> {
-  const box = block.replyBox;
-  if (!box) {
-    throw new Error("这一条评论上找不到「回复」按钮（可能被折叠 / 是楼中楼 / DOM 改版）");
-  }
-
-  await page.mouse.click(box.x + box.width / 2, box.y + box.height / 2);
-  await page.waitForTimeout(1_200);
+/** 仅认编辑器自身或最近回复容器上的明确目标，不凭位置或空前缀推断。 */
+export async function isBoundCommentInput(input: ElementHandle<Element>, commentId: string, requireFocus: boolean): Promise<boolean> {
+  return input.evaluate((el: Element, target) => {
+    if (!el.isConnected || (target.requireFocus && el.ownerDocument?.activeElement !== el)) return false;
+    const keys = ["data-reply-to-comment-id", "data-reply-id", "data-parent-comment-id"];
+    const values: string[] = [];
+    for (const node of [el, el.parentElement, el.closest('form,[data-e2e="comment-input"]')]) {
+      if (!node) continue;
+      for (const key of keys) {
+        const value = node.getAttribute(key);
+        if (value !== null) values.push(value);
+      }
+    }
+    return values.length > 0 && values.every((value) => value === target.commentId);
+  }, { commentId, requireFocus });
 }
 
-/**
- * 找评论输入框：右侧面板里**最靠下**的那个可编辑元素。
- *
- * 为什么要按坐标筛：视频页左侧还有搜索框 / 顶部输入框，按 `last()` 取可能取到别处；
- * 评论区的输入框一定在面板底部（x 靠右、y 最大）。
- */
-export async function findCommentInput(page: Page): Promise<ElementHandle> {
-  const locator = page.locator('textarea, [contenteditable="true"]');
-  const count = await locator.count();
-
-  let best: { handle: ElementHandle; y: number } | null = null;
-
-  for (let i = 0; i < count; i += 1) {
-    const handle = await locator.nth(i).elementHandle().catch(() => null);
-    if (!handle) {
-      continue;
-    }
-
-    const box = await handle.boundingBox().catch(() => null);
-    if (!box || box.width < 80 || box.height < 10) {
-      continue;
-    }
-
-    if (!best || box.y > best.y) {
-      best = { handle, y: box.y };
-    }
-  }
-
-  if (!best) {
-    throw new Error("找不到评论输入框（「回复」没点中，或页面没进入评论态）");
-  }
-
-  return best.handle;
-}
-
-/** 等评论输入框出现（点「回复」后编辑器可能异步渲染）：轮询 findCommentInput 直到超时。 */
-export async function waitForCommentInput(page: Page, timeoutMs = 6_000): Promise<ElementHandle> {
+/** 编辑器可能异步渲染，只允许一个可见且明确绑定目标的候选。 */
+export async function waitForCommentInput(page: Page, commentId: string, timeoutMs = 6_000): Promise<ElementHandle<Element>> {
   const stopAt = Date.now() + timeoutMs;
-  let lastError: unknown = new Error("找不到评论输入框（「回复」没点中，或页面没进入评论态）");
-  for (;;) {
+  while (Date.now() < stopAt) {
+    const handles = await page.$$('textarea:visible, [contenteditable="true"]:visible');
+    let selected: ElementHandle<Element> | undefined;
     try {
-      return await findCommentInput(page);
-    } catch (error) {
-      lastError = error;
-    }
-    if (Date.now() >= stopAt) {
-      throw lastError instanceof Error ? lastError : new Error(String(lastError));
+      const matches: ElementHandle<Element>[] = [];
+      for (const handle of handles) {
+        if (await isBoundCommentInput(handle, commentId, false)) matches.push(handle);
+      }
+      if (matches.length > 1) throw new CommentFailure("page", "目标回复编辑器不唯一，未提交。");
+      selected = matches[0];
+      if (selected) return selected;
+    } finally {
+      await Promise.all(handles.filter((handle) => handle !== selected).map((handle) => handle.dispose()));
     }
     await page.waitForTimeout(250);
   }
+  throw new CommentFailure("page", "未确认编辑器已绑定指定评论，未提交。");
 }
 
 /**
@@ -1057,21 +1043,19 @@ export async function waitForCommentInput(page: Page, timeoutMs = 6_000): Promis
  * @returns 是否找到并点击了按钮
  */
 export async function clickReplyByCommentId(page: Page, commentId: string): Promise<boolean> {
-  return page.evaluate((cid) => {
-    const items = Array.from(document.querySelectorAll<HTMLElement>('[data-e2e="comment-item"]'));
-    const hasCid = (el: Element): boolean => Array.from(el.attributes).some((a) => (a.value ?? "").includes(cid));
-    const item =
-      items.find((el) => hasCid(el)) ??
-      items.find((el) => Array.from(el.querySelectorAll("*")).slice(0, 80).some(hasCid));
-    if (!item) {
-      return false;
-    }
-    const btn = Array.from(item.querySelectorAll<HTMLElement>("span, div, button, p, a")).find(
-      (el) => el.children.length === 0 && (el.textContent ?? "").trim() === "回复",
+  return page.locator('[data-e2e="comment-item"]').evaluateAll((items, cid) => {
+    const matches = items.filter((el) => {
+      const ids = [el.getAttribute("data-comment-id"), el.getAttribute("data-cid")].filter((id) => id !== null);
+      return ids.length > 0 && ids.every((id) => id === cid);
+    });
+    const item = matches[0];
+    if (matches.length !== 1 || !item) return false;
+    const buttons = Array.from(item.querySelectorAll<HTMLElement>("span, div, button, p, a")).filter(
+      (el) => el.closest('[data-e2e="comment-item"]') === item && el.getClientRects().length > 0 &&
+        el.children.length === 0 && (el.textContent ?? "").trim() === "回复",
     );
-    if (!btn) {
-      return false;
-    }
+    const btn = buttons[0];
+    if (buttons.length !== 1 || !btn) return false;
     btn.click();
     return true;
   }, commentId);
@@ -1095,36 +1079,11 @@ export async function clearCommentInput(page: Page): Promise<void> {
   await page.waitForTimeout(200);
 }
 
-/**
- * 提交评论：先回车；回车没生效再点「发送」/「发布」。
- *
- * @returns 是否观察到输入框被清空（= 提交成功的最硬判据）
- */
+/** 仅回车一次。输入框清空是提交迹象，不等同于已在评论区回读到。 */
 export async function submitComment(page: Page, input: ElementHandle): Promise<boolean> {
-  const isEmpty = async (): Promise<boolean> =>
-    (await readCommentInput(input).catch(() => "")).trim().length === 0;
-
   await page.keyboard.press("Enter");
   await page.waitForTimeout(1_500);
-  if (await isEmpty()) {
-    return true;
-  }
-
-  // 「评论」这个文案也是 tab 名字，点它会把面板切走 —— 只用「发送」/「发布」
-  for (const label of ["发送", "发布"]) {
-    const button = page.getByText(new RegExp(`^${label}$`)).last();
-    if ((await button.count()) === 0) {
-      continue;
-    }
-
-    await button.click({ timeout: 3_000 }).catch(() => undefined);
-    await page.waitForTimeout(1_500);
-    if (await isEmpty()) {
-      return true;
-    }
-  }
-
-  return false;
+  return (await readCommentInput(input)).trim().length === 0;
 }
 
 /**

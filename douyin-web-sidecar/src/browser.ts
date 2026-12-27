@@ -86,7 +86,7 @@ export interface DouyinBrowserOptions {
    * 自愈成功之后的通知（调用方据此把"私信会话"重新点开：
    * 停在列表页时抖音不往 WS 推消息，重建 context 会让订阅一起丢）。
    */
-  onRebuilt?: () => void;
+  onRebuilt?: (page: Page) => void | Promise<void>;
   /**
    * 自愈彻底失败（连续 `MAX_REBUILD_FAILURES` 次重建都没成）时的通知。
    *
@@ -101,10 +101,13 @@ export class DouyinBrowser {
   private readonly options: BrowserOptions;
   private readonly log: BrowserLogger;
   private readonly onState: (state: BrowserStateSnapshot) => void;
-  private readonly onRebuilt: (() => void) | undefined;
+  private readonly onRebuilt: ((page: Page) => void | Promise<void>) | undefined;
   private readonly onFatal: ((message: string) => void) | undefined;
 
   private context: BrowserContext | null = null;
+  /** 关闭未确认的实例仍可能占用 profile，隔离保存直到 close 成功或收到关闭事件。 */
+  private retiring: BrowserContext | null = null;
+  private closing: Promise<void> | null = null;
   private chatPage: Page | null = null;
   private startedAt = 0;
   private state: BrowserStateSnapshot = { page: "unknown", memoryMb: 0, lastAction: "启动中" };
@@ -113,6 +116,9 @@ export class DouyinBrowser {
   private pageHooks: ((page: Page) => void)[] = [];
 
   private recycleTimer: ReturnType<typeof setInterval> | null = null;
+  private starting: Promise<void> | null = null;
+  private recycling: Promise<void> | null = null;
+  private readyGeneration = 0;
 
   /** 崩溃自愈：连续失败计数（成功一次立刻归零）。 */
   private rebuildFailures = 0;
@@ -162,6 +168,30 @@ export class DouyinBrowser {
     return this.context !== null;
   }
 
+  /** 初始代次为 0；只在新 context 的目标页就绪后递增。 */
+  get generation(): number {
+    return this.readyGeneration;
+  }
+
+  /** 等待正在执行的回收；不发起新回收，也不取消其他等待者的任务。 */
+  async waitForRecycle(): Promise<void> {
+    this.assertRunning();
+    while (this.recycling) {
+      await this.recycling;
+      this.assertRunning();
+    }
+  }
+
+  private assertRunning(): void {
+    if (this.stopping) {
+      throw new Error("浏览器已停止，取消启动或重建");
+    }
+  }
+
+  private isPageUsable(page: Page): boolean {
+    return this.page === page && this.current.page !== "crashed" && !page.isClosed();
+  }
+
   /**
    * 请求一次自愈重建（幂等：已有排期 / 正在重建 / 已停服时什么都不做）。
    *
@@ -189,14 +219,33 @@ export class DouyinBrowser {
 
   /** 启动（幂等：已启动则直接返回）。 */
   async start(): Promise<void> {
-    if (this.context) {
-      return;
+    while (this.recycling) {
+      await this.waitForRecycle();
     }
+    await this.ensureStarted();
+  }
 
-    this.stopping = false;
+  private ensureStarted(): Promise<void> {
+    this.assertRunning();
+    if (this.retiring || this.closing) {
+      throw new Error("旧浏览器尚未确认关闭，暂停启动新实例");
+    }
+    if (this.starting) {
+      return this.starting;
+    }
+    if (this.context) {
+      return Promise.resolve();
+    }
+    this.starting = this.launch().finally(() => {
+      this.starting = null;
+    });
+    return this.starting;
+  }
+
+  private async launch(): Promise<void> {
     this.log.info(`启动 Chromium（profile=${this.options.profileDir} headless=${this.options.headless}）`);
 
-    this.context = await chromium.launchPersistentContext(this.options.profileDir, {
+    const context = await chromium.launchPersistentContext(this.options.profileDir, {
       headless: this.options.headless,
       viewport: this.options.viewport,
       locale: "zh-CN",
@@ -214,9 +263,18 @@ export class DouyinBrowser {
       timeout: 60_000,
     });
 
-    this.context.on("close", () => {
+    if (this.stopping) {
+      await context.close();
+      this.assertRunning();
+    }
+    this.context = context;
+    context.on("close", () => {
+      if (this.retiring === context) {
+        this.retiring = null;
+        return;
+      }
       // 主动 stop() 时也会走到这里：只在 unexpected 时标 crashed
-      if (this.context) {
+      if (this.context === context) {
         this.log.warn("浏览器 context 意外关闭");
         this.context = null;
         this.chatPage = null;
@@ -228,12 +286,18 @@ export class DouyinBrowser {
     // （2026-11-22 真机：重建后页面回到扫码弹窗，入站 WS 从此不建立，消息全收不到）。
     await this.restoreStorageState();
 
-    const page = this.context.pages()[0] ?? (await this.context.newPage());
+    const page = context.pages()[0] ?? (await context.newPage());
+    this.assertRunning();
+    if (this.context !== context || page.isClosed()) {
+      throw new Error("浏览器初始化期间页面已关闭");
+    }
     this.attachPage(page);
     this.chatPage = page;
     this.startedAt = Date.now();
 
-    this.update({ page: "ok", lastAction: "已启动" });
+    if (!this.recycling) {
+      this.update({ page: "ok", lastAction: "已启动" });
+    }
     this.startRecycleTimer();
   }
 
@@ -245,14 +309,29 @@ export class DouyinBrowser {
    * 而登录二维码只存在于首页的登录弹窗里（审查 T-2）。
    */
   async ensureChatPage(url: string): Promise<Page> {
-    await this.start();
+    while (this.recycling) {
+      await this.waitForRecycle();
+    }
+    return this.openPage(url, false);
+  }
+
+  // 重建内部不能走公共入口，否则会等待自己。
+  private async openPage(url: string, rebuilding: boolean): Promise<Page> {
+    await this.ensureStarted();
+    if (!rebuilding && this.recycling) {
+      return this.ensureChatPage(url);
+    }
 
     // 记住目标页：崩溃自愈时要回到同一个页面（否则重建后停在 about:blank）
     this.rebuildUrl = url;
 
     const page = this.page;
-    if (!samePage(page.url(), url)) {
+    const needsNavigation = !samePage(page.url(), url);
+    if (needsNavigation) {
       await page.goto(url, { waitUntil: "domcontentloaded", timeout: 60_000 });
+    }
+    // 持久 profile 恢复的标签可能 URL 已匹配但 DOM 仍是空白；同址只免导航，不免重建验收。
+    if (rebuilding || needsNavigation) {
       // 等"能用的证据"而不是死等 5 秒：输入框 / 二维码画布 / 首屏内容任一出现即算就绪。
       // 固定 sleep 会把 A-1 的「2 秒出码」直接顶掉（审查 P1-7）。
       await page
@@ -261,9 +340,13 @@ export class DouyinBrowser {
             document.readyState === "complete" &&
             (Boolean(document.querySelector('textarea, [contenteditable="true"]')) ||
               Boolean(document.querySelector("canvas, img"))),
+          undefined,
           { timeout: 20_000 },
         )
-        .catch(() => {
+        .catch((error: unknown) => {
+          if (rebuilding) {
+            throw error;
+          }
           // 等不到就绪证据不能静默：慢加载会在后面以"找不到元素"的形式炸，排查绕一大圈
           this.log.warn(`页面 ${targetPathOf(url)} 20 秒内没有就绪证据，继续尝试`);
         });
@@ -272,27 +355,73 @@ export class DouyinBrowser {
     // 把页面提到前台：隐藏页面会收不到 WS 推送（实测入站哑掉时加这一条）
     await page.bringToFront().catch(() => undefined);
 
-    this.update({ page: "ok", lastAction: `打开 ${targetPathOf(url)}` });
+    this.assertRunning();
+    if (this.page !== page || this.state.page === "crashed") {
+      throw new Error("打开目标页期间浏览器页面失效");
+    }
+    if (!this.recycling) {
+      this.update({ page: "ok", lastAction: `打开 ${targetPathOf(url)}` });
+    }
     return page;
   }
 
   /** 重建 context（profile 保留，登录态不丢）。 */
-  async recycle(reason: string, url: string): Promise<void> {
-    if (this.state.page === "recycling") {
-      return; // 并发触发只做一次
-    }
+  recycle(reason: string, url: string): Promise<void> {
+    return this.beginRecycle(reason, url, false);
+  }
 
+  private beginRecycle(reason: string, url: string, fromWatchdog: boolean): Promise<void> {
+    if (this.stopping) {
+      return Promise.reject(new Error("浏览器已停止，取消重建"));
+    }
+    if (this.recycling) {
+      return this.recycling;
+    }
+    this.clearRebuildTimer();
+    // 先登记再触发状态回调，防止回调同步重入时开第二轮。
+    const task = Promise.resolve().then(() => this.recycleOnce(reason, url)).finally(() => {
+      if (this.recycling === task) {
+        this.recycling = null;
+      }
+    });
+    this.recycling = task;
+    // 定时器自愈自行计数并排期；手动回收失败也要把恢复交还看护。
+    if (!fromWatchdog) {
+      void task.catch(() => this.scheduleRebuild("主动回收失败"));
+    }
+    return task;
+  }
+
+  private async recycleOnce(reason: string, url: string): Promise<void> {
+    this.assertRunning();
     this.log.warn(`回收浏览器：${reason}`);
     this.update({ page: "recycling", lastAction: "回收重建", note: reason });
-
-    await this.closeContext();
-
     try {
-      await this.ensureChatPage(url);
+      await this.starting;
+      await this.closeContext();
+      this.assertRunning();
+      const page = await this.openPage(url, true);
+      this.assertRunning();
+      if (!this.isPageUsable(page)) {
+        throw new Error("重建期间浏览器页面失效");
+      }
+      // 恢复私信订阅是重建的一部分：要等它完成（失败则整轮回调失败），调用方才能继续。
+      await this.onRebuilt?.(page);
+      this.assertRunning();
+      if (!this.isPageUsable(page)) {
+        throw new Error("恢复入站订阅期间浏览器页面失效");
+      }
+      this.readyGeneration += 1;
       this.log.info("浏览器已重建");
       this.update({ page: "ok", lastAction: "已重建", note: reason });
       this.rebuildFailures = 0;
     } catch (error) {
+      if (this.context) {
+        await this.closeContext().catch(() => this.log.warn("重建失败后清理浏览器失败"));
+      }
+      if (this.stopping) {
+        throw error;
+      }
       const message = error instanceof Error ? error.message : String(error);
       this.log.error(`浏览器重建失败：${message}`);
       this.update({ page: "crashed", lastAction: "重建失败", note: message });
@@ -445,7 +574,8 @@ export class DouyinBrowser {
     this.stopping = true;
     this.clearRebuildTimer();
     this.stopRecycleTimer();
-    await this.closeContext();
+    await this.closeContext().catch(() => this.log.warn("停机时关闭浏览器失败"));
+    await Promise.allSettled([this.recycling, this.starting]);
     this.update({ page: "closed", lastAction: "已停止" });
   }
 
@@ -461,6 +591,9 @@ export class DouyinBrowser {
     }
 
     page.on("crash", () => {
+      if (this.chatPage !== page) {
+        return;
+      }
       this.log.error("页面崩溃（crash）");
       this.handleUnexpectedLoss("页面崩溃", "page crash");
     });
@@ -486,7 +619,7 @@ export class DouyinBrowser {
 
   /** 排一次重建（指数退避；已有排期 / 正在重建 / 已停服时什么都不做）。 */
   private scheduleRebuild(reason: string): void {
-    if (this.stopping || this.rebuildTimer !== null || this.state.page === "recycling") {
+    if (this.stopping || this.rebuildTimer !== null || this.recycling) {
       return;
     }
 
@@ -520,15 +653,12 @@ export class DouyinBrowser {
     }
 
     try {
-      await this.recycle(`自愈：${reason}`, this.rebuildUrl);
+      await this.beginRecycle(`自愈：${reason}`, this.rebuildUrl, true);
       this.log.info(`崩溃自愈完成（${reason}），浏览器已重建并打开私信页`);
-
-      try {
-        this.onRebuilt?.();
-      } catch (error) {
-        this.log.warn(`自愈通知处理失败（忽略）：${error instanceof Error ? error.message : String(error)}`);
-      }
     } catch (error) {
+      if (this.stopping) {
+        return;
+      }
       const message = error instanceof Error ? error.message : String(error);
       this.rebuildFailures += 1;
       this.log.error(`浏览器自愈第 ${this.rebuildFailures} 次失败：${message}`);
@@ -546,20 +676,26 @@ export class DouyinBrowser {
     }
   }
 
-  private async closeContext(): Promise<void> {
-    const context = this.context;
+  private closeContext(): Promise<void> {
+    if (this.closing) {
+      return this.closing;
+    }
+    const context = this.retiring ?? this.context;
+    if (!context) {
+      return Promise.resolve();
+    }
+    this.retiring = context;
     this.context = null;
     this.chatPage = null;
-
-    if (!context) {
-      return;
-    }
-
-    try {
-      await context.close();
-    } catch (error) {
-      this.log.debug(`关闭 context 失败（忽略）：${error instanceof Error ? error.message : String(error)}`);
-    }
+    this.closing = Promise.resolve()
+      .then(() => context.close())
+      .then(() => {
+        if (this.retiring === context) {
+          this.retiring = null;
+        }
+      })
+      .finally(() => { this.closing = null; });
+    return this.closing;
   }
 
   private startRecycleTimer(): void {
@@ -585,14 +721,18 @@ export class DouyinBrowser {
   }
 
   private async checkRecycle(): Promise<void> {
-    if (!this.context || this.state.page === "recycling") {
+    if (!this.context || this.recycling || this.stopping) {
       return;
     }
 
+    const context = this.context;
     const hours = this.options.recycleHours;
     const maxHeap = this.options.maxJsHeapMb;
     const ageHours = (Date.now() - this.startedAt) / 3_600_000;
     const heap = maxHeap > 0 ? await this.heapMb() : 0;
+    if (this.context !== context || this.recycling || this.stopping) {
+      return;
+    }
 
     this.update({ memoryMb: heap });
 

@@ -232,7 +232,8 @@ public sealed class DouyinCommentServiceTests
         Assert.True(source.LastReply.Commit);
         Assert.Equal("7412345678901234567", source.LastReply.CommentId);
 
-        var record = Assert.Single(gate.Records);
+        Assert.Contains(gate.Records, record => !record.Ok && record.Note == "reserved-submit");
+        var record = Assert.Single(gate.Records, record => record.Ok);
         Assert.True(record.Ok);
         Assert.Equal("readback", record.Note);
     }
@@ -246,7 +247,8 @@ public sealed class DouyinCommentServiceTests
         await service.ReplyAsync(new CommentReplyRequest(
             ItemId, "在的", CommentId: "7412345678901234567", Author: " 拉链 "));
 
-        Assert.Equal("c:7412345678901234567", Assert.Single(gate.Records).Target);
+        Assert.NotEmpty(gate.Records);
+        Assert.All(gate.Records, record => Assert.Equal("c:7412345678901234567", record.Target));
     }
 
     [Fact]
@@ -292,7 +294,7 @@ public sealed class DouyinCommentServiceTests
     {
         var source = new FakeSource
         {
-            ReplyFailure = new InvalidOperationException("这一条评论上找不到「回复」按钮（可能被折叠）"),
+            ReplyFailure = new DouyinCommentReplyRejectedException("这一条评论上找不到「回复」按钮（可能被折叠）"),
         };
         var gate = new FakeGate();
 
@@ -304,9 +306,128 @@ public sealed class DouyinCommentServiceTests
         Assert.False(outcome.Denied);
         Assert.Contains("找不到「回复」按钮", outcome.Error!, StringComparison.Ordinal);
 
-        var record = Assert.Single(gate.Records);
-        Assert.False(record.Ok);
-        Assert.StartsWith("failed:", record.Note, StringComparison.Ordinal);
+        Assert.Equal(2, gate.Records.Count);
+        Assert.Contains(gate.Records, record => !record.Ok && record.Note == "reserved-submit");
+        Assert.Contains(gate.Records, record => !record.Ok && record.Note!.StartsWith("released-submit:", StringComparison.Ordinal));
+        Assert.DoesNotContain(gate.Records, record => record.Ok);
+    }
+
+    [Fact]
+    public async Task Reply_uncertain_submission_consumes_target_and_is_not_reported_as_success()
+    {
+        var source = new FakeSource
+        {
+            Reply = new DouyinCommentReplyResult(ItemId, false, "id", false, "已提交但结果未知", Uncertain: true),
+        };
+        var gate = new FakeGate();
+        var service = CreateService(source, ownerName: "拉链", gate: gate);
+
+        var outcome = await service.ReplyAsync(new CommentReplyRequest(
+            ItemId, "在的", CommentId: "7412345678901234567"));
+
+        Assert.True(outcome.Uncertain);
+        Assert.False(outcome.Readback);
+        var record = Assert.Single(gate.Records, record => record.Ok);
+        Assert.True(record.Ok);
+        Assert.Equal("uncertain-submit", record.Note);
+    }
+
+    [Fact]
+    public async Task Reply_keeps_lock_and_reports_release_failure_when_definite_rejection_cannot_be_recorded()
+    {
+        var gate = new FakeGate { EnforceOnce = true, ReleaseSucceeds = false };
+        var source = new FakeSource { ReplyFailure = new DouyinCommentReplyRejectedException("未找到目标评论，未提交") };
+        var service = CreateService(source, ownerName: "拉链", gate: gate);
+        var request = new CommentReplyRequest(ItemId, "在的", CommentId: "7412345678901234567");
+
+        var first = await service.ReplyAsync(request);
+        var retry = await service.ReplyAsync(request);
+
+        Assert.False(first.Ok);
+        Assert.Contains("仍被锁定", first.Error!, StringComparison.Ordinal);
+        Assert.True(retry.Denied);
+        Assert.Equal(1, source.ReplyCalls);
+        Assert.Contains(gate.Records, record => !record.Ok && record.Note == "reserved-submit");
+        Assert.DoesNotContain(gate.Records, record => record.Note?.StartsWith("released-submit:", StringComparison.Ordinal) == true);
+    }
+
+    [Fact]
+    public async Task Reply_rejects_author_only_locator_before_calling_the_gate()
+    {
+        var source = new FakeSource();
+        var gate = new FakeGate();
+        var service = CreateService(source, ownerName: "拉链", gate: gate);
+
+        var outcome = await service.ReplyAsync(new CommentReplyRequest(
+            ItemId, "在的", Author: "拉链", TextMatch: "第一条"));
+
+        Assert.False(outcome.Ok);
+        Assert.Contains("评论 id", outcome.Error!, StringComparison.Ordinal);
+        Assert.Equal(0, gate.Checks);
+        Assert.Empty(gate.Records);
+        Assert.Null(source.LastReply);
+    }
+
+    [Fact]
+    public async Task Reply_concurrent_same_target_is_serialized_and_recorded_once()
+    {
+        var gate = new FakeGate { EnforceOnce = true };
+        var release = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var source = new FakeSource { ReplyGate = release.Task };
+        var service = CreateService(source, ownerName: "拉链", gate: gate);
+        var request = new CommentReplyRequest(ItemId, "在的", CommentId: "7412345678901234567");
+
+        var first = service.ReplyAsync(request);
+        await source.ReplyStarted.Task.WaitAsync(TimeSpan.FromSeconds(2));
+        var second = service.ReplyAsync(request);
+        await Task.Delay(100);
+        Assert.Equal(1, source.ReplyCalls);
+
+        release.SetResult();
+        var outcomes = await Task.WhenAll(first, second);
+        Assert.True(outcomes[0].Ok);
+        Assert.True(outcomes[1].Denied);
+        Assert.Equal(1, source.ReplyCalls);
+        var written = Assert.Single(gate.Records, record => record.Ok);
+        Assert.Equal("readback", written.Note);
+        var refused = Assert.Single(gate.Records, record => !record.Ok && record.Note!.StartsWith("denied:", StringComparison.Ordinal));
+        Assert.StartsWith("denied:", refused.Note, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public async Task Reply_transport_timeout_after_dispatch_keeps_target_reserved()
+    {
+        var gate = new FakeGate { EnforceOnce = true };
+        var source = new FakeSource { ReplyFailure = new TimeoutException("result frame lost") };
+        var service = CreateService(source, ownerName: "拉链", gate: gate);
+        var request = new CommentReplyRequest(ItemId, "在的", CommentId: "7412345678901234567");
+
+        var first = await service.ReplyAsync(request);
+        var retry = await service.ReplyAsync(request);
+
+        Assert.True(first.Uncertain);
+        Assert.Contains("无法确认", first.Note!, StringComparison.Ordinal);
+        Assert.True(retry.Denied);
+        Assert.Equal(1, source.ReplyCalls);
+        Assert.Contains(gate.Records, record => !record.Ok && record.Note == "reserved-submit");
+        Assert.Contains(gate.Records, record => record.Ok && record.Note == "uncertain-transport");
+        Assert.Contains(gate.Records, record => !record.Ok && record.Note!.StartsWith("denied:", StringComparison.Ordinal));
+    }
+
+    [Fact]
+    public async Task Reply_aborts_dispatch_when_reservation_cannot_be_persisted()
+    {
+        var gate = new FakeGate { ReserveSucceeds = false };
+        var source = new FakeSource();
+        var service = CreateService(source, ownerName: "拉链", gate: gate);
+
+        var outcome = await service.ReplyAsync(
+            new CommentReplyRequest(ItemId, "在的", CommentId: "7412345678901234567"));
+
+        Assert.False(outcome.Ok);
+        Assert.Contains("预留", outcome.Error!, StringComparison.Ordinal);
+        Assert.Equal(0, source.ReplyCalls);
+        Assert.Empty(gate.Records);
     }
 
     // ───────────── 辅助 ─────────────
@@ -350,6 +471,12 @@ public sealed class DouyinCommentServiceTests
 
         public Exception? ReplyFailure { get; init; }
 
+        public Task? ReplyGate { get; init; }
+
+        public TaskCompletionSource ReplyStarted { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
+
+        public int ReplyCalls { get; private set; }
+
         public int Calls { get; private set; }
 
         public int LastPages { get; private set; }
@@ -371,14 +498,21 @@ public sealed class DouyinCommentServiceTests
             return Task.FromResult(List with { ItemId = itemId });
         }
 
-        public Task<DouyinCommentReplyResult> ReplyAsync(
+        public async Task<DouyinCommentReplyResult> ReplyAsync(
             DouyinCommentReplyRequest request, int timeoutMs, CancellationToken ct = default)
         {
             LastReply = request;
-
-            return ReplyFailure is null
-                ? Task.FromResult(Reply with { ItemId = request.ItemId, DryRun = !request.Commit })
-                : Task.FromException<DouyinCommentReplyResult>(ReplyFailure);
+            ReplyCalls += 1;
+            ReplyStarted.TrySetResult();
+            if (ReplyGate is not null)
+            {
+                await ReplyGate.ConfigureAwait(false);
+            }
+            if (ReplyFailure is not null)
+            {
+                throw ReplyFailure;
+            }
+            return Reply with { ItemId = request.ItemId, DryRun = !request.Commit };
         }
     }
 
@@ -386,6 +520,12 @@ public sealed class DouyinCommentServiceTests
     private sealed class FakeGate : IWriteGate
     {
         public WriteDecision Decision { get; init; } = WriteDecision.Allow();
+
+        public bool EnforceOnce { get; init; }
+
+        public bool ReserveSucceeds { get; init; } = true;
+
+        public bool ReleaseSucceeds { get; init; } = true;
 
         public List<(string Action, string Target, bool Ok, string? Note)> Records { get; } = [];
 
@@ -395,6 +535,10 @@ public sealed class DouyinCommentServiceTests
             WriteQuota quota, string targetKey, DateTimeOffset now, CancellationToken ct = default)
         {
             Checks += 1;
+            if (EnforceOnce && IsBlocked(quota.Action, targetKey))
+            {
+                return Task.FromResult(WriteDecision.Deny("同一目标已写过"));
+            }
             return Task.FromResult(Decision);
         }
 
@@ -410,6 +554,49 @@ public sealed class DouyinCommentServiceTests
         {
             Records.Add((quota.Action, targetKey, ok, note));
             return Task.CompletedTask;
+        }
+
+        public Task<bool> TryReserveAsync(
+            WriteQuota quota,
+            string targetKey,
+            string? itemId,
+            string? commentId,
+            DateTimeOffset now,
+            CancellationToken ct = default)
+        {
+            if (ReserveSucceeds)
+            {
+                Records.Add((quota.Action, targetKey, false, "reserved-submit"));
+            }
+            return Task.FromResult(ReserveSucceeds);
+        }
+
+        public Task<bool> TryReleaseAsync(
+            WriteQuota quota,
+            string targetKey,
+            string? itemId,
+            string? commentId,
+            string note,
+            DateTimeOffset now,
+            CancellationToken ct = default)
+        {
+            if (ReleaseSucceeds)
+            {
+                Records.Add((quota.Action, targetKey, false, $"released-submit:{note}"));
+            }
+            return Task.FromResult(ReleaseSucceeds);
+        }
+
+        private bool IsBlocked(string action, string target)
+        {
+            var pending = false;
+            foreach (var record in Records.Where(record => record.Action == action && record.Target == target))
+            {
+                if (record.Ok) return true;
+                if (record.Note == "reserved-submit") pending = true;
+                else if (record.Note?.StartsWith("released-submit:", StringComparison.Ordinal) == true) pending = false;
+            }
+            return pending;
         }
     }
 

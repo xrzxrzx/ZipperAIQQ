@@ -12,6 +12,7 @@ namespace ZipperAIQQ.Server.Douyin;
 /// <para>
 /// <c>Readback=false</c> **不等于失败**：提交动作成功了，只是页面还没刷出来。
 /// 但也不能说成「对方一定看到了」—— 所以它是独立字段，让上层照实转述。
+/// <c>Uncertain</c> 表示已越过提交边界但无法确认是否发出；必须按已消耗配额与目标处理，禁止自动重发。
 /// </para>
 /// <para>
 /// <c>MatchedBy</c> 要带出来：靠 <c>author+text</c> 命中的回复，比靠 <c>id</c> 命中的更容易挑错人，
@@ -23,4 +24,5 @@ public sealed record DouyinCommentReplyResult(
     bool DryRun,
     string? MatchedBy,
     bool Readback,
-    string? Note);
+    string? Note,
+    bool Uncertain = false);

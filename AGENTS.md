@@ -198,7 +198,11 @@ git status --porcelain -uall      # ← -uall 不能省
    - 等 **GitHub CI 三关（文档 / 构建测试 / 客户端）全绿**；
    - 等 **GitHub Copilot 的 PR 评审反馈**（它可能需要几分钟才出现，用 `gh pr view <n> --json reviews,comments` / `gh api repos/{owner}/{repo}/pulls/<n>/comments` 轮询；用户也明确要求看它有没有报 bug）；
    - **逐条核实 Copilot 的反馈**：属实的问题（bug / 回归）修掉并重新走 CI；不属实的也要在 PR 里回复说明原因，不得无视。
-   - 以上都过了才合并。
+   - **改完必须显式「重新请求评审」（Re-request review）**：Copilot 不会因为你 push 了新提交就自动复评。做完修改后要在 PR 的 Reviewers 里点 Copilot 旁边的「↻ Re-request review」（网页 UI），或者调用 API：
+     `gh api -X POST repos/<owner>/<repo>/pulls/<n>/requested_reviewers -f 'reviewers[]=copilot-pull-request-reviewer[bot]'`
+     （不要用 `gh pr edit --add-reviewer copilot-pull-request-reviewer[bot]`，GraphQL 解析不到这个 bot）。然后**再等一轮** Copilot 的新评审反馈，新反馈同样逐条核实处理；要再改就再显式请求，直到新一轮没有新 bug 为止。
+   - ⚠️ **必须在 PR 打开、未合并时做重新请求评审**：PR 一旦 merged，re-request 不再生效（API 返回的 `requested_reviewers` 仍为空），只能错失复评。
+   - 以上都过了（CI 绿 + Copilot 复评结果已看并处理完）才合并。
 4. **真实 Merge，不 Squash**：走 PR 用 `gh pr merge --merge`（`--merge` 是 `gh` 的参数，不是 `git merge` 的）；本地等价 `git merge --no-ff`。
 5. **打附注标签并推**：`git tag -a vX.Y.Z <merge-commit> -m "ZipperAIQQ vX.Y.Z"` → `git push origin vX.Y.Z`。
 6. **建 GitHub Release（历史上漏过一次，别漏）**：`gh release create vX.Y.Z --title "ZipperAIQQ vX.Y.Z · <主题>" --notes-file docs/发布/vX.Y.Z.md --latest`。

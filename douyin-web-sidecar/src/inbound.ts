@@ -16,10 +16,13 @@
 
 import protobuf from "protobufjs";
 import type { Page } from "playwright";
+import { setTimeout as delay } from "node:timers/promises";
 import type { BrowserLogger } from "./browser.js";
 import {
   IdLru,
+  MESSAGE_TYPE,
   normalizePrivateMessage,
+  shareFromExt,
   noticeDedupeKey,
   parseInteractionNotice,
   toCommentNoticeFrame,
@@ -29,7 +32,7 @@ import {
   type ProtoMessageBody,
 } from "./protocol.js";
 import type { ConversationRegistry } from "./send-api.js";
-import { currentConversationName, readTail, type ConversationNameCache } from "./site.js";
+import { currentConversationName, readTail, resolveShareCard, type ConversationNameCache } from "./site.js";
 
 /** `Frame.service` 取值（T0.8 实测）。 */
 const SERVICE = {
@@ -75,6 +78,11 @@ export class InboundListener {
 
   /** 幂等窗口（平台消息 id）。 */
   private readonly seen = new IdLru(800);
+  /** 同一类型和结构每分钟只报一次，避免未知消息洪峰占满日志。 */
+  private readonly shapeWarnings = new Map<string, number>();
+  /** 同一会话按收到的顺序投递，页面查找并行计时，不累加等待。 */
+  private readonly delivery = new Map<string, Promise<void>>();
+  private pendingCards = 0;
 
   /**
    * 互动通知（评论 / @）的幂等窗口。
@@ -130,6 +138,9 @@ export class InboundListener {
     }
 
     const root = await protobuf.load(this.protoPath);
+    // 旧部署脚本只更新 src；为旧版裁剪协议补上上游 MessageBody.ext，避免静默忽略字段 9。
+    ensureMessageBodyExt(root);
+    this.log.info("入站图文协议已就绪：MessageBody.ext=9");
     this.frameType = root.lookupType("im_proto.Frame");
     this.responseType = root.lookupType("im_proto.Response");
     this.log.info(`入站协议已加载：${this.protoPath}`);
@@ -153,7 +164,7 @@ export class InboundListener {
       this.log.info(`已旁听入站 WS：${url.split("?")[0]}`);
       socket.on("framereceived", (event) => {
         try {
-          this.handleFrame(event.payload);
+          this.handleFrame(event.payload, page);
         } catch (error) {
           this.log.debug(`入站帧处理失败：${error instanceof Error ? error.message : String(error)}`);
         }
@@ -251,7 +262,7 @@ export class InboundListener {
 
   // ─────────────────────────── 内部 ───────────────────────────
 
-  private handleFrame(payload: unknown): void {
+  private handleFrame(payload: unknown, page: Page): void {
     const buffer = toBuffer(payload);
     if (!buffer) {
       return;
@@ -280,7 +291,7 @@ export class InboundListener {
     const service = Number(decoded.service ?? 0);
     switch (service) {
       case SERVICE.privateMessage:
-        this.handlePrivateMessage(decoded.payload, decoded.headers);
+        this.handlePrivateMessage(decoded.payload, decoded.headers, page);
         return;
 
       case SERVICE.interaction: {
@@ -307,7 +318,7 @@ export class InboundListener {
     }
   }
 
-  private handlePrivateMessage(payload?: Uint8Array, headers?: { key: string; value: string }[]): void {
+  private handlePrivateMessage(payload: Uint8Array | undefined, headers: { key: string; value: string }[] | undefined, page: Page): void {
     const responseType = this.responseType;
     if (!responseType || !payload) {
       return;
@@ -360,8 +371,28 @@ export class InboundListener {
       return;
     }
 
+    if ([8, 77, 105].includes(Number(message.messageType))) {
+      this.log.info(`分享结构 type=${message.messageType} wire=${describeMessageWire(payload)}`);
+    }
+    this.publishPrivateMessage(message, headers, () => resolveShareCard(page, message.conversationId!, message.serverMessageId!));
+  }
+
+  /** 已解码私信的统一入口；与 protobuf 解码分开，便于离线回放。 */
+  publishPrivateMessage(message: ProtoMessageBody, headers?: { key: string; value: string }[],
+    lookup?: () => Promise<string | undefined>): void {
     const selfUid = this.selfUid();
-    const normalized = normalizePrivateMessage(message, selfUid);
+    const normalized = normalizePrivateMessage(message, selfUid, Date.now, (warning) => {
+      const now = Date.now();
+      for (const [key, expiresAt] of this.shapeWarnings) {
+        if (expiresAt <= now) {
+          this.shapeWarnings.delete(key);
+        }
+      }
+      if (!this.shapeWarnings.has(warning) && this.shapeWarnings.size < 64) {
+        this.shapeWarnings.set(warning, now + 60_000);
+        this.log.warn(warning);
+      }
+    });
     if (!normalized) {
       this.stats.dropped += 1;
 
@@ -377,6 +408,7 @@ export class InboundListener {
       return;
     }
 
+    const conversation = message.conversationId ?? "";
     if (!this.seen.admit(normalized.messageId)) {
       this.stats.dropped += 1;
       this.log.debug(`重复入站消息已丢弃：${normalized.messageId}`);
@@ -410,7 +442,94 @@ export class InboundListener {
         `type=${message.messageType} frameMsg=${headerOf(headers, ":x_frontier_msg_id") ?? "-"}`,
     );
 
-    this.emit(toInboundFrame(normalized));
+    const previous = this.delivery.get(conversation);
+    const emptyCard = message.messageType === MESSAGE_TYPE.noteShare && !message.content;
+    const recover = emptyCard && !normalized.sharedItemId && conversation && message.serverMessageId &&
+      !shareFromExt(message.ext).conflict && lookup && this.pendingCards < 16;
+    if (emptyCard && normalized.sharedItemId) this.log.info("图文补全 type=77 source=ext");
+    const result = recover && lookup ? this.lookupCard(lookup) : undefined;
+    if (!previous && !result) {
+      this.emit(toInboundFrame(normalized));
+      return;
+    }
+    const task = Promise.all([previous, result]).then(([, id]) => {
+      if (result) {
+        this.log.info(`图文补全 type=77 source=${id ? "dom" : "unresolved"}`);
+        if (id) {
+          normalized.sharedItemId = id;
+          normalized.placeholders = [`[分享卡片（id=${id}）]`];
+        }
+      }
+      this.emit(toInboundFrame(normalized));
+    }).catch(() => this.log.warn("延迟投递私信失败")).finally(() => {
+      if (this.delivery.get(conversation) === task) this.delivery.delete(conversation);
+    });
+    this.delivery.set(conversation, task);
+  }
+
+  private async lookupCard(lookup: () => Promise<string | undefined>): Promise<string | undefined> {
+    this.pendingCards += 1;
+    try {
+      const id = await Promise.race([lookup(), delay(1800).then(() => undefined)]);
+      return id && /^\d{19}$/.test(id) ? id : undefined;
+    } catch {
+      this.log.warn("图文卡片页面不可读，保留占位");
+      return undefined;
+    } finally {
+      this.pendingCards -= 1;
+    }
+  }
+}
+
+/** 让只带旧版裁剪协议的部署目录也能解码新增字段；定义不符时拒绝启动。 */
+export function ensureMessageBodyExt(root: protobuf.Root): void {
+  const body = root.lookupType("im_proto.MessageBody");
+  if (!body.fields.ext && !body.fieldsById[9]) {
+    body.add(new protobuf.MapField("ext", 9, "string", "string"));
+  }
+  const ext = body.fields.ext;
+  if (!(ext instanceof protobuf.MapField) || ext.id !== 9 || ext.keyType !== "string" || ext.type !== "string") {
+    throw new Error("入站协议 MessageBody.ext 与字段 9 定义不符");
+  }
+}
+
+/** Response.body → notify → message。只输出字段号、wire 类型和字节长度，不记录原始内容。 */
+export function describeMessageWire(payload: Uint8Array): string {
+  try {
+    const reader = protobuf.Reader.create(payload);
+    let end = reader.len;
+    for (const field of [6, 500, 5]) {
+      let found = false;
+      while (reader.pos < end) {
+        const tag = reader.uint32();
+        if (tag === field * 8 + 2) {
+          const length = reader.uint32();
+          if (reader.pos + length > end) return "invalid";
+          end = reader.pos + length;
+          found = true;
+          break;
+        }
+        reader.skipType(tag & 7);
+      }
+      if (!found) return "missing";
+    }
+    const fields: string[] = [];
+    while (reader.pos < end && fields.length < 48) {
+      const tag = reader.uint32();
+      const start = reader.pos;
+      if ((tag & 7) === 2) {
+        const length = reader.uint32();
+        reader.skip(length);
+        fields.push(`${tag >>> 3}:2:${length}`);
+      } else {
+        reader.skipType(tag & 7);
+        fields.push(`${tag >>> 3}:${tag & 7}:${reader.pos - start}`);
+      }
+      if (reader.pos > end) return "invalid";
+    }
+    return fields.join(",");
+  } catch {
+    return "invalid";
   }
 }
 

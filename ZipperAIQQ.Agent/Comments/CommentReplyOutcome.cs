@@ -10,6 +10,7 @@ namespace ZipperAIQQ.Agent.Comments;
 /// <param name="MatchedBy">靠什么定位到的（<c>id</c> / <c>text</c> / <c>author+text</c>）。</param>
 /// <param name="Readback">提交后是否在页面上回读到自己那条。</param>
 /// <param name="Note">补充说明（照实转述给用户）。</param>
+/// <param name="Uncertain">已越过提交边界但无法确认是否发出；已占用写闸门，不允许自动重试。</param>
 public sealed record CommentReplyOutcome(
     bool Ok,
     string? Error,
@@ -17,7 +18,8 @@ public sealed record CommentReplyOutcome(
     bool DryRun,
     string? MatchedBy,
     bool Readback,
-    string? Note)
+    string? Note,
+    bool Uncertain = false)
 {
     /// <summary>底座 / 页面层面的失败。</summary>
     /// <param name="error">人话原因。</param>
